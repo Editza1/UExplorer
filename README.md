@@ -1,3 +1,3 @@
-ATTENTION : Was Coded By AI
+Fully vibecoded
 
 yea this is all i wont be adding much to this readme.
