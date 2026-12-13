@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+    <!--
+      In-process host for the UExplorerBridge Unreal plugin: CUE4Parse + UExplorer's exporter loaded into the Unreal Editor
+      through hostfxr. Publish with:
+        dotnet publish UExplorer.Host/UExplorer.Host.csproj -c Release -o <Plugin>/Binaries/ThirdParty/UExplorerHost
+    -->
+    <PropertyGroup>
+        <OutputType>Library</OutputType>
+        <TargetFramework>net10.0-windows</TargetFramework>
+        <UseWindowsForms>true</UseWindowsForms>
+        <Nullable>enable</Nullable>
+        <ImplicitUsings>enable</ImplicitUsings>
+        <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+        <EnableDynamicLoading>true</EnableDynamicLoading>
+        <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+        <SelfContained>false</SelfContained>
+        <RollForward>LatestMajor</RollForward>
+        <RootNamespace>UExplorer.Host</RootNamespace>
+        <AssemblyName>UExplorer.Host</AssemblyName>
+        <ValidateExecutableReferencesMatchSelfContained>false</ValidateExecutableReferencesMatchSelfContained>
+    </PropertyGroup>
+    <ItemGroup>
+        <ProjectReference Include="..\UExplorer\UExplorer.csproj" />
+    </ItemGroup>
+</Project>

@@ -1,0 +1,53 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+    <PropertyGroup>
+        <OutputType>WinExe</OutputType>
+        <TargetFramework>net10.0-windows</TargetFramework>
+        <UseWindowsForms>true</UseWindowsForms>
+        <ImplicitUsings>enable</ImplicitUsings>
+        <Nullable>enable</Nullable>
+        <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+        <AssemblyName>UExplorer</AssemblyName>
+        <RootNamespace>UExplorer</RootNamespace>
+        <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+        <SelfContained>true</SelfContained>
+        <PublishSingleFile>true</PublishSingleFile>
+        <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    </PropertyGroup>
+
+    <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+        <DebugType>None</DebugType>
+        <DebugSymbols>false</DebugSymbols>
+        <GenerateDocumentationFile>false</GenerateDocumentationFile>
+        <CopyOutputSymbolsToPublishDirectory>false</CopyOutputSymbolsToPublishDirectory>
+        <AllowedReferenceRelatedFileExtensions>-</AllowedReferenceRelatedFileExtensions>
+        <PublishReadyToRun>false</PublishReadyToRun>
+        <PublishDir>$(MSBuildProjectDirectory)\bin\Release\publish\</PublishDir>
+    </PropertyGroup>
+
+    <ItemGroup>
+        <PackageReference Include="Twizzle.ImGui-Bundle.NET" Version="1.91.5.2" />
+        <PackageReference Include="Vortice.Direct3D11" Version="3.8.3" />
+        <PackageReference Include="Vortice.D3DCompiler" Version="3.8.3" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="..\CUE4Parse\CUE4Parse\CUE4Parse.csproj" />
+        <ProjectReference Include="..\CUE4Parse\CUE4Parse-Conversion\CUE4Parse-Conversion.csproj" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <Compile Remove="Read-only\**" />
+        <Compile Remove="UnrealPlugin\**" />
+        <None Remove="UnrealPlugin\**" />
+        <EmbeddedResource Remove="Read-only\**" />
+        <None Remove="Read-only\**" />
+        <None Remove="Resources\**" />
+        <EmbeddedResource Include="Resources\**\*" />
+    </ItemGroup>
+
+    <Target Name="AutoPublishSingleFileRelease" AfterTargets="Build" Condition="'$(Configuration)' == 'Release' And '$(_IsAutoPublishing)' != 'true' And '$(IsPublishing)' != 'true' And '$(DesignTimeBuild)' != 'true' And '$(DeployOnBuild)' != 'true'">
+        <MSBuild Projects="$(MSBuildProjectFullPath)" Targets="Publish" Properties="Configuration=Release;Platform=$(Platform);_IsAutoPublishing=true" />
+    </Target>
+
+</Project>

@@ -1,0 +1,25 @@
+{
+  "FileVersion": 3,
+  "Version": 1,
+  "VersionName": "1.0.0",
+  "FriendlyName": "UExplorer",
+  "Description": "UExplorer inside Unreal: browse a game's paks (CUE4Parse) and use its assets directly, rendered by Unreal. Imported assets go to a content plugin named after the game with the pak layout.",
+  "Category": "UExplorer",
+  "CreatedBy": "UExplorer",
+  "CanContainContent": false,
+  "IsBetaVersion": false,
+  "Installed": false,
+  "Modules": [
+    {
+      "Name": "UExplorer",
+      "Type": "Editor",
+      "LoadingPhase": "Default"
+    }
+  ],
+  "Plugins": [
+    {
+      "Name": "Niagara",
+      "Enabled": true
+    }
+  ]
+}
