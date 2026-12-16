@@ -58,46 +58,71 @@ FString FUExplorerDotNetHost::GetManagedDirectory() const
 	return FString();
 }
 
-/** Highest version folder under <dotnet root>/host/fxr containing hostfxr.dll. */
+/** Highest version hostfxr.dll (preferring >= .NET 10) across DOTNET_ROOT, standard dotnet dirs, and VS bundled runtimes. */
 static FString FindHostFxr(FString& OutDotnetRoot)
 {
 	TArray<FString> Roots;
-	const FString EnvRoot = FPlatformMisc::GetEnvironmentVariable(TEXT("DOTNET_ROOT"));
-	if (!EnvRoot.IsEmpty()) Roots.Add(EnvRoot);
-	const FString ProgramFiles = FPlatformMisc::GetEnvironmentVariable(TEXT("ProgramFiles"));
-	if (!ProgramFiles.IsEmpty()) Roots.Add(FPaths::Combine(ProgramFiles, TEXT("dotnet")));
-	Roots.Add(TEXT("C:/Program Files/dotnet"));
-	const FString LocalAppData = FPlatformMisc::GetEnvironmentVariable(TEXT("LOCALAPPDATA"));
-	if (!LocalAppData.IsEmpty()) Roots.Add(FPaths::Combine(LocalAppData, TEXT("Microsoft"), TEXT("dotnet")));
+	auto AddRootUnique = [&Roots](const FString& Path)
+	{
+		if (!Path.IsEmpty() && FPaths::DirectoryExists(Path) && !Roots.Contains(Path))
+			Roots.Add(Path);
+	};
 
+	AddRootUnique(FPlatformMisc::GetEnvironmentVariable(TEXT("DOTNET_ROOT")));
+	const FString ProgramFiles = FPlatformMisc::GetEnvironmentVariable(TEXT("ProgramFiles"));
+	if (!ProgramFiles.IsEmpty())
+	{
+		AddRootUnique(FPaths::Combine(ProgramFiles, TEXT("dotnet")));
+		for (const TCHAR* VsVer : { TEXT("2022"), TEXT("18"), TEXT("2026") })
+		{
+			for (const TCHAR* Ed : { TEXT("Community"), TEXT("Professional"), TEXT("Enterprise"), TEXT("BuildTools") })
+				AddRootUnique(FPaths::Combine(ProgramFiles, TEXT("Microsoft Visual Studio"), VsVer, Ed, TEXT("dotnet"), TEXT("net10.0"), TEXT("runtime")));
+		}
+	}
+	AddRootUnique(TEXT("C:/Program Files/dotnet"));
+	const FString LocalAppData = FPlatformMisc::GetEnvironmentVariable(TEXT("LOCALAPPDATA"));
+	if (!LocalAppData.IsEmpty())
+		AddRootUnique(FPaths::Combine(LocalAppData, TEXT("Microsoft"), TEXT("dotnet")));
+
+	struct FCandidate
+	{
+		int32 Major = 0;
+		int32 Minor = 0;
+		int32 Patch = 0;
+		FString DllPath;
+		FString RootPath;
+	};
+	TArray<FCandidate> Candidates;
 	for (const FString& Root : Roots)
 	{
 		const FString FxrDir = FPaths::Combine(Root, TEXT("host"), TEXT("fxr"));
 		TArray<FString> Versions;
 		IFileManager::Get().FindFiles(Versions, *FPaths::Combine(FxrDir, TEXT("*")), false, true);
-		if (Versions.Num() == 0) continue;
-		Versions.Sort([](const FString& A, const FString& B)
-		{
-			TArray<FString> PA, PB;
-			A.ParseIntoArray(PA, TEXT("."));
-			B.ParseIntoArray(PB, TEXT("."));
-			for (int32 i = 0; i < FMath::Max(PA.Num(), PB.Num()); ++i)
-			{
-				const int32 VA = PA.IsValidIndex(i) ? FCString::Atoi(*PA[i]) : 0;
-				const int32 VB = PB.IsValidIndex(i) ? FCString::Atoi(*PB[i]) : 0;
-				if (VA != VB) return VA > VB;
-			}
-			return false;
-		});
 		for (const FString& Ver : Versions)
 		{
 			const FString Dll = FPaths::Combine(FxrDir, Ver, TEXT("hostfxr.dll"));
-			if (FPaths::FileExists(Dll))
-			{
-				OutDotnetRoot = Root;
-				return Dll;
-			}
+			if (!FPaths::FileExists(Dll)) continue;
+			TArray<FString> Parts;
+			Ver.ParseIntoArray(Parts, TEXT("."));
+			FCandidate C;
+			C.Major = Parts.IsValidIndex(0) ? FCString::Atoi(*Parts[0]) : 0;
+			C.Minor = Parts.IsValidIndex(1) ? FCString::Atoi(*Parts[1]) : 0;
+			C.Patch = Parts.IsValidIndex(2) ? FCString::Atoi(*Parts[2]) : 0;
+			C.DllPath = Dll;
+			C.RootPath = Root;
+			Candidates.Add(MoveTemp(C));
 		}
+	}
+	Candidates.Sort([](const FCandidate& A, const FCandidate& B)
+	{
+		if (A.Major != B.Major) return A.Major > B.Major;
+		if (A.Minor != B.Minor) return A.Minor > B.Minor;
+		return A.Patch > B.Patch;
+	});
+	if (Candidates.Num() > 0)
+	{
+		OutDotnetRoot = Candidates[0].RootPath;
+		return Candidates[0].DllPath;
 	}
 	return FString();
 }

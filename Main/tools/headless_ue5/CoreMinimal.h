@@ -18,19 +18,25 @@
 #include <iostream>
 #include <fstream>
 #include <functional>
+#include <type_traits>
 
 using int32 = int;
 using uint32 = unsigned int;
 using int64 = long long;
 using uint64 = unsigned long long;
 using uint8 = unsigned char;
+using SIZE_T = size_t;
 using TCHAR = wchar_t;
 
 #define TEXT(x) L##x
 #define INDEX_NONE -1
+#define UEXPLORER_API
 #define UEXPLORERBRIDGE_API
 #define UE_TWO_PI (6.28318530717958647692f)
 #define FORCEINLINE inline
+#ifndef PLATFORM_WINDOWS
+#define PLATFORM_WINDOWS 0
+#endif
 
 namespace ESearchCase { enum Type { CaseSensitive, IgnoreCase }; }
 namespace ESearchDir { enum Type { FromStart, FromEnd }; }
@@ -62,6 +68,14 @@ public:
     int32 Len() const { return (int32)Data.size(); }
     bool IsEmpty() const { return Data.empty(); }
     void Empty() { Data.clear(); }
+    void Reserve(int32 N) { Data.reserve(N); }
+    bool RemoveFromStart(const FString& Prefix, ESearchCase::Type Case = ESearchCase::IgnoreCase) {
+        if (StartsWith(Prefix, Case)) {
+            Data.erase(0, Prefix.Len());
+            return true;
+        }
+        return false;
+    }
     wchar_t operator[](int32 i) const { return Data[i]; }
     wchar_t& operator[](int32 i) { return Data[i]; }
     bool IsValidIndex(int32 i) const { return i >= 0 && i < (int32)Data.size(); }
@@ -200,6 +214,16 @@ public:
         }
         return OutArray.Num();
     }
+    template<typename ArrayType>
+    static FString Join(const ArrayType& Arr, const wchar_t* Sep) {
+        std::wstring Out;
+        std::wstring S(Sep ? Sep : L"");
+        for (int32 i = 0; i < Arr.Num(); ++i) {
+            if (i > 0) Out += S;
+            Out += *Arr[i];
+        }
+        return FString(std::move(Out));
+    }
 
     bool operator==(const FString& O) const { return Equals(O, ESearchCase::IgnoreCase); }
     bool operator!=(const FString& O) const { return !(*this == O); }
@@ -228,7 +252,30 @@ struct FGuid {
         Out.A = (uint32)std::hash<std::wstring>{}(S.Data);
         return true;
     }
+    static FGuid NewGuid() {
+        static uint32 Counter = 1;
+        return { Counter++, 0x12345678u, 0x9ABCDEF0u, 1u };
+    }
     bool IsValid() const { return A != 0 || B != 0 || C != 0 || D != 0; }
+};
+
+struct FVector4f {
+    float X = 0, Y = 0, Z = 0, W = 0;
+    FVector4f() = default;
+    FVector4f(float x, float y, float z, float w) : X(x), Y(y), Z(z), W(w) {}
+};
+using FVector4 = FVector4f;
+
+template<typename EnumT>
+struct TEnumAsByte {
+    EnumT Val{};
+    TEnumAsByte() = default;
+    TEnumAsByte(EnumT v) : Val(v) {}
+    operator EnumT() const { return Val; }
+    EnumT GetValue() const { return Val; }
+    TEnumAsByte& operator=(EnumT v) { Val = v; return *this; }
+    bool operator==(EnumT o) const { return Val == o; }
+    bool operator!=(EnumT o) const { return Val != o; }
 };
 
 struct FLinearColor {
@@ -249,7 +296,21 @@ namespace FMath {
     template<typename T> T Abs(T v) { return v < 0 ? -v : v; }
     inline bool IsNearlyZero(float v, float tol = 1e-6f) { return std::fabs(v) <= tol; }
     inline bool IsNearlyEqual(float a, float b, float tol = 1e-6f) { return std::fabs(a - b) <= tol; }
+    inline float Sqrt(float v) { return std::sqrt(v); }
     inline int32 DivideAndRoundUp(int32 Dividend, int32 Divisor) { return (Dividend + Divisor - 1) / Divisor; }
+    inline int32 RoundToInt32(float v) { return (int32)std::llround(v); }
+    inline int32 RoundToInt(float v) { return (int32)std::llround(v); }
+    inline int32 CeilToInt(float v) { return (int32)std::ceil(v); }
+    inline int32 FloorToInt(float v) { return (int32)std::floor(v); }
+    inline bool IsFinite(float v) { return std::isfinite(v); }
+}
+
+namespace FChar {
+    inline bool IsAlnum(wchar_t c) { return std::iswalnum(c) != 0; }
+}
+
+namespace FMemory {
+    inline void Memcpy(void* Dst, const void* Src, SIZE_T Count) { std::memcpy(Dst, Src, Count); }
 }
 
 namespace FCString {
@@ -272,8 +333,33 @@ public:
     int32 Num() const { return (int32)Vec.size(); }
     bool IsEmpty() const { return Vec.empty(); }
     void Empty() { Vec.clear(); }
+    void Reset(int32 NewSize = 0) { Vec.clear(); if (NewSize > 0) Vec.reserve(NewSize); }
     void Reserve(int32 N) { Vec.reserve(N); }
     void SetNum(int32 NewNum) { Vec.resize(NewNum); }
+    void SetNumUninitialized(int32 NewNum) { Vec.resize(NewNum); }
+    void SetNumZeroed(int32 NewNum) { Vec.assign(NewNum, T{}); }
+    T* GetData() { return Vec.data(); }
+    const T* GetData() const { return Vec.data(); }
+    int32 Remove(const T& Item) {
+        int32 r = 0;
+        for (auto it = Vec.begin(); it != Vec.end(); ) {
+            if (*it == Item) { it = Vec.erase(it); ++r; } else ++it;
+        }
+        return r;
+    }
+    void Sort() { std::sort(Vec.begin(), Vec.end()); }
+    template<typename Pred>
+    void Sort(Pred P) {
+        if constexpr (std::is_pointer_v<T> && std::is_invocable_v<Pred, const std::remove_pointer_t<T>&, const std::remove_pointer_t<T>&>) {
+            std::sort(Vec.begin(), Vec.end(), [&](const T& A, const T& B) { return P(*A, *B); });
+        } else {
+            std::sort(Vec.begin(), Vec.end(), P);
+        }
+    }
+    int32 Find(const T& Item) const {
+        for (int32 i = 0; i < Num(); ++i) if (Vec[i] == Item) return i;
+        return INDEX_NONE;
+    }
     bool IsValidIndex(int32 i) const { return i >= 0 && i < (int32)Vec.size(); }
     T& operator[](int32 i) { return Vec[i]; }
     const T& operator[](int32 i) const { return Vec[i]; }
@@ -302,6 +388,8 @@ public:
         Entries.push_back({k, v});
         return Entries.back().Value;
     }
+    V& Emplace(const K& k, const V& v) { return Add(k, v); }
+    V& operator[](const K& k) { return FindOrAdd(k); }
     V& FindOrAdd(const K& k) {
         for (auto& e : Entries) if (e.Key == k) return e.Value;
         Entries.push_back({k, V{}});
@@ -312,6 +400,12 @@ public:
         return nullptr;
     }
     const V* Find(const K& k) const {
+        for (auto& e : Entries) if (e.Key == k) return &e.Value;
+        return nullptr;
+    }
+    template<typename Q>
+    requires std::is_pointer_v<K>
+    const V* Find(const Q* k) const {
         for (auto& e : Entries) if (e.Key == k) return &e.Value;
         return nullptr;
     }
@@ -402,11 +496,44 @@ template<typename T> T&& MoveTemp(T& Val) { return static_cast<T&&>(Val); }
 
 #define DEFINE_LOG_CATEGORY_STATIC(Cat, Def, Comp)
 #define UE_LOG(Cat, Verb, Fmt, ...) do {} while(0)
+#define UTF8_TO_TCHAR(x) L""
+#define NAME_None FName()
+#define RF_Transient 4
+#define REN_DontCreateRedirectors 1
+#define REN_NonTransactional 2
+#define REN_ForceNoResetLoaders 4
+inline struct UPackage* GetTransientPackage() { return nullptr; }
+template<typename T> class TConstArrayView {
+public:
+    const T* DataPtr = nullptr;
+    int32 Count = 0;
+    const T* GetData() const { return DataPtr; }
+    int32 Num() const { return Count; }
+    const T* begin() const { return DataPtr; }
+    const T* end() const { return DataPtr + Count; }
+};
+template<typename T> TConstArrayView<T> MakeConstArrayView(const T* D, int32 C) { return {D, C}; }
+struct FSharedBuffer {
+    const void* GetData() const { return nullptr; }
+    uint64 GetSize() const { return 0; }
+};
+struct FRHICommandListImmediate {};
+inline void FlushRenderingCommands() {}
+struct FEnqueueDummy { template<typename F> void operator()(F&&) const {} };
+#define ENQUEUE_RENDER_COMMAND(Name) FEnqueueDummy{}
+inline void GInitDummy() {}
+static inline struct FShaderCompilingManagerDummy { explicit operator bool() const { return false; } } GShaderCompilingManager;
 
 class UObject {
 public:
+    UObject* Outer = nullptr;
+    FString ObjName;
     virtual ~UObject() = default;
     virtual const wchar_t* GetClassName() const { return L"UObject"; }
+    virtual UObject* GetClass() const { return const_cast<UObject*>(this); }
+    virtual FString GetName() const { return ObjName.IsEmpty() ? FString(GetClassName()) : ObjName; }
+    virtual FString GetPathName() const { return ObjName; }
+    void Rename(const wchar_t*, UObject* NewOuter, int32) { Outer = NewOuter; }
     template<typename T> bool IsA() const { return dynamic_cast<const T*>(this) != nullptr; }
     static UObject* StaticClass() { return nullptr; }
 };

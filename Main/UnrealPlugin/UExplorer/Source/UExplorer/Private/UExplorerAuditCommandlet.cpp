@@ -34,6 +34,7 @@ int32 UUExplorerAuditCommandlet::Main(const FString& Params)
 	{
 		TArray<FString> OldReports;
 		IFileManager::Get().FindFiles(OldReports, *FPaths::Combine(ReportsDir, TEXT("*_hlslreport.txt")), true, false);
+		IFileManager::Get().FindFiles(OldReports, *FPaths::Combine(ReportsDir, TEXT("*_audit.json")), true, false);
 		for (const FString& F : OldReports)
 		{
 			IFileManager::Get().Delete(*FPaths::Combine(ReportsDir, F), false, true, true);
@@ -50,6 +51,15 @@ int32 UUExplorerAuditCommandlet::Main(const FString& Params)
 	}
 
 	const TSharedRef<FJsonObject> MountReq = UUExplorerSettings::Get().MakeMountRequest();
+	FString CliGameDir, CliEngineVer, CliAesKey, CliMappings;
+	if (FParse::Value(*Params, TEXT("GameDir="), CliGameDir) && !CliGameDir.IsEmpty())
+		MountReq->SetStringField(TEXT("gameDirectory"), CliGameDir);
+	if (FParse::Value(*Params, TEXT("EngineVersion="), CliEngineVer) && !CliEngineVer.IsEmpty())
+		MountReq->SetStringField(TEXT("engineVersion"), CliEngineVer);
+	if (FParse::Value(*Params, TEXT("MainAesKey="), CliAesKey) && !CliAesKey.IsEmpty())
+		MountReq->SetStringField(TEXT("mainAesKey"), CliAesKey);
+	if (FParse::Value(*Params, TEXT("Mappings="), CliMappings) && !CliMappings.IsEmpty())
+		MountReq->SetStringField(TEXT("mappings"), CliMappings);
 	const TSharedPtr<FJsonObject> MountRes = FUExplorerDotNetHost::Get().Call(MountReq);
 	if (!MountRes.IsValid() || !MountRes->GetBoolField(TEXT("ok")))
 	{

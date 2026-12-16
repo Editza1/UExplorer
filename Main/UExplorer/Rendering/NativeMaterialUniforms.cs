@@ -13,7 +13,38 @@ namespace UExplorer.Rendering;
 /// </summary>
 public static class NativeMaterialUniforms
 {
-    public sealed record Result(byte[] Bytes, IReadOnlyList<(int Offset, Vector4 Value, string Source)> Evaluated, bool UsesRuntimeVirtualTexture)
+    public sealed record PreshaderAstNode(
+        string Op,
+        float[]? ConstValue = null,
+        float[]? DefaultValue = null,
+        string? ParamName = null,
+        string? ParamAssociation = null,
+        int ParamIndex = -1,
+        string? TextureName = null,
+        int TextureIndex = -1,
+        int SwizzleCount = 0,
+        int[]? SwizzleIndices = null,
+        int AppendComponentsA = 0,
+        int DotValueType = 0,
+        int VectorIndex = 0,
+        bool HasDynamicParam = false,
+        IReadOnlyList<PreshaderAstNode>? Args = null);
+
+    public sealed record PreshaderSlotAst(
+        int ByteOffset,
+        int SlotIndex,
+        int ComponentOffset,
+        int ComponentCount,
+        bool IsScalar,
+        float[] EvaluatedValue,
+        string Summary,
+        PreshaderAstNode Root);
+
+    public sealed record Result(
+        byte[] Bytes,
+        IReadOnlyList<(int Offset, Vector4 Value, string Source)> Evaluated,
+        bool UsesRuntimeVirtualTexture,
+        IReadOnlyList<PreshaderSlotAst>? SlotAsts = null)
     {
         public byte[] Constants => Bytes;
 
@@ -25,6 +56,568 @@ public static class NativeMaterialUniforms
                 sb.AppendLine($"  +{offset,-4} ({value.X:0.###}, {value.Y:0.###}, {value.Z:0.###}, {value.W:0.###})  {source}");
             return sb.ToString();
         }
+    }
+
+    private static IReadOnlyList<PreshaderSlotAst> BuildPreshaderSlotAsts(
+        FUniformExpressionSet set,
+        byte[] constants,
+        int preshaderBaseOffset,
+        Func<int, float> scalarParameter,
+        Func<int, Vector4> vectorParameter,
+        Func<string?, EMaterialParameterAssociation, int, int, Vector3> resolveTextureSize)
+    {
+        var result = new List<PreshaderSlotAst>();
+        var code = set.UniformPreshaderData?.Data ?? [];
+        var names = set.UniformPreshaderData?.Names ?? [];
+
+        static float[] ReadEval(byte[] buf, int offset, int count)
+        {
+            var arr = new float[4];
+            for (var i = 0; i < count && i < 4; i++)
+            {
+                var o = offset + i * 4;
+                if (o >= 0 && o + 4 <= buf.Length)
+                    arr[i] = BinaryPrimitives.ReadSingleLittleEndian(buf.AsSpan(o, 4));
+            }
+            if (count == 1)
+                arr[1] = arr[2] = arr[3] = arr[0];
+            return arr;
+        }
+
+        if (set.UniformVectorPreshaders.Length > 0 || set.UniformScalarPreshaders.Length > 0)
+        {
+            var use2Byte = DetectUe427IndexedParameterEncoding(set, code);
+            var cursor = preshaderBaseOffset;
+
+            for (var i = 0; i < set.UniformVectorPreshaders.Length; i++)
+            {
+                var h = set.UniformVectorPreshaders[i];
+                var start = (int) h.OpcodeOffset;
+                var end = Math.Min(start + (int) h.OpcodeSize, code.Length);
+                var eval = ReadEval(constants, cursor, 4);
+                var root = EvaluateUe427Ast(set, code, start, end, use2Byte, names, scalarParameter, vectorParameter, resolveTextureSize, eval, out var summary);
+                result.Add(new PreshaderSlotAst(
+                    cursor,
+                    cursor / 16,
+                    (cursor % 16) / 4,
+                    4,
+                    false,
+                    eval,
+                    summary,
+                    root));
+                cursor += 16;
+            }
+
+            for (var i = 0; i < set.UniformScalarPreshaders.Length; i++)
+            {
+                var h = set.UniformScalarPreshaders[i];
+                var start = (int) h.OpcodeOffset;
+                var end = Math.Min(start + (int) h.OpcodeSize, code.Length);
+                var eval = ReadEval(constants, cursor, 1);
+                var root = EvaluateUe427Ast(set, code, start, end, use2Byte, names, scalarParameter, vectorParameter, resolveTextureSize, eval, out var summary);
+                result.Add(new PreshaderSlotAst(
+                    cursor,
+                    cursor / 16,
+                    (cursor % 16) / 4,
+                    1,
+                    true,
+                    eval,
+                    summary,
+                    root));
+                cursor += 4;
+            }
+
+            return result;
+        }
+
+        // UE 5.6+ direct parameter evaluations
+        foreach (var evalEntry in set.UniformParameterEvaluations ?? [])
+        {
+            if (evalEntry.ParameterIndex >= set.UniformNumericParameters.Length)
+                continue;
+            var p = set.UniformNumericParameters[evalEntry.ParameterIndex];
+            var off = (int) evalEntry.BufferOffset;
+            var name = p.ParameterInfo?.Name.Text;
+            var assoc = (p.ParameterInfo?.Association ?? EMaterialParameterAssociation.GlobalParameter).ToString();
+            var pIdx = p.ParameterInfo?.Index ?? -1;
+            var hasName = !string.IsNullOrEmpty(name) && name != "None";
+            var isScalar = p.ParameterType is EMaterialParameterType.Scalar or EMaterialParameterType.StaticSwitch;
+            var count = isScalar ? 1 : 4;
+            var eval = ReadEval(constants, off, count);
+            float[] defVal = p.ParameterType switch
+            {
+                EMaterialParameterType.Scalar => p.Value is float f ? [f, f, f, f] : [0f, 0f, 0f, 0f],
+                EMaterialParameterType.Vector when p.Value is FLinearColor lc => [lc.R, lc.G, lc.B, lc.A],
+                EMaterialParameterType.DoubleVector when p.Value is FVector4 v4 => [(float) v4.X, (float) v4.Y, (float) v4.Z, (float) v4.W],
+                _ => eval
+            };
+            var op = p.ParameterType switch
+            {
+                EMaterialParameterType.Scalar when hasName => "ScalarParam",
+                EMaterialParameterType.Vector or EMaterialParameterType.DoubleVector when hasName => "VectorParam",
+                _ => "Const"
+            };
+            var node = new PreshaderAstNode(
+                op,
+                ConstValue: eval,
+                DefaultValue: defVal,
+                ParamName: hasName ? name : null,
+                ParamAssociation: assoc,
+                ParamIndex: pIdx,
+                HasDynamicParam: op != "Const");
+            result.Add(new PreshaderSlotAst(off, off / 16, (off % 16) / 4, count, isScalar, eval, hasName ? $"{op}({name})" : "Const", node));
+        }
+
+        // UE 5.0-5.8 single-output preshader headers
+        for (var i = 0; i < set.UniformPreshaders.Length; i++)
+        {
+            var h = set.UniformPreshaders[i];
+            int off = -1;
+            int count = 4;
+            switch (h)
+            {
+                case FMaterialUniformPreshaderHeader_5_0 h50:
+                    off = (int) h50.BufferOffset;
+                    count = Math.Clamp((int) (h50.NumComponents ?? 4), 1, 4);
+                    break;
+                case FMaterialUniformPreshaderHeader_5_8 h58:
+                    off = h58.BufferOffset;
+                    count = Math.Clamp(GetShaderValueTypeComponentCount(h58.Type), 1, 4);
+                    break;
+                case FMaterialUniformPreshaderHeader_5_1 h51 when set.UniformPreshaderFields is { Length: > 0 } fields && h51.FieldIndex < fields.Length && h51.NumFields == 1:
+                    off = (int) fields[h51.FieldIndex].BufferOffset;
+                    count = Math.Clamp(GetShaderValueTypeComponentCount(fields[h51.FieldIndex].Type), 1, 4);
+                    break;
+            }
+            if (off < 0)
+                continue;
+            var eval = ReadEval(constants, off, count);
+            var start = (int) h.OpcodeOffset;
+            var end = Math.Min(start + (int) h.OpcodeSize, code.Length);
+            var root = EvaluateUe52Ast(set, code, start, end, names, eval, out var summary);
+            result.Add(new PreshaderSlotAst(off, off / 16, (off % 16) / 4, count, count == 1, eval, summary, root));
+        }
+
+        return result;
+    }
+
+    private static PreshaderAstNode EvaluateUe427Ast(
+        FUniformExpressionSet set,
+        ReadOnlySpan<byte> code,
+        int start,
+        int end,
+        bool use2ByteParam,
+        CUE4Parse.UE4.Objects.UObject.FName[] names,
+        Func<int, float> scalarParameter,
+        Func<int, Vector4> vectorParameter,
+        Func<string?, EMaterialParameterAssociation, int, int, Vector3> resolveTextureSize,
+        float[] slotEvalFallback,
+        out string summary)
+    {
+        var stack = new Stack<PreshaderAstNode>();
+        var ops = new List<string>();
+        var ptr = start;
+
+        PreshaderAstNode Pop() => stack.Count > 0 ? stack.Pop() : new PreshaderAstNode("Const", ConstValue: [0f, 0f, 0f, 0f]);
+
+        static PreshaderAstNode Unary(string op, PreshaderAstNode a) =>
+            new(op, HasDynamicParam: a.HasDynamicParam, Args: [a]);
+
+        static PreshaderAstNode Binary(string op, PreshaderAstNode a, PreshaderAstNode b) =>
+            new(op, HasDynamicParam: a.HasDynamicParam || b.HasDynamicParam, Args: [a, b]);
+
+        while (ptr < end)
+        {
+            var op = (EMaterialPreshaderOpcodeUe427) code[ptr++];
+            switch (op)
+            {
+                case EMaterialPreshaderOpcodeUe427.Nop:
+                    break;
+                case EMaterialPreshaderOpcodeUe427.ConstantZero:
+                    ops.Add("0");
+                    stack.Push(new PreshaderAstNode("Const", ConstValue: [0f, 0f, 0f, 0f]));
+                    break;
+                case EMaterialPreshaderOpcodeUe427.Constant:
+                    if (ptr + 16 > end) { ptr = end; break; }
+                    var c0 = BinaryPrimitives.ReadSingleLittleEndian(code[ptr..]);
+                    var c1 = BinaryPrimitives.ReadSingleLittleEndian(code[(ptr + 4)..]);
+                    var c2 = BinaryPrimitives.ReadSingleLittleEndian(code[(ptr + 8)..]);
+                    var c3 = BinaryPrimitives.ReadSingleLittleEndian(code[(ptr + 12)..]);
+                    ptr += 16;
+                    ops.Add($"Const({c0:0.###},{c1:0.###},{c2:0.###},{c3:0.###})");
+                    stack.Push(new PreshaderAstNode("Const", ConstValue: [c0, c1, c2, c3]));
+                    break;
+                case EMaterialPreshaderOpcodeUe427.ScalarParameter:
+                    if (use2ByteParam)
+                    {
+                        if (ptr + 2 > end) { ptr = end; break; }
+                        var idx = BinaryPrimitives.ReadUInt16LittleEndian(code[ptr..]);
+                        ptr += 2;
+                        var p = idx < set.UniformScalarParameters.Length ? set.UniformScalarParameters[idx] : null;
+                        var pName = p?.ParameterInfo?.Name.Text ?? p?.ParameterName;
+                        var pAssoc = (p?.ParameterInfo?.Association ?? EMaterialParameterAssociation.GlobalParameter).ToString();
+                        var pIndex = p?.ParameterInfo?.Index ?? -1;
+                        var evalV = scalarParameter(idx);
+                        var defV = p?.DefaultValue ?? evalV;
+                        var valid = !string.IsNullOrEmpty(pName) && pName != "None";
+                        ops.Add(valid ? $"Scalar({pName})" : $"Scalar#{idx}");
+                        stack.Push(new PreshaderAstNode(
+                            "ScalarParam",
+                            ConstValue: [evalV, evalV, evalV, evalV],
+                            DefaultValue: [defV, defV, defV, defV],
+                            ParamName: valid ? pName : null,
+                            ParamAssociation: pAssoc,
+                            ParamIndex: pIndex,
+                            HasDynamicParam: valid));
+                    }
+                    else
+                    {
+                        if (ptr + 7 > end) { ptr = end; break; }
+                        var (pName, pAssoc, pIndex) = ReadHashedParameterInfo(code, ref ptr, names);
+                        var valid = !string.IsNullOrEmpty(pName) && pName != "None";
+                        var matchIdx = valid ? Array.FindIndex(set.UniformScalarParameters, x => string.Equals(x.ParameterInfo?.Name.Text ?? x.ParameterName, pName, StringComparison.OrdinalIgnoreCase)) : -1;
+                        var evalV = matchIdx >= 0 ? scalarParameter(matchIdx) : (slotEvalFallback.Length > 0 ? slotEvalFallback[0] : 0f);
+                        var defV = matchIdx >= 0 ? set.UniformScalarParameters[matchIdx].DefaultValue : evalV;
+                        ops.Add(valid ? $"Scalar({pName})" : "ScalarHashed");
+                        stack.Push(new PreshaderAstNode(
+                            "ScalarParam",
+                            ConstValue: [evalV, evalV, evalV, evalV],
+                            DefaultValue: [defV, defV, defV, defV],
+                            ParamName: valid ? pName : null,
+                            ParamAssociation: pAssoc.ToString(),
+                            ParamIndex: pIndex,
+                            HasDynamicParam: valid));
+                    }
+                    break;
+                case EMaterialPreshaderOpcodeUe427.VectorParameter:
+                    if (use2ByteParam)
+                    {
+                        if (ptr + 2 > end) { ptr = end; break; }
+                        var idx = BinaryPrimitives.ReadUInt16LittleEndian(code[ptr..]);
+                        ptr += 2;
+                        var p = idx < set.UniformVectorParameters.Length ? set.UniformVectorParameters[idx] : null;
+                        var pName = p?.ParameterInfo?.Name.Text ?? p?.ParameterName;
+                        var pAssoc = (p?.ParameterInfo?.Association ?? EMaterialParameterAssociation.GlobalParameter).ToString();
+                        var pIndex = p?.ParameterInfo?.Index ?? -1;
+                        var evalV = vectorParameter(idx);
+                        var defC = p?.DefaultValue ?? new FLinearColor(evalV.X, evalV.Y, evalV.Z, evalV.W);
+                        var valid = !string.IsNullOrEmpty(pName) && pName != "None";
+                        ops.Add(valid ? $"Vec({pName})" : $"Vec#{idx}");
+                        stack.Push(new PreshaderAstNode(
+                            "VectorParam",
+                            ConstValue: [evalV.X, evalV.Y, evalV.Z, evalV.W],
+                            DefaultValue: [defC.R, defC.G, defC.B, defC.A],
+                            ParamName: valid ? pName : null,
+                            ParamAssociation: pAssoc,
+                            ParamIndex: pIndex,
+                            HasDynamicParam: valid));
+                    }
+                    else
+                    {
+                        if (ptr + 7 > end) { ptr = end; break; }
+                        var (pName, pAssoc, pIndex) = ReadHashedParameterInfo(code, ref ptr, names);
+                        var valid = !string.IsNullOrEmpty(pName) && pName != "None";
+                        var matchIdx = valid ? Array.FindIndex(set.UniformVectorParameters, x => string.Equals(x.ParameterInfo?.Name.Text ?? x.ParameterName, pName, StringComparison.OrdinalIgnoreCase)) : -1;
+                        var evalV = matchIdx >= 0 ? vectorParameter(matchIdx) : (slotEvalFallback.Length >= 4 ? new Vector4(slotEvalFallback[0], slotEvalFallback[1], slotEvalFallback[2], slotEvalFallback[3]) : Vector4.Zero);
+                        var defC = matchIdx >= 0 ? set.UniformVectorParameters[matchIdx].DefaultValue : new FLinearColor(evalV.X, evalV.Y, evalV.Z, evalV.W);
+                        ops.Add(valid ? $"Vec({pName})" : "VecHashed");
+                        stack.Push(new PreshaderAstNode(
+                            "VectorParam",
+                            ConstValue: [evalV.X, evalV.Y, evalV.Z, evalV.W],
+                            DefaultValue: [defC.R, defC.G, defC.B, defC.A],
+                            ParamName: valid ? pName : null,
+                            ParamAssociation: pAssoc.ToString(),
+                            ParamIndex: pIndex,
+                            HasDynamicParam: valid));
+                    }
+                    break;
+                case EMaterialPreshaderOpcodeUe427.Add:
+                case EMaterialPreshaderOpcodeUe427.Sub:
+                case EMaterialPreshaderOpcodeUe427.Mul:
+                case EMaterialPreshaderOpcodeUe427.Div:
+                case EMaterialPreshaderOpcodeUe427.Fmod:
+                case EMaterialPreshaderOpcodeUe427.Min:
+                case EMaterialPreshaderOpcodeUe427.Max:
+                case EMaterialPreshaderOpcodeUe427.Atan2:
+                {
+                    var b = Pop();
+                    var a = Pop();
+                    ops.Add(op.ToString());
+                    stack.Push(Binary(op.ToString(), a, b));
+                    break;
+                }
+                case EMaterialPreshaderOpcodeUe427.Clamp:
+                {
+                    var maxN = Pop();
+                    var minN = Pop();
+                    var valN = Pop();
+                    ops.Add("Clamp");
+                    stack.Push(new PreshaderAstNode("Clamp", HasDynamicParam: valN.HasDynamicParam || minN.HasDynamicParam || maxN.HasDynamicParam, Args: [valN, minN, maxN]));
+                    break;
+                }
+                case EMaterialPreshaderOpcodeUe427.Dot:
+                case EMaterialPreshaderOpcodeUe427.Cross:
+                {
+                    if (ptr >= end) { ptr = end; break; }
+                    var vt = code[ptr++];
+                    var b = Pop();
+                    var a = Pop();
+                    ops.Add(op.ToString());
+                    stack.Push(new PreshaderAstNode(op.ToString(), DotValueType: vt, HasDynamicParam: a.HasDynamicParam || b.HasDynamicParam, Args: [a, b]));
+                    break;
+                }
+                case EMaterialPreshaderOpcodeUe427.Sin:
+                case EMaterialPreshaderOpcodeUe427.Cos:
+                case EMaterialPreshaderOpcodeUe427.Tan:
+                case EMaterialPreshaderOpcodeUe427.Asin:
+                case EMaterialPreshaderOpcodeUe427.Acos:
+                case EMaterialPreshaderOpcodeUe427.Atan:
+                case EMaterialPreshaderOpcodeUe427.Sqrt:
+                case EMaterialPreshaderOpcodeUe427.Length:
+                case EMaterialPreshaderOpcodeUe427.Saturate:
+                case EMaterialPreshaderOpcodeUe427.Abs:
+                case EMaterialPreshaderOpcodeUe427.Floor:
+                case EMaterialPreshaderOpcodeUe427.Ceil:
+                case EMaterialPreshaderOpcodeUe427.Round:
+                case EMaterialPreshaderOpcodeUe427.Trunc:
+                case EMaterialPreshaderOpcodeUe427.Sign:
+                case EMaterialPreshaderOpcodeUe427.Frac:
+                case EMaterialPreshaderOpcodeUe427.Fractional:
+                case EMaterialPreshaderOpcodeUe427.Log2:
+                case EMaterialPreshaderOpcodeUe427.Log10:
+                {
+                    var a = Pop();
+                    ops.Add(op.ToString());
+                    stack.Push(Unary(op.ToString(), a));
+                    break;
+                }
+                case EMaterialPreshaderOpcodeUe427.ComponentSwizzle:
+                {
+                    if (ptr + 5 > end) { ptr = end; break; }
+                    var numElem = code[ptr];
+                    int[] sw = [code[ptr + 1], code[ptr + 2], code[ptr + 3], code[ptr + 4]];
+                    ptr += 5;
+                    var a = Pop();
+                    ops.Add($"Swizzle({numElem})");
+                    stack.Push(new PreshaderAstNode("Swizzle", SwizzleCount: numElem, SwizzleIndices: sw, HasDynamicParam: a.HasDynamicParam, Args: [a]));
+                    break;
+                }
+                case EMaterialPreshaderOpcodeUe427.AppendVector:
+                {
+                    if (ptr >= end) { ptr = end; break; }
+                    var numA = code[ptr++];
+                    var b = Pop();
+                    var a = Pop();
+                    ops.Add($"Append({numA})");
+                    stack.Push(new PreshaderAstNode("Append", AppendComponentsA: numA, HasDynamicParam: a.HasDynamicParam || b.HasDynamicParam, Args: [a, b]));
+                    break;
+                }
+                case EMaterialPreshaderOpcodeUe427.TextureSize:
+                case EMaterialPreshaderOpcodeUe427.TexelSize:
+                {
+                    if (ptr + 11 > end) { ptr = end; break; }
+                    var (pName, pAssoc, pIndex) = ReadHashedParameterInfo(code, ref ptr, names);
+                    var texIdx = BinaryPrimitives.ReadInt32LittleEndian(code[ptr..]);
+                    ptr += 4;
+                    var sz = resolveTextureSize(pName, pAssoc, pIndex, texIdx);
+                    float[] vals = op == EMaterialPreshaderOpcodeUe427.TexelSize
+                        ? [sz.X > 0f ? 1f / sz.X : 0f, sz.Y > 0f ? 1f / sz.Y : 0f, sz.Z > 0f ? 1f / sz.Z : 0f, 0f]
+                        : [sz.X, sz.Y, sz.Z, 0f];
+                    ops.Add($"{op}({pName ?? texIdx.ToString()})");
+                    stack.Push(new PreshaderAstNode(op.ToString(), ConstValue: vals, ParamName: pName, ParamAssociation: pAssoc.ToString(), ParamIndex: pIndex, TextureIndex: texIdx, HasDynamicParam: false));
+                    break;
+                }
+                case EMaterialPreshaderOpcodeUe427.ExternalTextureCoordinateScaleRotation:
+                case EMaterialPreshaderOpcodeUe427.ExternalTextureCoordinateOffset:
+                {
+                    if (ptr + 22 > end) { ptr = end; break; }
+                    ptr += 22;
+                    float[] vals = op == EMaterialPreshaderOpcodeUe427.ExternalTextureCoordinateScaleRotation ? [1f, 0f, 0f, 1f] : [0f, 0f, 0f, 0f];
+                    ops.Add(op.ToString());
+                    stack.Push(new PreshaderAstNode("Const", ConstValue: vals));
+                    break;
+                }
+                case EMaterialPreshaderOpcodeUe427.RuntimeVirtualTextureUniform:
+                {
+                    if (ptr + 15 > end) { ptr = end; break; }
+                    var (pName, pAssoc, pIndex) = ReadHashedParameterInfo(code, ref ptr, names);
+                    var texIdx = BinaryPrimitives.ReadInt32LittleEndian(code[ptr..]);
+                    var vecIdx = BinaryPrimitives.ReadInt32LittleEndian(code[(ptr + 4)..]);
+                    ptr += 8;
+                    var rv = GetDefaultRvtUniform(vecIdx);
+                    ops.Add($"RVT({vecIdx})");
+                    stack.Push(new PreshaderAstNode("RvtUniform", ConstValue: [rv.X, rv.Y, rv.Z, rv.W], ParamName: pName, ParamAssociation: pAssoc.ToString(), ParamIndex: pIndex, TextureIndex: texIdx, VectorIndex: vecIdx));
+                    break;
+                }
+                default:
+                    ptr = end;
+                    break;
+            }
+        }
+
+        summary = ops.Count > 0 ? string.Join(" -> ", ops) : "Const";
+        return stack.Count > 0 ? stack.Peek() : new PreshaderAstNode("Const", ConstValue: slotEvalFallback);
+    }
+
+    private static PreshaderAstNode EvaluateUe52Ast(
+        FUniformExpressionSet set,
+        ReadOnlySpan<byte> code,
+        int start,
+        int end,
+        CUE4Parse.UE4.Objects.UObject.FName[] names,
+        float[] slotEvalFallback,
+        out string summary)
+    {
+        var stack = new Stack<PreshaderAstNode>();
+        var ops = new List<string>();
+        var ptr = start;
+
+        PreshaderAstNode Pop() => stack.Count > 0 ? stack.Pop() : new PreshaderAstNode("Const", ConstValue: [0f, 0f, 0f, 0f]);
+
+        while (ptr < end)
+        {
+            var op = (EPreshaderOpcodeUe52) code[ptr++];
+            switch (op)
+            {
+                case EPreshaderOpcodeUe52.Nop:
+                    break;
+                case EPreshaderOpcodeUe52.ConstantZero:
+                    if (ptr >= end) { ptr = end; break; }
+                    _ = ReadUe5PreshaderType(set, code, ref ptr, end);
+                    ops.Add("0");
+                    stack.Push(new PreshaderAstNode("Const", ConstValue: [0f, 0f, 0f, 0f]));
+                    break;
+                case EPreshaderOpcodeUe52.Constant:
+                {
+                    if (ptr >= end) { ptr = end; break; }
+                    var (vt, numComp, _) = ReadUe5PreshaderType(set, code, ref ptr, end);
+                    var vals = ReadUe5ConstantPayload(vt, numComp, code, ref ptr, end);
+                    var f4 = new[] { vals.Length > 0 ? (float) vals[0] : 0f, vals.Length > 1 ? (float) vals[1] : 0f, vals.Length > 2 ? (float) vals[2] : 0f, vals.Length > 3 ? (float) vals[3] : 0f };
+                    ops.Add("Const");
+                    stack.Push(new PreshaderAstNode("Const", ConstValue: f4));
+                    break;
+                }
+                case EPreshaderOpcodeUe52.Parameter:
+                {
+                    if (ptr + 2 > end) { ptr = end; break; }
+                    var idx = BinaryPrimitives.ReadUInt16LittleEndian(code[ptr..]);
+                    ptr += 2;
+                    var p = idx < set.UniformNumericParameters.Length ? set.UniformNumericParameters[idx] : null;
+                    var pName = p?.ParameterInfo?.Name.Text;
+                    var pAssoc = (p?.ParameterInfo?.Association ?? EMaterialParameterAssociation.GlobalParameter).ToString();
+                    var pIndex = p?.ParameterInfo?.Index ?? -1;
+                    var valid = !string.IsNullOrEmpty(pName) && pName != "None";
+                    var isScalar = p?.ParameterType is EMaterialParameterType.Scalar or EMaterialParameterType.StaticSwitch;
+                    var astOp = p?.ParameterType switch
+                    {
+                        EMaterialParameterType.Scalar when valid => "ScalarParam",
+                        EMaterialParameterType.Vector or EMaterialParameterType.DoubleVector when valid => "VectorParam",
+                        _ => "Const"
+                    };
+                    float[] defF = p?.ParameterType switch
+                    {
+                        EMaterialParameterType.Scalar when p.Value is float sf => [sf, sf, sf, sf],
+                        EMaterialParameterType.Vector when p.Value is FLinearColor lc => [lc.R, lc.G, lc.B, lc.A],
+                        EMaterialParameterType.DoubleVector when p.Value is FVector4 v4 => [(float) v4.X, (float) v4.Y, (float) v4.Z, (float) v4.W],
+                        _ => slotEvalFallback
+                    };
+                    ops.Add(valid ? $"{(isScalar ? "Scalar" : "Vec")}({pName})" : $"Param#{idx}");
+                    stack.Push(new PreshaderAstNode(astOp, ConstValue: slotEvalFallback, DefaultValue: defF, ParamName: valid ? pName : null, ParamAssociation: pAssoc, ParamIndex: pIndex, HasDynamicParam: astOp != "Const"));
+                    break;
+                }
+                case EPreshaderOpcodeUe52.Add:
+                case EPreshaderOpcodeUe52.Sub:
+                case EPreshaderOpcodeUe52.Mul:
+                case EPreshaderOpcodeUe52.Div:
+                case EPreshaderOpcodeUe52.Fmod:
+                case EPreshaderOpcodeUe52.Min:
+                case EPreshaderOpcodeUe52.Max:
+                case EPreshaderOpcodeUe52.Atan2:
+                case EPreshaderOpcodeUe52.Less:
+                case EPreshaderOpcodeUe52.Greater:
+                case EPreshaderOpcodeUe52.LessEqual:
+                case EPreshaderOpcodeUe52.GreaterEqual:
+                {
+                    var b = Pop();
+                    var a = Pop();
+                    ops.Add(op.ToString());
+                    stack.Push(new PreshaderAstNode(op.ToString(), HasDynamicParam: a.HasDynamicParam || b.HasDynamicParam, Args: [a, b]));
+                    break;
+                }
+                case EPreshaderOpcodeUe52.Clamp:
+                {
+                    var maxN = Pop();
+                    var minN = Pop();
+                    var valN = Pop();
+                    ops.Add("Clamp");
+                    stack.Push(new PreshaderAstNode("Clamp", HasDynamicParam: valN.HasDynamicParam || minN.HasDynamicParam || maxN.HasDynamicParam, Args: [valN, minN, maxN]));
+                    break;
+                }
+                case EPreshaderOpcodeUe52.Sin:
+                case EPreshaderOpcodeUe52.Cos:
+                case EPreshaderOpcodeUe52.Tan:
+                case EPreshaderOpcodeUe52.Asin:
+                case EPreshaderOpcodeUe52.Acos:
+                case EPreshaderOpcodeUe52.Atan:
+                case EPreshaderOpcodeUe52.Sqrt:
+                case EPreshaderOpcodeUe52.Rcp:
+                case EPreshaderOpcodeUe52.Length:
+                case EPreshaderOpcodeUe52.Normalize:
+                case EPreshaderOpcodeUe52.Saturate:
+                case EPreshaderOpcodeUe52.Abs:
+                case EPreshaderOpcodeUe52.Floor:
+                case EPreshaderOpcodeUe52.Ceil:
+                case EPreshaderOpcodeUe52.Round:
+                case EPreshaderOpcodeUe52.Trunc:
+                case EPreshaderOpcodeUe52.Sign:
+                case EPreshaderOpcodeUe52.Frac:
+                case EPreshaderOpcodeUe52.Fractional:
+                case EPreshaderOpcodeUe52.Log2:
+                case EPreshaderOpcodeUe52.Log10:
+                case EPreshaderOpcodeUe52.Neg:
+                {
+                    var a = Pop();
+                    ops.Add(op.ToString());
+                    stack.Push(new PreshaderAstNode(op.ToString(), HasDynamicParam: a.HasDynamicParam, Args: [a]));
+                    break;
+                }
+                case EPreshaderOpcodeUe52.ComponentSwizzle:
+                {
+                    if (ptr + 5 > end) { ptr = end; break; }
+                    var numElem = code[ptr];
+                    int[] sw = [code[ptr + 1], code[ptr + 2], code[ptr + 3], code[ptr + 4]];
+                    ptr += 5;
+                    var a = Pop();
+                    ops.Add($"Swizzle({numElem})");
+                    stack.Push(new PreshaderAstNode("Swizzle", SwizzleCount: numElem, SwizzleIndices: sw, HasDynamicParam: a.HasDynamicParam, Args: [a]));
+                    break;
+                }
+                case EPreshaderOpcodeUe52.AppendVector:
+                {
+                    var b = Pop();
+                    var a = Pop();
+                    ops.Add("Append");
+                    stack.Push(new PreshaderAstNode("Append", AppendComponentsA: 1, HasDynamicParam: a.HasDynamicParam || b.HasDynamicParam, Args: [a, b]));
+                    break;
+                }
+                case EPreshaderOpcodeUe52.Dot:
+                case EPreshaderOpcodeUe52.Cross:
+                {
+                    var b = Pop();
+                    var a = Pop();
+                    ops.Add(op.ToString());
+                    stack.Push(new PreshaderAstNode(op.ToString(), DotValueType: MCT_Float3, HasDynamicParam: a.HasDynamicParam || b.HasDynamicParam, Args: [a, b]));
+                    break;
+                }
+                default:
+                    // Jump / Struct / dynamic flow fallback to evaluated constant
+                    summary = ops.Count > 0 ? string.Join(" -> ", ops) + " (fallback)" : "Const";
+                    return new PreshaderAstNode("Const", ConstValue: slotEvalFallback);
+            }
+        }
+
+        summary = ops.Count > 0 ? string.Join(" -> ", ops) : "Const";
+        return stack.Count > 0 ? stack.Peek() : new PreshaderAstNode("Const", ConstValue: slotEvalFallback);
     }
 
     /// <summary>
@@ -393,7 +986,8 @@ public static class NativeMaterialUniforms
             }
         }
 
-        return new Result(constants, evaluated, usesRvt);
+        var slotAsts = BuildPreshaderSlotAsts(set, constants, preshaderBaseOffset, scalarParameter, vectorParameter, ResolveTextureSize);
+        return new Result(constants, evaluated, usesRvt, slotAsts);
     }
 
     private static Vector4 GetDefaultRvtUniform(int vecIdx) => vecIdx switch

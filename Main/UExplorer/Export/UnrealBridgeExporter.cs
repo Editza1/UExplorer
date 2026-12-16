@@ -1381,31 +1381,67 @@ public static partial class UnrealBridgeExporter
         return niagaraJsonPath;
     }
 
-    private static (string MatJsonPath, string MatT3dPath) WriteMaterialFiles(MaterialAsset matAsset, string outDir, HashSet<string>? visitedMaterials = null)
+    private static (string MatJsonPath, string MatT3dPath) WriteMaterialFiles(
+        MaterialAsset matAsset,
+        string outDir,
+        HashSet<string>? visitedMaterials = null,
+        bool forceAsVariantRoot = false,
+        MaterialAsset? variantSourceMat = null,
+        string? variantExportNameOverride = null,
+        string? variantPermKey = null)
     {
         visitedMaterials ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        visitedMaterials.Add(matAsset.CookedMaterial?.GetPathName() ?? matAsset.Name);
+        var propsSource = variantSourceMat ?? matAsset;
+        var rootAsset = matAsset.RootMaterialAsset();
+        var rootVisitId = rootAsset.CookedMaterial?.GetPathName() ?? rootAsset.Name;
+        var visitKey = forceAsVariantRoot && !string.IsNullOrEmpty(variantPermKey)
+            ? $"__PERM__:{rootVisitId}:{variantPermKey}"
+            : (matAsset.CookedMaterial?.GetPathName() ?? matAsset.Name);
+        visitedMaterials.Add(visitKey);
 
         var texDir = Path.Combine(outDir, "Textures");
         Directory.CreateDirectory(texDir);
 
-        var graph = UeMaterialGraphBuilder.Build(matAsset);
+        var graph = UeMaterialGraphBuilder.Build(propsSource);
         var t3d = UeMaterialGraphBuilder.ExportToUeT3D(graph);
         var t3dPath = Path.Combine(outDir, "material_nodes.t3d");
         File.WriteAllText(t3dPath, t3d);
 
         var exportedTextures = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var exportedTexturePaths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var exportedTextureMetadata = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+        var texKeyByPkgPath = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        string RegisterTexture(UTexture texObj, string? samplerSource = null)
+        {
+            var pkgPath = GetPakPackagePath(texObj);
+            var lookupKey = !string.IsNullOrWhiteSpace(pkgPath) ? pkgPath : (texObj.GetPathName() ?? texObj.Name);
+            if (!texKeyByPkgPath.TryGetValue(lookupKey, out var texKey))
+            {
+                var baseKey = SanitizeName(texObj.Name);
+                texKey = baseKey;
+                if (exportedTextures.ContainsKey(texKey) &&
+                    (!exportedTexturePaths.TryGetValue(texKey, out var existingPkg) ||
+                     !string.Equals(existingPkg, pkgPath, StringComparison.OrdinalIgnoreCase)))
+                {
+                    texKey = $"{baseKey}__{ShortHash6(lookupKey)}";
+                }
+                texKeyByPkgPath[lookupKey] = texKey;
+            }
+
+            if (!exportedTextures.ContainsKey(texKey) && TrySaveTexturePng(texObj, texDir, texKey) is { } pngPath)
+            {
+                exportedTextures[texKey] = pngPath;
+                exportedTexturePaths[texKey] = pkgPath;
+                exportedTextureMetadata[texKey] = BuildTextureMetadataEntry(texKey, texObj, pkgPath, pngPath, samplerSource);
+            }
+            return texKey;
+        }
+
         foreach (var node in graph.Nodes)
         {
-            if (node.PreviewTexture is { } tex && !exportedTextures.ContainsKey(tex.Name))
-            {
-                if (TrySaveTexturePng(tex, texDir) is { } pngPath)
-                {
-                    exportedTextures[tex.Name] = pngPath;
-                    exportedTexturePaths[tex.Name] = GetPakPackagePath(tex);
-                }
-            }
+            if (node.PreviewTexture is { } tex)
+                RegisterTexture(tex);
         }
 
         var graphNodes = new List<object>(graph.Nodes.Count);
@@ -1485,17 +1521,26 @@ public static partial class UnrealBridgeExporter
         var vsTextureSlots = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var psTextureParamNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var vsTextureParamNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var psTextureSamplerSources = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var vsTextureSamplerSources = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var distTextureSamplerSources = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        IReadOnlyList<object> psInputSignature = [];
+        IReadOnlyList<object> psOutputSignature = [];
+        IReadOnlyList<object> vsInputSignature = [];
+        IReadOnlyList<object> vsOutputSignature = [];
+        IReadOnlyList<object> distInputSignature = [];
+        IReadOnlyList<object> distOutputSignature = [];
         var evaluatedCbSlots = new List<float[]>();
         var cbSlotParamNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        var compoundScalarSlotKeys = new List<(string ParamName, int Slot, int Comp)>();
-        var compoundVectorSlotKeys = new List<(string ParamName, int Slot)>();
+        IReadOnlyList<NativeMaterialUniforms.PreshaderSlotAst> preshaderSlotAsts = [];
         var parameterCollections = new List<object>();
         var psLooseTextureRegs = new List<string>();
         var psShaderType = string.Empty;
         try
         {
             var shaderSets = matAsset.GetNativeShaders(validateOnDevice: false);
-            var primarySet = shaderSets.FirstOrDefault(s => s.UniformSet is not null && s.Shaders.Count > 0)
+            var primarySet = shaderSets.FirstOrDefault(s => s.UniformSet is not null && s.Shaders.Any(sh => sh.Container is { Kind: ENativeBytecodeKind.Dxbc } && sh.Bytecode.Length > 0))
+                             ?? shaderSets.FirstOrDefault(s => s.UniformSet is not null && s.Shaders.Count > 0)
                              ?? shaderSets.FirstOrDefault(s => s.Shaders.Count > 0);
             // Non-surface domains are compiled into their own (non base pass) pixel shaders: pick that one so the translator sees
             // the real output layout (post process / UI: emissive+opacity, light function: greyscale, volume: VBufferA/B).
@@ -1514,7 +1559,10 @@ public static partial class UnrealBridgeExporter
             {
                 foreach (var set in shaderSets)
                 {
-                    domainShader = set.Shaders.FirstOrDefault(sh => sh.ShaderType.StartsWith(pref, StringComparison.Ordinal) && sh.Bytecode.Length > 0);
+                    domainShader = set.Shaders.FirstOrDefault(sh =>
+                        sh.Container is { Kind: ENativeBytecodeKind.Dxbc } &&
+                        sh.ShaderType.StartsWith(pref, StringComparison.Ordinal) &&
+                        sh.Bytecode.Length > 0);
                     if (domainShader is not null)
                     {
                         primarySet = set;
@@ -1525,17 +1573,28 @@ public static partial class UnrealBridgeExporter
             }
             if (primarySet is not null)
             {
-                // Prefer Niagara VF pixel shader when present so ParticleColor & DynamicParameter aren't constant-folded away
+                // Prefer DXBC Niagara VF pixel shader when present so ParticleColor & DynamicParameter aren't constant-folded away
+                static bool IsDxbcShader(NativeShaderEntry s) =>
+                    s.Container is { Kind: ENativeBytecodeKind.Dxbc } && s.Code is not null && s.Bytecode.Length > 0;
+
                 var ps = domainShader ?? primarySet.Shaders.FirstOrDefault(s =>
+                             IsDxbcShader(s) &&
                              s.ShaderType.Contains("TBasePassPS", StringComparison.OrdinalIgnoreCase) &&
                              (s.VertexFactory.Contains("NiagaraMesh", StringComparison.OrdinalIgnoreCase) ||
                               s.VertexFactory.Contains("NiagaraSprite", StringComparison.OrdinalIgnoreCase) ||
                               s.VertexFactory.Contains("NiagaraRibbon", StringComparison.OrdinalIgnoreCase)))
+                         ?? primarySet.Shaders.FirstOrDefault(s =>
+                             IsDxbcShader(s) &&
+                             s.ShaderType.Contains("TBasePassPS", StringComparison.OrdinalIgnoreCase) &&
+                             s.VertexFactory.Contains("FLocalVertexFactory", StringComparison.OrdinalIgnoreCase))
+                         ?? primarySet.Shaders.FirstOrDefault(s => IsDxbcShader(s) && s.ShaderType.Contains("TBasePassPS", StringComparison.OrdinalIgnoreCase))
+                         ?? primarySet.Shaders.FirstOrDefault(s => IsDxbcShader(s) && s.Stage == ENativeShaderStage.Pixel)
                          ?? primarySet.Shaders.FirstOrDefault(s => s.ShaderType.Contains("TBasePassPS", StringComparison.OrdinalIgnoreCase))
                          ?? primarySet.Shaders.FirstOrDefault(s => s.ShaderType.Contains("PS", StringComparison.Ordinal));
 
                 var (matResources, _) = matAsset.ResolveNativeMaterialResourceLayout(primarySet);
                 var resourceParamNames = new string?[matResources.Length];
+                var resourceSamplerSources = new string?[matResources.Length];
                 if (primarySet.UniformSet is { } texUniforms)
                 {
                     var texParams = texUniforms.UniformTextureParameters ?? [];
@@ -1546,20 +1605,25 @@ public static partial class UnrealBridgeExporter
                         _ => -1
                     };
                     var pSlot = 0;
-                    void RecordTexParamName(string? pName)
+                    void RecordTexParamInfo(string? pName, string? samplerSrc)
                     {
-                        if (pSlot < resourceParamNames.Length && !string.IsNullOrWhiteSpace(pName) && pName != "None")
-                            resourceParamNames[pSlot] = pName;
+                        if (pSlot < resourceParamNames.Length)
+                        {
+                            if (!string.IsNullOrWhiteSpace(pName) && pName != "None")
+                                resourceParamNames[pSlot] = pName;
+                            if (!string.IsNullOrWhiteSpace(samplerSrc))
+                                resourceSamplerSources[pSlot] = samplerSrc;
+                        }
                         pSlot += 2;
                     }
                     var nonVirtualCount = virtualTypeIndex >= 0 ? virtualTypeIndex : texParams.Length;
                     for (var typeIdx = 0; typeIdx < nonVirtualCount; typeIdx++)
                     {
                         foreach (var param in texParams[typeIdx] ?? [])
-                            RecordTexParamName(param.ParameterInfo?.Name.Text ?? param.ParameterName);
+                            RecordTexParamInfo(param.ParameterInfo?.Name.Text ?? param.ParameterName, param.SamplerSource.ToString());
                     }
                     foreach (var _ in texUniforms.UniformExternalTextureParameters ?? [])
-                        RecordTexParamName(null);
+                        RecordTexParamInfo(null, null);
                     foreach (var stack in texUniforms.VTStacks ?? [])
                     {
                         pSlot++;
@@ -1569,7 +1633,7 @@ public static partial class UnrealBridgeExporter
                     if (virtualTypeIndex >= 0 && virtualTypeIndex < texParams.Length)
                     {
                         foreach (var vtParam in texParams[virtualTypeIndex] ?? [])
-                            RecordTexParamName(vtParam.ParameterInfo?.Name.Text ?? vtParam.ParameterName);
+                            RecordTexParamInfo(vtParam.ParameterInfo?.Name.Text ?? vtParam.ParameterName, vtParam.SamplerSource.ToString());
                     }
                     pSlot += 2;
                     if (pSlot != resourceParamNames.Length && texUniforms.UniformBufferLayoutInitializer?.Resources is { } layoutResources)
@@ -1593,6 +1657,7 @@ public static partial class UnrealBridgeExporter
                                         if (!string.IsNullOrWhiteSpace(pName) && pName != "None")
                                             resourceParamNames[ri] = pName;
                                     }
+                                    resourceSamplerSources[ri] ??= p.SamplerSource.ToString();
                                 }
                             }
                         }
@@ -1603,6 +1668,7 @@ public static partial class UnrealBridgeExporter
                 {
                     psVertexFactory = ps.VertexFactory ?? string.Empty;
                     psShaderType = ps.ShaderType;
+                    (psInputSignature, psOutputSignature) = ExtractDxbcSignatures(ps.Code);
                     pixelShaderAsm = ps.Disassembly ??= D3D11NativeShaderDevice.Disassemble(ps) ?? string.Empty;
                     if (!string.IsNullOrWhiteSpace(pixelShaderAsm))
                         File.WriteAllText(Path.Combine(outDir, "pixel_shader.asm"), pixelShaderAsm);
@@ -1639,14 +1705,14 @@ public static partial class UnrealBridgeExporter
                                 texEntry.Resource >= 0 && texEntry.Resource < matResources.Length &&
                                 matResources[texEntry.Resource] is { } texObj)
                             {
-                                psTextureSlots[$"t{texEntry.Register}"] = texObj.Name;
+                                var regKey = $"t{texEntry.Register}";
+                                var samplerSrc = resourceSamplerSources[texEntry.Resource];
+                                var texKey = RegisterTexture(texObj, samplerSrc);
+                                psTextureSlots[regKey] = texKey;
                                 if (resourceParamNames[texEntry.Resource] is { Length: > 0 } pName)
-                                    psTextureParamNames[$"t{texEntry.Register}"] = pName;
-                                if (!exportedTextures.ContainsKey(texObj.Name) && TrySaveTexturePng(texObj, texDir) is { } pngPath)
-                                {
-                                    exportedTextures[texObj.Name] = pngPath;
-                                    exportedTexturePaths[texObj.Name] = GetPakPackagePath(texObj);
-                                }
+                                    psTextureParamNames[regKey] = pName;
+                                if (!string.IsNullOrWhiteSpace(samplerSrc))
+                                    psTextureSamplerSources[regKey] = samplerSrc;
                             }
                         }
                     }
@@ -1654,11 +1720,13 @@ public static partial class UnrealBridgeExporter
 
                 // Export Distortion pass PS when present across any shader set (Translucent Refraction materials)
                 var distPs = shaderSets.SelectMany(set => set.Shaders).FirstOrDefault(s =>
+                    s.Container is { Kind: ENativeBytecodeKind.Dxbc } &&
                     s.Stage == ENativeShaderStage.Pixel &&
                     s.ShaderType.Contains("Distortion", StringComparison.OrdinalIgnoreCase) &&
                     s.Code is not null && s.Bytecode.Length > 0);
                 if (distPs is not null)
                 {
+                    (distInputSignature, distOutputSignature) = ExtractDxbcSignatures(distPs.Code);
                     distortionShaderAsm = distPs.Disassembly ??= D3D11NativeShaderDevice.Disassemble(distPs) ?? string.Empty;
                     if (!string.IsNullOrWhiteSpace(distortionShaderAsm))
                         File.WriteAllText(Path.Combine(outDir, "distortion_shader.asm"), distortionShaderAsm);
@@ -1678,14 +1746,14 @@ public static partial class UnrealBridgeExporter
                                 texEntry.Resource >= 0 && texEntry.Resource < matResources.Length &&
                                 matResources[texEntry.Resource] is { } texObj)
                             {
-                                distTextureSlots[$"t{texEntry.Register}"] = texObj.Name;
+                                var regKey = $"t{texEntry.Register}";
+                                var samplerSrc = resourceSamplerSources[texEntry.Resource];
+                                var texKey = RegisterTexture(texObj, samplerSrc);
+                                distTextureSlots[regKey] = texKey;
                                 if (resourceParamNames[texEntry.Resource] is { Length: > 0 } pName)
-                                    distTextureParamNames[$"t{texEntry.Register}"] = pName;
-                                if (!exportedTextures.ContainsKey(texObj.Name) && TrySaveTexturePng(texObj, texDir) is { } pngPath)
-                                {
-                                    exportedTextures[texObj.Name] = pngPath;
-                                    exportedTexturePaths[texObj.Name] = GetPakPackagePath(texObj);
-                                }
+                                    distTextureParamNames[regKey] = pName;
+                                if (!string.IsNullOrWhiteSpace(samplerSrc))
+                                    distTextureSamplerSources[regKey] = samplerSrc;
                             }
                         }
                     }
@@ -1739,6 +1807,7 @@ public static partial class UnrealBridgeExporter
                 vsMpcCbSlots = bestVsMpcSlots;
                 if (vs is { Code: not null, Bytecode.Length: > 0 })
                 {
+                    (vsInputSignature, vsOutputSignature) = ExtractDxbcSignatures(vs.Code);
                     if (bestVsInfo is not null)
                     {
                         foreach (var texEntry in bestVsInfo.Textures)
@@ -1748,14 +1817,14 @@ public static partial class UnrealBridgeExporter
                                 texEntry.Resource >= 0 && texEntry.Resource < matResources.Length &&
                                 matResources[texEntry.Resource] is { } texObj)
                             {
-                                vsTextureSlots[$"t{texEntry.Register}"] = texObj.Name;
+                                var regKey = $"t{texEntry.Register}";
+                                var samplerSrc = resourceSamplerSources[texEntry.Resource];
+                                var texKey = RegisterTexture(texObj, samplerSrc);
+                                vsTextureSlots[regKey] = texKey;
                                 if (resourceParamNames[texEntry.Resource] is { Length: > 0 } pName)
-                                    vsTextureParamNames[$"t{texEntry.Register}"] = pName;
-                                if (!exportedTextures.ContainsKey(texObj.Name) && TrySaveTexturePng(texObj, texDir) is { } pngPath)
-                                {
-                                    exportedTextures[texObj.Name] = pngPath;
-                                    exportedTexturePaths[texObj.Name] = GetPakPackagePath(texObj);
-                                }
+                                    vsTextureParamNames[regKey] = pName;
+                                if (!string.IsNullOrWhiteSpace(samplerSrc))
+                                    vsTextureSamplerSources[regKey] = samplerSrc;
                             }
                         }
                     }
@@ -1764,8 +1833,9 @@ public static partial class UnrealBridgeExporter
                         File.WriteAllText(Path.Combine(outDir, "vertex_shader.asm"), vertexShaderAsm);
                 }
 
-                // Export exact evaluated Material constant buffer float4 slots (cbMat[0..N]) & per-slot parameter names
-                if (matAsset.BuildNativeMaterialBuffer(primarySet) is { Constants.Length: >= 16 } evalBuf)
+                // Export exact evaluated Material constant buffer float4 slots (cbMat[0..N]) & per-slot parameter ASTs
+                var cbSourceMat = forceAsVariantRoot ? propsSource : matAsset;
+                if (cbSourceMat.BuildNativeMaterialBuffer(primarySet, includeMiOverrides: !forceAsVariantRoot) is { Constants.Length: >= 16 } evalBuf)
                 {
                     var slotCount = evalBuf.Constants.Length / 16;
                     for (var si = 0; si < slotCount; si++)
@@ -1780,88 +1850,32 @@ public static partial class UnrealBridgeExporter
                         });
                     }
 
-                    var uSet = primarySet.UniformSet;
+                    preshaderSlotAsts = evalBuf.SlotAsts ?? [];
+
                     const string compChars = "xyzw";
-                    foreach (var (offset, _, trace) in evalBuf.Evaluated)
+                    foreach (var slotAst in preshaderSlotAsts)
                     {
-                        var slot = offset / 16;
-                        var comp = (offset % 16) / 4;
-                        var compChar = compChars[Math.Clamp(comp, 0, 3)];
-
-                        string? paramName = null;
-                        var isSelectionAlpha = false;
-
-                        var mNamed = Regex.Match(trace, @"(?:Param|Vec|DVec)\[(\d+):([^\]]+)\]");
-                        if (mNamed.Success)
+                        var rootNode = slotAst.Root;
+                        if (rootNode.Op == "VectorParam" && !string.IsNullOrWhiteSpace(rootNode.ParamName))
                         {
-                            paramName = mNamed.Groups[2].Value.Trim();
+                            cbSlotParamNames.TryAdd($"{slotAst.SlotIndex}", rootNode.ParamName);
+                            for (var ci = 0; ci < 4; ci++)
+                                cbSlotParamNames.TryAdd($"{slotAst.SlotIndex}.{compChars[ci]}", rootNode.ParamName);
                         }
-                        else
+                        else if (rootNode.Op == "ScalarParam" && !string.IsNullOrWhiteSpace(rootNode.ParamName))
                         {
-                            var mScalar = Regex.Match(trace, @"Scalar\[(\d+)\]");
-                            if (mScalar.Success && int.TryParse(mScalar.Groups[1].Value, out var sIdx) &&
-                                uSet is not null && sIdx >= 0 && sIdx < uSet.UniformScalarParameters.Length)
-                            {
-                                paramName = uSet.UniformScalarParameters[sIdx].ParameterInfo.Name.PlainText;
-                            }
-                            else
-                            {
-                                var mVec = Regex.Match(trace, @"Vec\[(\d+)\]");
-                                if (mVec.Success && int.TryParse(mVec.Groups[1].Value, out var vIdx) &&
-                                    uSet is not null && vIdx >= 0 && vIdx < uSet.UniformVectorParameters.Length)
-                                {
-                                    paramName = uSet.UniformVectorParameters[vIdx].ParameterInfo.Name.PlainText;
-                                }
-                                else
-                                {
-                                    var mInfo = Regex.Match(trace, @"(?:Scalar|Vec)\(([^,]+),");
-                                    if (mInfo.Success)
-                                        paramName = mInfo.Groups[1].Value.Trim();
-                                }
-                            }
+                            var compChar = compChars[Math.Clamp(slotAst.ComponentOffset, 0, 3)];
+                            cbSlotParamNames.TryAdd($"{slotAst.SlotIndex}.{compChar}", rootNode.ParamName);
                         }
-
-                        var colonIdx = trace.IndexOf(": ", StringComparison.Ordinal);
-                        var traceRhs = colonIdx >= 0 ? trace.Substring(colonIdx + 2).Trim() : trace;
-                        var isSafeDivClamp = Regex.IsMatch(traceRhs,
-                            @"^(?:Scalar|Param)\[[^\]]+\][^->]*(?:->\s*Swizzle\([^)]*\))?\s*->\s*Const\(0,0,0,0\)\s*->\s*Max(?:\s*->\s*Swizzle\([^)]*\))?$");
-                        var isCompound = !isSafeDivClamp && (
-                            traceRhs.StartsWith("Const(", StringComparison.Ordinal) ||
-                            traceRhs.StartsWith("Zero", StringComparison.Ordinal) ||
-                            Regex.IsMatch(traceRhs, @"\b(?:Add|Sub|Mul|Div|Fmod|Min|Max|Clamp|Sin|Cos|Tan|Asin|Acos|Atan|Atan2|Dot|Cross|Sqrt|Rcp|Length|Normalize|Saturate|Abs|Floor|Ceil|Round|Trunc|Sign|Frac|Fractional|Log2|Log10|Neg|Append)\b"));
-
-                        var isVecSlot = offset % 16 == 0 &&
-                            (trace.StartsWith("vector[", StringComparison.Ordinal) || Regex.IsMatch(trace, @"\([34]c\)|Float[34]"));
-
-                        if (isCompound)
+                        else if (rootNode.Op == "Swizzle" &&
+                                 rootNode.SwizzleCount == 1 &&
+                                 rootNode.SwizzleIndices is { Length: >= 1 } swIdx &&
+                                 swIdx[0] == 3 &&
+                                 rootNode.Args is { Count: >= 1 } args &&
+                                 string.Equals(args[0].ParamName, "SelectionColor", StringComparison.OrdinalIgnoreCase))
                         {
-                            if (isVecSlot)
-                            {
-                                var pVecName = $"PreshaderVec_{slot}";
-                                if (cbSlotParamNames.TryAdd($"{slot}", pVecName))
-                                    compoundVectorSlotKeys.Add((pVecName, slot));
-                                cbSlotParamNames.TryAdd($"{slot}.{compChar}", pVecName);
-                            }
-                            else
-                            {
-                                var pScalarName = $"Preshader_{slot}_{comp}";
-                                if (cbSlotParamNames.TryAdd($"{slot}.{compChar}", pScalarName))
-                                    compoundScalarSlotKeys.Add((pScalarName, slot, comp));
-                            }
-                        }
-                        else if (!string.IsNullOrWhiteSpace(paramName) && paramName != "None")
-                        {
-                            if (paramName.Equals("SelectionColor", StringComparison.OrdinalIgnoreCase) &&
-                                trace.Contains("Swizzle(n=1,3", StringComparison.OrdinalIgnoreCase))
-                            {
-                                isSelectionAlpha = true;
-                            }
-                            var finalName = isSelectionAlpha ? "SelectionColor.a" : paramName;
-                            if (offset % 16 == 0 && !isSelectionAlpha && isVecSlot)
-                            {
-                                cbSlotParamNames.TryAdd($"{slot}", finalName);
-                            }
-                            cbSlotParamNames.TryAdd($"{slot}.{compChar}", finalName);
+                            var compChar = compChars[Math.Clamp(slotAst.ComponentOffset, 0, 3)];
+                            cbSlotParamNames.TryAdd($"{slotAst.SlotIndex}.{compChar}", "SelectionColor.a");
                         }
                     }
                 }
@@ -1934,14 +1948,16 @@ public static partial class UnrealBridgeExporter
 
                 if (primarySet.UniformSet is { } uniforms)
                 {
-                    cbVectorCount = uniforms.UniformVectorPreshaders.Length;
+                    cbVectorCount = Math.Max(evaluatedCbSlots.Count, uniforms.UniformVectorPreshaders.Length);
                     foreach (var sp in uniforms.UniformScalarParameters)
                     {
                         var name = sp.ParameterInfo.Name.PlainText;
                         if (!string.IsNullOrWhiteSpace(name))
                         {
+                            var assoc = sp.ParameterInfo?.Association.ToString() ?? "GlobalParameter";
+                            var pIdx = sp.ParameterInfo?.Index ?? -1;
                             scalarParams[name] = sp.DefaultValue;
-                            orderedScalarParams.Add(new { Name = name, Value = sp.DefaultValue });
+                            orderedScalarParams.Add(new { Name = name, Association = assoc, Index = pIdx, Value = sp.DefaultValue });
                         }
                     }
                     foreach (var vp in uniforms.UniformVectorParameters)
@@ -1949,9 +1965,11 @@ public static partial class UnrealBridgeExporter
                         var name = vp.ParameterInfo.Name.PlainText;
                         if (!string.IsNullOrWhiteSpace(name))
                         {
+                            var assoc = vp.ParameterInfo?.Association.ToString() ?? "GlobalParameter";
+                            var pIdx = vp.ParameterInfo?.Index ?? -1;
                             var rgba = new[] { vp.DefaultValue.R, vp.DefaultValue.G, vp.DefaultValue.B, vp.DefaultValue.A };
                             vectorParams[name] = rgba;
-                            orderedVectorParams.Add(new { Name = name, Value = rgba });
+                            orderedVectorParams.Add(new { Name = name, Association = assoc, Index = pIdx, Value = rgba });
                         }
                     }
                 }
@@ -1959,38 +1977,59 @@ public static partial class UnrealBridgeExporter
         }
         catch { }
 
-        // If this is a Material Instance (by actual ExportType / UMaterialInstance), ALWAYS export its
-        // parent material and overrides so UE5 creates a real UMaterialInstanceConstant (never flattened
-        // into a UMaterial just because it has static-switch permutations).
+        // Static-Permutation Variant Parents:
+        // If this MI alters static switches or base property overrides compared to its direct parent,
+        // synthesize/reference a dedicated variant UMaterial parent (`Material_<Root>__Perm_<Key>`) compiled
+        // from the active static-switch shader bytecode while preserving MI scalar/vector/texture overrides.
         string? parentMaterialJson = null;
+        string? variantParentName = null;
+        var effectivePermKey = variantPermKey ?? propsSource.GetEffectiveStaticPermutationKey();
         var instanceScalarOverrides = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
         var instanceVectorOverrides = new Dictionary<string, float[]>(StringComparer.OrdinalIgnoreCase);
         var instanceTextureOverrides = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        var staticSwitchParameters = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        var instanceScalarEntries = new List<object>();
+        var instanceVectorEntries = new List<object>();
+        var instanceTextureEntries = new List<object>();
+        var staticSwitchParameters = propsSource.GetEffectiveStaticSwitches();
 
-        try
+        var isActualMi = !forceAsVariantRoot &&
+                         (matAsset.CookedMaterial is UMaterialInstance ||
+                          (matAsset.CookedMaterial?.ExportType?.Contains("MaterialInstance", StringComparison.OrdinalIgnoreCase) ?? false));
+
+        if (isActualMi && matAsset.CookedMaterial is UMaterialInstance)
         {
-            var staticParamsStruct = matAsset.CookedMaterial?.GetOrDefault<CUE4Parse.UE4.Assets.Objects.FStructFallback?>("StaticParameters")
-                ?? matAsset.CookedMaterial?.GetOrDefault<CUE4Parse.UE4.Assets.Objects.FStructFallback?>("CachedExpressionData");
-            var switches = staticParamsStruct?.GetOrDefault<CUE4Parse.UE4.Assets.Objects.FStructFallback[]>("StaticSwitchParameters", []) ?? [];
-            foreach (var sw in switches)
+            var parentPermKey = matAsset.Parent?.GetEffectiveStaticPermutationKey() ?? string.Empty;
+            var needsVariantParent = !string.IsNullOrEmpty(effectivePermKey) &&
+                                     !string.Equals(effectivePermKey, parentPermKey, StringComparison.Ordinal);
+
+            if (needsVariantParent)
             {
-                var info = sw.GetOrDefault<FMaterialParameterInfo?>("ParameterInfo");
-                var pName = info?.Name.Text;
-                if (!string.IsNullOrWhiteSpace(pName) && pName != "None")
+                var permOwner = matAsset.GetStaticPermutationOwner();
+                var variantDirName = $"Material_{SanitizeName(rootAsset.Name)}__Perm_{effectivePermKey}";
+                variantParentName = variantDirName;
+                var parentRootDir = Directory.GetParent(outDir)?.FullName ?? outDir;
+                var variantDir = Path.Combine(parentRootDir, variantDirName);
+                var expectedVariantJson = Path.Combine(variantDir, "material.json");
+                var variantVisitKey = $"__PERM__:{rootVisitId}:{effectivePermKey}";
+                if (visitedMaterials.Contains(variantVisitKey))
                 {
-                    staticSwitchParameters[pName] = sw.GetOrDefault("Value", false);
+                    parentMaterialJson = File.Exists(expectedVariantJson) ? expectedVariantJson : null;
+                }
+                else
+                {
+                    Directory.CreateDirectory(variantDir);
+                    var (vJson, _) = WriteMaterialFiles(
+                        permOwner,
+                        variantDir,
+                        visitedMaterials,
+                        forceAsVariantRoot: true,
+                        variantSourceMat: matAsset,
+                        variantExportNameOverride: variantDirName,
+                        variantPermKey: effectivePermKey);
+                    parentMaterialJson = vJson;
                 }
             }
-        }
-        catch { }
-
-        var isActualMi = matAsset.CookedMaterial is UMaterialInstance ||
-                         (matAsset.CookedMaterial?.ExportType?.Contains("MaterialInstance", StringComparison.OrdinalIgnoreCase) ?? false);
-
-        if (isActualMi && matAsset.CookedMaterial is UMaterialInstance mi)
-        {
-            if (matAsset.Parent is { } parentMat)
+            else if (matAsset.Parent is { } parentMat)
             {
                 var parentRootDir = Directory.GetParent(outDir)?.FullName ?? outDir;
                 var parentDir = Path.Combine(parentRootDir, GetUniqueMaterialExportName(parentMat));
@@ -2008,64 +2047,37 @@ public static partial class UnrealBridgeExporter
                 }
             }
 
-            var miScalars = mi is UMaterialInstanceConstant mic
-                ? mic.ScalarParameterValues
-                : mi.GetOrDefault("ScalarParameterValues", Array.Empty<FScalarParameterValue>());
-            foreach (var sp in miScalars)
-            {
-                var pName = sp.ParameterInfo?.Name.Text ?? sp.Name;
-                if (!string.IsNullOrWhiteSpace(pName) && pName != "None")
-                    instanceScalarOverrides[pName] = sp.ParameterValue;
-            }
+            matAsset.GetDirectOverrideParametersWithInfo(
+                flattenHierarchy: needsVariantParent,
+                out var directScalars,
+                out var directVectors,
+                out var directTextures);
 
-            var miVectors = mi is UMaterialInstanceConstant micV
-                ? micV.VectorParameterValues
-                : mi.GetOrDefault("VectorParameterValues", Array.Empty<FVectorParameterValue>());
-            foreach (var vp in miVectors)
+            foreach (var sp in directScalars)
             {
-                var pName = vp.ParameterInfo?.Name.Text ?? vp.Name;
-                if (!string.IsNullOrWhiteSpace(pName) && pName != "None" && vp.ParameterValue is { } col)
-                    instanceVectorOverrides[pName] = new[] { col.R, col.G, col.B, col.A };
+                instanceScalarOverrides[sp.Name] = sp.Value;
+                instanceScalarEntries.Add(new { sp.Name, sp.Association, sp.Index, sp.Value });
             }
-            foreach (var dv in mi.GetOrDefault<CUE4Parse.UE4.Assets.Objects.FStructFallback[]>("DoubleVectorParameterValues", []))
+            foreach (var vp in directVectors)
             {
-                var info = dv.GetOrDefault<FMaterialParameterInfo?>("ParameterInfo");
-                var pName = info?.Name.Text;
-                if (string.IsNullOrWhiteSpace(pName) || pName == "None") continue;
-                var val = dv.GetOrDefault<CUE4Parse.UE4.Objects.Core.Math.FVector4>("ParameterValue");
-                instanceVectorOverrides[pName] = new[] { val.X, val.Y, val.Z, val.W };
+                var rgba = new[] { vp.Value.X, vp.Value.Y, vp.Value.Z, vp.Value.W };
+                instanceVectorOverrides[vp.Name] = rgba;
+                instanceVectorEntries.Add(new { vp.Name, vp.Association, vp.Index, Value = rgba });
             }
-
-            var miTextures = mi is UMaterialInstanceConstant micT
-                ? micT.TextureParameterValues
-                : mi.GetOrDefault("TextureParameterValues", Array.Empty<FTextureParameterValue>());
-            foreach (var tp in miTextures)
+            foreach (var tp in directTextures)
             {
-                var pName = tp.ParameterInfo?.Name.Text ?? tp.Name;
-                if (string.IsNullOrWhiteSpace(pName) || pName == "None") continue;
-                if (tp.ParameterValue?.Load<UTexture>() is { } texObj)
+                if (tp.Texture is { } texObj)
                 {
-                    instanceTextureOverrides[pName] = texObj.Name;
-                    if (!exportedTextures.ContainsKey(texObj.Name) && TrySaveTexturePng(texObj, texDir) is { } pngPath)
+                    var texKey = RegisterTexture(texObj);
+                    instanceTextureOverrides[tp.Name] = texKey;
+                    instanceTextureEntries.Add(new
                     {
-                        exportedTextures[texObj.Name] = pngPath;
-                        exportedTexturePaths[texObj.Name] = GetPakPackagePath(texObj);
-                    }
-                }
-            }
-
-            // Override compound preshader constants with this MI's exact evaluated values
-            foreach (var (pName, slot, comp) in compoundScalarSlotKeys)
-            {
-                if (slot >= 0 && slot < evaluatedCbSlots.Count && comp >= 0 && comp < 4)
-                    instanceScalarOverrides[pName] = evaluatedCbSlots[slot][comp];
-            }
-            foreach (var (pName, slot) in compoundVectorSlotKeys)
-            {
-                if (slot >= 0 && slot < evaluatedCbSlots.Count)
-                {
-                    var s = evaluatedCbSlots[slot];
-                    instanceVectorOverrides[pName] = new[] { s[0], s[1], s[2], s[3] };
+                        tp.Name,
+                        tp.Association,
+                        tp.Index,
+                        TextureKey = texKey,
+                        PackagePath = GetPakPackagePath(texObj)
+                    });
                 }
             }
         }
@@ -2088,7 +2100,7 @@ public static partial class UnrealBridgeExporter
             try { blendableOutputAlpha = rootMat.GetOrDefault("BlendableOutputAlpha", false); } catch { }
         }
 
-        var exportName = GetUniqueMaterialExportName(matAsset);
+        var exportName = variantExportNameOverride ?? GetUniqueMaterialExportName(matAsset);
         // Extract CachedExpressionData.FunctionInfos (Engine MFs + Game MF_* assets) for 1:1 recognition & auto-export
         var functionInfos = MaterialFunctionMiner.ExtractFunctionInfos(matAsset.CookedMaterial ?? matAsset.RootMaterial());
         var referencedMaterialFunctions = new List<object>();
@@ -2110,33 +2122,58 @@ public static partial class UnrealBridgeExporter
             }
         }
 
+        var engineVersion = matAsset.CookedMaterial?.Owner?.Provider?.Versions.Game.ToString() ?? "Unknown";
+        var effectivePackagePath = forceAsVariantRoot && !string.IsNullOrEmpty(effectivePermKey)
+            ? $"{GetPakPackagePath(rootAsset.CookedMaterial, rootAsset.Name)}__Perm_{effectivePermKey}"
+            : GetPakPackagePath(matAsset.CookedMaterial, matAsset.Name);
+
         var payload = new
         {
+            EngineVersion = engineVersion,
             PsShaderType = psShaderType,
             PsLooseTextureRegs = psLooseTextureRegs,
+            PsInputSignature = psInputSignature,
+            PsOutputSignature = psOutputSignature,
+            VsInputSignature = vsInputSignature,
+            VsOutputSignature = vsOutputSignature,
+            DistInputSignature = distInputSignature,
+            DistOutputSignature = distOutputSignature,
             BlendableLocation = blendableLocation,
             BlendablePriority = blendablePriority,
             IsBlendable = isBlendable,
             BlendableOutputAlpha = blendableOutputAlpha,
             Name = exportName,
-            OriginalName = matAsset.Name,
-            AssetExportType = matAsset.CookedMaterial?.ExportType ?? "Material",
-            PackagePath = GetPakPackagePath(matAsset.CookedMaterial, matAsset.Name),
+            OriginalName = forceAsVariantRoot ? exportName : matAsset.Name,
+            AssetExportType = forceAsVariantRoot ? "Material" : (matAsset.CookedMaterial?.ExportType ?? "Material"),
+            PackagePath = effectivePackagePath,
             FunctionInfos = functionInfos,
             ReferencedMaterialFunctions = referencedMaterialFunctions,
-            IsMaterialInstance = isActualMi && parentMaterialJson is not null,
-            IsMaterialInstanceDynamic = matAsset.CookedMaterial is UMaterialInstanceDynamic,
-            ParentName = matAsset.Parent?.Name,
-            ParentPath = matAsset.Parent?.CookedMaterial is not null ? GetPakPackagePath(matAsset.Parent.CookedMaterial) : null,
-            ParentMaterialJson = parentMaterialJson,
+            IsMaterialInstance = !forceAsVariantRoot && isActualMi && parentMaterialJson is not null,
+            IsMaterialInstanceDynamic = !forceAsVariantRoot && matAsset.CookedMaterial is UMaterialInstanceDynamic,
+            ParentName = forceAsVariantRoot ? variantParentName : (variantParentName ?? matAsset.Parent?.Name),
+            VariantParentName = variantParentName,
+            StaticPermutationKey = effectivePermKey,
+            ParentPath = forceAsVariantRoot ? null : (matAsset.Parent?.CookedMaterial is not null ? GetPakPackagePath(matAsset.Parent.CookedMaterial) : null),
+            ParentMaterialJson = forceAsVariantRoot ? null : parentMaterialJson,
             InstanceScalarOverrides = instanceScalarOverrides,
             InstanceVectorOverrides = instanceVectorOverrides,
             InstanceTextureOverrides = instanceTextureOverrides,
+            InstanceScalarEntries = instanceScalarEntries,
+            InstanceVectorEntries = instanceVectorEntries,
+            InstanceTextureEntries = instanceTextureEntries,
             StaticSwitchParameters = staticSwitchParameters,
-            BlendMode = matAsset.BlendMode.ToString(),
-            ShadingModel = matAsset.ShadingModel.ToString(),
-            MaterialDomain = matAsset.MaterialDomain.ToString(),
-            TwoSided = matAsset.TwoSided,
+            BlendMode = propsSource.BlendMode.ToString(),
+            ShadingModel = propsSource.ShadingModel.ToString(),
+            ShadingModels = propsSource.GetEffectiveShadingModels(),
+            MaterialDomain = propsSource.MaterialDomain.ToString(),
+            TwoSided = propsSource.TwoSided,
+            OpacityMaskClipValue = propsSource.OpacityMaskClipValue,
+            DitherOpacityMask = propsSource.DitherOpacityMask,
+            TangentSpaceNormal = propsSource.TangentSpaceNormal,
+            CastDynamicShadowAsMasked = propsSource.CastDynamicShadowAsMasked,
+            TranslucencyLightingMode = propsSource.TranslucencyLightingMode.ToString(),
+            AllowTranslucentCustomDepthWrites = propsSource.AllowTranslucentCustomDepthWrites,
+            RefractionMethod = propsSource.RefractionMethod,
             T3dFile = t3dPath,
             PixelShaderAsm = pixelShaderAsm,
             VertexShaderAsm = vertexShaderAsm,
@@ -2145,6 +2182,7 @@ public static partial class UnrealBridgeExporter
             DistViewCbSlot = distViewCbSlot,
             DistTextureSlots = distTextureSlots,
             DistTextureParamNames = distTextureParamNames,
+            DistTextureSamplerSources = distTextureSamplerSources,
             ScalarParameters = scalarParams,
             VectorParameters = vectorParams,
             CbVectorCount = cbVectorCount,
@@ -2161,13 +2199,17 @@ public static partial class UnrealBridgeExporter
             VsTextureSlots = vsTextureSlots,
             PsTextureParamNames = psTextureParamNames,
             VsTextureParamNames = vsTextureParamNames,
+            PsTextureSamplerSources = psTextureSamplerSources,
+            VsTextureSamplerSources = vsTextureSamplerSources,
             EvaluatedCbSlots = evaluatedCbSlots,
             CbSlotParamNames = cbSlotParamNames,
+            PreshaderSlotAsts = preshaderSlotAsts,
             ParameterCollections = parameterCollections,
             OrderedScalarParams = orderedScalarParams,
             OrderedVectorParams = orderedVectorParams,
             Textures = exportedTextures,
             TexturePaths = exportedTexturePaths,
+            TextureMetadata = exportedTextureMetadata,
             GraphNodes = graphNodes,
             GraphLinks = graphLinks,
             NodeCount = graph.Nodes.Count + 1,
@@ -2214,11 +2256,81 @@ public static partial class UnrealBridgeExporter
         File.WriteAllText(objPath, sb.ToString());
     }
 
-    private static string? TrySaveTexturePng(UTexture tex, string texDir)
+    private static (IReadOnlyList<object> Inputs, IReadOnlyList<object> Outputs) ExtractDxbcSignatures(byte[]? code)
+    {
+        if (code is null || code.Length < 32 || !DxbcContainer.TryReadSignatures(code, out var inputs, out var outputs))
+            return ([], []);
+
+        static IReadOnlyList<object> Project(DxbcContainer.DxbcSignatureElement[] elems) =>
+            elems.Select(e => (object) new
+            {
+                e.SemanticName,
+                e.SemanticIndex,
+                e.SystemValueType,
+                e.ComponentType,
+                e.Register,
+                e.Mask,
+                e.ReadWriteMask,
+                e.Stream
+            }).ToArray();
+
+        return (Project(inputs), Project(outputs));
+    }
+
+    private static string ShortHash6(string text)
+    {
+        var hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text ?? string.Empty));
+        return Convert.ToHexString(hash.AsSpan(0, 3)).ToLowerInvariant();
+    }
+
+    private static object BuildTextureMetadataEntry(
+        string key,
+        UTexture texObj,
+        string pkgPath,
+        string pngPath,
+        string? samplerSource)
+    {
+        var pxFmt = texObj.PlatformData?.PixelFormat;
+        if (string.IsNullOrWhiteSpace(pxFmt))
+            pxFmt = texObj.Format.ToString();
+
+        var isVt = false;
+        try
+        {
+            isVt = texObj.GetOrDefault("VirtualTextureStreaming", false) || texObj.PlatformData?.VTData is not null;
+        }
+        catch { }
+
+        return new
+        {
+            Key = key,
+            Name = texObj.Name,
+            PackagePath = pkgPath,
+            ObjectPath = texObj.GetPathName(),
+            PngPath = pngPath,
+            SRGB = texObj.SRGB,
+            CompressionSettings = texObj.CompressionSettings.ToString(),
+            LODGroup = texObj.LODGroup.ToString(),
+            Filter = texObj.Filter.ToString(),
+            AddressX = texObj.GetTextureAddressX().ToString(),
+            AddressY = texObj.GetTextureAddressY().ToString(),
+            PixelFormat = pxFmt,
+            IsNormalMap = texObj.IsNormalMap,
+            IsHDR = texObj.IsHDR,
+            IsVirtualTexture = isVt,
+            IsCube = texObj.ExportType.Contains("Cube", StringComparison.OrdinalIgnoreCase),
+            IsVolume = texObj.ExportType.Contains("Volume", StringComparison.OrdinalIgnoreCase),
+            SizeX = texObj.PlatformData?.SizeX ?? 0,
+            SizeY = texObj.PlatformData?.SizeY ?? 0,
+            SamplerSource = samplerSource ?? "SSM_FromTextureAsset"
+        };
+    }
+
+    private static string? TrySaveTexturePng(UTexture tex, string texDir, string? fileNameOverride = null)
     {
         try
         {
-            var safe = SanitizeName(tex.Name);
+            var safe = SanitizeName(string.IsNullOrWhiteSpace(fileNameOverride) ? tex.Name : fileNameOverride);
             var outPath = Path.Combine(texDir, $"{safe}.png");
             if (File.Exists(outPath))
                 return outPath;

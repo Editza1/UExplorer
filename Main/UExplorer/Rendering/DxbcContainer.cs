@@ -78,4 +78,124 @@ public readonly record struct DxbcContainer(int Offset, int Length, ENativeBytec
 
         return false;
     }
+
+    public readonly record struct DxbcSignatureElement(
+        string SemanticName,
+        uint SemanticIndex,
+        uint SystemValueType,
+        uint ComponentType,
+        uint Register,
+        byte Mask,
+        byte ReadWriteMask,
+        uint Stream = 0);
+
+    public static bool TryReadSignatures(
+        ReadOnlySpan<byte> blob,
+        out DxbcSignatureElement[] inputs,
+        out DxbcSignatureElement[] outputs)
+    {
+        inputs = [];
+        outputs = [];
+
+        if (blob.Length < 32)
+            return false;
+
+        if (blob[0] != (byte)'D' ||
+            blob[1] != (byte)'X' ||
+            blob[2] != (byte)'B' ||
+            blob[3] != (byte)'C')
+        {
+            if (!TryFind(blob, out var container))
+                return false;
+            blob = blob.Slice(container.Offset, container.Length);
+        }
+
+        var chunkCount = BinaryPrimitives.ReadUInt32LittleEndian(blob[28..]);
+        if (chunkCount == 0 || chunkCount > 256 || 32 + (long)chunkCount * 4 > blob.Length)
+            return false;
+
+        for (var i = 0; i < chunkCount; i++)
+        {
+            var chunkOffset = (int)BinaryPrimitives.ReadUInt32LittleEndian(blob[(32 + i * 4)..]);
+            if (chunkOffset < 32 || chunkOffset + 8 > blob.Length)
+                continue;
+
+            var fourCC = BinaryPrimitives.ReadUInt32LittleEndian(blob[chunkOffset..]);
+            var chunkSize = (int)BinaryPrimitives.ReadUInt32LittleEndian(blob[(chunkOffset + 4)..]);
+            if (chunkSize < 8 || chunkOffset + 8L + chunkSize > blob.Length)
+                continue;
+
+            var data = blob.Slice(chunkOffset + 8, chunkSize);
+            switch (fourCC)
+            {
+                case 0x4E475349: // 'ISGN'
+                    inputs = ParseSignatureChunk(data, isExtended: false);
+                    break;
+                case 0x31475349: // 'ISG1'
+                    inputs = ParseSignatureChunk(data, isExtended: true);
+                    break;
+                case 0x4E47534F: // 'OSGN'
+                    outputs = ParseSignatureChunk(data, isExtended: false);
+                    break;
+                case 0x3147534F: // 'OSG1'
+                    outputs = ParseSignatureChunk(data, isExtended: true);
+                    break;
+            }
+        }
+
+        return inputs.Length > 0 || outputs.Length > 0;
+    }
+
+    private static DxbcSignatureElement[] ParseSignatureChunk(ReadOnlySpan<byte> data, bool isExtended)
+    {
+        if (data.Length < 8)
+            return [];
+
+        var elementCount = (int)BinaryPrimitives.ReadUInt32LittleEndian(data[0..]);
+        var stride = isExtended ? 32 : 24;
+        if (elementCount <= 0 || elementCount > 512 || 8 + (long)elementCount * stride > data.Length)
+            return [];
+
+        var result = new DxbcSignatureElement[elementCount];
+        for (var i = 0; i < elementCount; i++)
+        {
+            var rec = data.Slice(8 + i * stride, stride);
+            uint stream = 0;
+            int o = 0;
+            if (isExtended)
+            {
+                stream = BinaryPrimitives.ReadUInt32LittleEndian(rec[0..]);
+                o = 4;
+            }
+
+            var nameOffset = (int)BinaryPrimitives.ReadUInt32LittleEndian(rec[o..]);
+            var semanticIndex = BinaryPrimitives.ReadUInt32LittleEndian(rec[(o + 4)..]);
+            var systemValueType = BinaryPrimitives.ReadUInt32LittleEndian(rec[(o + 8)..]);
+            var componentType = BinaryPrimitives.ReadUInt32LittleEndian(rec[(o + 12)..]);
+            var register = BinaryPrimitives.ReadUInt32LittleEndian(rec[(o + 16)..]);
+            var mask = rec[o + 20];
+            var readWriteMask = rec[o + 21];
+
+            var semanticName = string.Empty;
+            if (nameOffset >= 8 && nameOffset < data.Length)
+            {
+                var tail = data[nameOffset..];
+                var nul = tail.IndexOf((byte)0);
+                var len = nul >= 0 ? nul : tail.Length;
+                semanticName = global::System.Text.Encoding.ASCII.GetString(tail[..len]);
+            }
+
+            result[i] = new DxbcSignatureElement(
+                semanticName,
+                semanticIndex,
+                systemValueType,
+                componentType,
+                register,
+                mask,
+                readWriteMask,
+                stream);
+        }
+
+        return result;
+    }
 }

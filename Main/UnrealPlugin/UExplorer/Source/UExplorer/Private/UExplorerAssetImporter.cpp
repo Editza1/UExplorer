@@ -622,6 +622,39 @@ UMaterialInterface* FUExplorerAssetImporter::ImportMaterialFromJson(const FStrin
 	TMap<FString, UTexture2D*> ImportedTextures;
 	const TSharedPtr<FJsonObject>* TexPathsObj = nullptr;
 	MatObj->TryGetObjectField(TEXT("TexturePaths"), TexPathsObj);
+	const TSharedPtr<FJsonObject>* TexMetaRoot = nullptr;
+	MatObj->TryGetObjectField(TEXT("TextureMetadata"), TexMetaRoot);
+
+	auto ParseAddrMode = [](const FString& S, TextureAddress Fallback) -> TextureAddress
+	{
+		if (S.Contains(TEXT("Clamp"))) return TA_Clamp;
+		if (S.Contains(TEXT("Mirror"))) return TA_Mirror;
+		if (S.Contains(TEXT("Wrap"))) return TA_Wrap;
+		return Fallback;
+	};
+	auto ParseCompMode = [](const FString& S, bool bNormal, bool bMask) -> TextureCompressionSettings
+	{
+		if (bNormal || S.Contains(TEXT("Normalmap"))) return TC_Normalmap;
+		if (S.Contains(TEXT("Masks"))) return TC_Masks;
+		if (S.Contains(TEXT("Grayscale"))) return TC_Grayscale;
+		if (S.Contains(TEXT("Alpha"))) return TC_Alpha;
+		if (S.Contains(TEXT("VectorDisplacementmap"))) return TC_VectorDisplacementmap;
+		if (S.Contains(TEXT("Displacementmap"))) return TC_Displacementmap;
+		if (S.Contains(TEXT("HDR_Compressed")) || S.Contains(TEXT("HDRCompressed"))) return TC_HDR_Compressed;
+		if (S.Contains(TEXT("HDR"))) return TC_HDR;
+		if (S.Contains(TEXT("BC7"))) return TC_BC7;
+		if (S.Contains(TEXT("Default"))) return TC_Default;
+		return bMask ? TC_Masks : TC_Default;
+	};
+	auto ParseFilterMode = [](const FString& S, TextureFilter Fallback) -> TextureFilter
+	{
+		if (S.Contains(TEXT("Nearest"))) return TF_Nearest;
+		if (S.Contains(TEXT("Bilinear"))) return TF_Bilinear;
+		if (S.Contains(TEXT("Trilinear"))) return TF_Trilinear;
+		if (S.Contains(TEXT("Default"))) return TF_Default;
+		return Fallback;
+	};
+
 	const TSharedPtr<FJsonObject>* TexturesObj = nullptr;
 	if (MatObj->TryGetObjectField(TEXT("Textures"), TexturesObj) && TexturesObj)
 	{
@@ -635,10 +668,82 @@ UMaterialInterface* FUExplorerAssetImporter::ImportMaterialFromJson(const FStrin
 				(*TexPathsObj)->TryGetStringField(TexName, TexPkgPath);
 			}
 			const FString TexDestFolder = PackagePathToDestFolder(TexPkgPath, FallbackTexDestFolder);
-			const bool bIsNormal = TexName.Contains(TEXT("Normal")) || TexName.EndsWith(TEXT("_N"));
-			const bool bIsMask = !bIsNormal && (TexName.Contains(TEXT("_S")) || TexName.Contains(TEXT("Mask")) || TexName.Contains(TEXT("ARM")) || TexName.Contains(TEXT("ORM")));
+
+			TSharedPtr<FJsonObject> MetaObj;
+			if (TexMetaRoot && (*TexMetaRoot).IsValid())
+			{
+				const TSharedPtr<FJsonObject>* FoundMeta = nullptr;
+				if ((*TexMetaRoot)->TryGetObjectField(TexName, FoundMeta) && FoundMeta)
+				{
+					MetaObj = *FoundMeta;
+				}
+			}
+
+			bool bIsNormal = false;
+			bool bIsMask = false;
+			FString CompStr;
+			if (MetaObj.IsValid())
+			{
+				MetaObj->TryGetStringField(TEXT("CompressionSettings"), CompStr);
+				MetaObj->TryGetBoolField(TEXT("IsNormalMap"), bIsNormal);
+				bIsNormal = bIsNormal || CompStr.Contains(TEXT("Normalmap"));
+				bIsMask = !bIsNormal && CompStr.Contains(TEXT("Masks"));
+			}
+			else
+			{
+				bIsNormal = TexName.Contains(TEXT("Normal")) || TexName.EndsWith(TEXT("_N"));
+				bIsMask = !bIsNormal && (TexName.Contains(TEXT("_S")) || TexName.Contains(TEXT("Mask")) || TexName.Contains(TEXT("ARM")) || TexName.Contains(TEXT("ORM")));
+			}
+
 			if (UTexture2D* Tex = ImportTexturePng(PngPath, TexDestFolder, bIsNormal, bIsMask))
 			{
+				if (MetaObj.IsValid())
+				{
+					bool bChanged = false;
+					const TextureCompressionSettings WantComp = ParseCompMode(CompStr, bIsNormal, bIsMask);
+					if (Tex->CompressionSettings != WantComp)
+					{
+						Tex->CompressionSettings = WantComp;
+						bChanged = true;
+					}
+					bool bMetaSrgb = Tex->SRGB;
+					if (MetaObj->TryGetBoolField(TEXT("SRGB"), bMetaSrgb))
+					{
+						const bool bWantSrgb = bIsNormal ? false : bMetaSrgb;
+						if (Tex->SRGB != bWantSrgb)
+						{
+							Tex->SRGB = bWantSrgb;
+							bChanged = true;
+						}
+					}
+					FString AddrXStr, AddrYStr, FilterStr;
+					if (MetaObj->TryGetStringField(TEXT("AddressX"), AddrXStr) && !AddrXStr.IsEmpty())
+					{
+						const TextureAddress WantX = ParseAddrMode(AddrXStr, Tex->AddressX);
+						if (Tex->AddressX != WantX) { Tex->AddressX = WantX; bChanged = true; }
+					}
+					if (MetaObj->TryGetStringField(TEXT("AddressY"), AddrYStr) && !AddrYStr.IsEmpty())
+					{
+						const TextureAddress WantY = ParseAddrMode(AddrYStr, Tex->AddressY);
+						if (Tex->AddressY != WantY) { Tex->AddressY = WantY; bChanged = true; }
+					}
+					if (MetaObj->TryGetStringField(TEXT("Filter"), FilterStr) && !FilterStr.IsEmpty())
+					{
+						const TextureFilter WantFilter = ParseFilterMode(FilterStr, Tex->Filter);
+						if (Tex->Filter != WantFilter) { Tex->Filter = WantFilter; bChanged = true; }
+					}
+					bool bMetaVT = false;
+					if (MetaObj->TryGetBoolField(TEXT("IsVirtualTexture"), bMetaVT) && Tex->VirtualTextureStreaming != bMetaVT)
+					{
+						Tex->VirtualTextureStreaming = bMetaVT;
+						bChanged = true;
+					}
+					if (bChanged)
+					{
+						Tex->PostEditChange();
+						Tex->MarkPackageDirty();
+					}
+				}
 				ImportedTextures.Add(TexName, Tex);
 			}
 		}
@@ -786,58 +891,152 @@ UMaterialInterface* FUExplorerAssetImporter::ImportMaterialFromJson(const FStrin
 			{
 				MI->SetParentEditorOnly(ParentMat);
 
-				const TSharedPtr<FJsonObject>* ScalarOverrides = nullptr;
-				if (MatObj->TryGetObjectField(TEXT("InstanceScalarOverrides"), ScalarOverrides) && ScalarOverrides)
+				auto MakeParamInfo = [](const FString& Name, const FString& AssocStr, int32 Index) -> FMaterialParameterInfo
 				{
-					for (const auto& Pair : (*ScalarOverrides)->Values)
+					EMaterialParameterAssociation Assoc = GlobalParameter;
+					if (AssocStr.Contains(TEXT("Layer"))) Assoc = LayerParameter;
+					else if (AssocStr.Contains(TEXT("Blend"))) Assoc = BlendParameter;
+					return FMaterialParameterInfo(FName(*Name), Assoc, Index);
+				};
+
+				const TArray<TSharedPtr<FJsonValue>>* ScalarEntries = nullptr;
+				if (MatObj->TryGetArrayField(TEXT("InstanceScalarEntries"), ScalarEntries) && ScalarEntries && ScalarEntries->Num() > 0)
+				{
+					for (const TSharedPtr<FJsonValue>& Val : *ScalarEntries)
 					{
-						const FString ParamName(Pair.Key);
-						MI->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(FName(*ParamName)), static_cast<float>(Pair.Value->AsNumber()));
+						const TSharedPtr<FJsonObject> Obj = Val.IsValid() ? Val->AsObject() : nullptr;
+						if (!Obj.IsValid()) continue;
+						FString Name, AssocStr;
+						double Value = 0.0;
+						double IndexD = INDEX_NONE;
+						if (Obj->TryGetStringField(TEXT("Name"), Name) && Obj->TryGetNumberField(TEXT("Value"), Value))
+						{
+							Obj->TryGetStringField(TEXT("Association"), AssocStr);
+							Obj->TryGetNumberField(TEXT("Index"), IndexD);
+							MI->SetScalarParameterValueEditorOnly(MakeParamInfo(Name, AssocStr, static_cast<int32>(IndexD)), static_cast<float>(Value));
+						}
+					}
+				}
+				else
+				{
+					const TSharedPtr<FJsonObject>* ScalarOverrides = nullptr;
+					if (MatObj->TryGetObjectField(TEXT("InstanceScalarOverrides"), ScalarOverrides) && ScalarOverrides)
+					{
+						for (const auto& Pair : (*ScalarOverrides)->Values)
+						{
+							const FString ParamName(Pair.Key);
+							MI->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(FName(*ParamName)), static_cast<float>(Pair.Value->AsNumber()));
+						}
 					}
 				}
 
-				const TSharedPtr<FJsonObject>* VectorOverrides = nullptr;
-				if (MatObj->TryGetObjectField(TEXT("InstanceVectorOverrides"), VectorOverrides) && VectorOverrides)
+				const TArray<TSharedPtr<FJsonValue>>* VectorEntries = nullptr;
+				if (MatObj->TryGetArrayField(TEXT("InstanceVectorEntries"), VectorEntries) && VectorEntries && VectorEntries->Num() > 0)
 				{
-					for (const auto& Pair : (*VectorOverrides)->Values)
+					for (const TSharedPtr<FJsonValue>& Val : *VectorEntries)
 					{
-						const FString ParamName(Pair.Key);
+						const TSharedPtr<FJsonObject> Obj = Val.IsValid() ? Val->AsObject() : nullptr;
+						if (!Obj.IsValid()) continue;
+						FString Name, AssocStr;
+						double IndexD = INDEX_NONE;
 						const TArray<TSharedPtr<FJsonValue>>* Arr = nullptr;
-						if (Pair.Value->TryGetArray(Arr) && Arr && Arr->Num() >= 3)
+						if (Obj->TryGetStringField(TEXT("Name"), Name) && Obj->TryGetArrayField(TEXT("Value"), Arr) && Arr && Arr->Num() >= 3)
 						{
+							Obj->TryGetStringField(TEXT("Association"), AssocStr);
+							Obj->TryGetNumberField(TEXT("Index"), IndexD);
 							const float R = static_cast<float>((*Arr)[0]->AsNumber());
 							const float G = static_cast<float>((*Arr)[1]->AsNumber());
 							const float B = static_cast<float>((*Arr)[2]->AsNumber());
 							const float A = (Arr->Num() >= 4) ? static_cast<float>((*Arr)[3]->AsNumber()) : 1.0f;
-							MI->SetVectorParameterValueEditorOnly(FMaterialParameterInfo(FName(*ParamName)), FLinearColor(R, G, B, A));
+							MI->SetVectorParameterValueEditorOnly(MakeParamInfo(Name, AssocStr, static_cast<int32>(IndexD)), FLinearColor(R, G, B, A));
+						}
+					}
+				}
+				else
+				{
+					const TSharedPtr<FJsonObject>* VectorOverrides = nullptr;
+					if (MatObj->TryGetObjectField(TEXT("InstanceVectorOverrides"), VectorOverrides) && VectorOverrides)
+					{
+						for (const auto& Pair : (*VectorOverrides)->Values)
+						{
+							const FString ParamName(Pair.Key);
+							const TArray<TSharedPtr<FJsonValue>>* Arr = nullptr;
+							if (Pair.Value->TryGetArray(Arr) && Arr && Arr->Num() >= 3)
+							{
+								const float R = static_cast<float>((*Arr)[0]->AsNumber());
+								const float G = static_cast<float>((*Arr)[1]->AsNumber());
+								const float B = static_cast<float>((*Arr)[2]->AsNumber());
+								const float A = (Arr->Num() >= 4) ? static_cast<float>((*Arr)[3]->AsNumber()) : 1.0f;
+								MI->SetVectorParameterValueEditorOnly(FMaterialParameterInfo(FName(*ParamName)), FLinearColor(R, G, B, A));
+							}
 						}
 					}
 				}
 
-				const TSharedPtr<FJsonObject>* TextureOverrides = nullptr;
-				if (MatObj->TryGetObjectField(TEXT("InstanceTextureOverrides"), TextureOverrides) && TextureOverrides)
+				const TArray<TSharedPtr<FJsonValue>>* TextureEntries = nullptr;
+				if (MatObj->TryGetArrayField(TEXT("InstanceTextureEntries"), TextureEntries) && TextureEntries && TextureEntries->Num() > 0)
 				{
-					for (const auto& Pair : (*TextureOverrides)->Values)
+					for (const TSharedPtr<FJsonValue>& Val : *TextureEntries)
 					{
-						const FString ParamName(Pair.Key);
-						const FString TexName = Pair.Value->AsString();
-						if (UTexture2D** FoundTex = ImportedTextures.Find(TexName))
+						const TSharedPtr<FJsonObject> Obj = Val.IsValid() ? Val->AsObject() : nullptr;
+						if (!Obj.IsValid()) continue;
+						FString Name, TexName, AssocStr;
+						double IndexD = INDEX_NONE;
+						if (Obj->TryGetStringField(TEXT("Name"), Name) &&
+							(Obj->TryGetStringField(TEXT("TextureKey"), TexName) || Obj->TryGetStringField(TEXT("Value"), TexName)))
 						{
-							MI->SetTextureParameterValueEditorOnly(FMaterialParameterInfo(FName(*ParamName)), *FoundTex);
+							Obj->TryGetStringField(TEXT("Association"), AssocStr);
+							Obj->TryGetNumberField(TEXT("Index"), IndexD);
+							UTexture2D** FoundTex = ImportedTextures.Find(TexName);
+							if (!FoundTex)
+							{
+								const FString SanitizedTarget = SanitizeAssetName(TexName);
+								for (auto& Pair : ImportedTextures)
+								{
+									if (SanitizeAssetName(Pair.Key).Equals(SanitizedTarget, ESearchCase::IgnoreCase))
+									{
+										FoundTex = &Pair.Value;
+										break;
+									}
+								}
+							}
+							if (FoundTex && *FoundTex)
+							{
+								MI->SetTextureParameterValueEditorOnly(MakeParamInfo(Name, AssocStr, static_cast<int32>(IndexD)), *FoundTex);
+							}
+						}
+					}
+				}
+				else
+				{
+					const TSharedPtr<FJsonObject>* TextureOverrides = nullptr;
+					if (MatObj->TryGetObjectField(TEXT("InstanceTextureOverrides"), TextureOverrides) && TextureOverrides)
+					{
+						for (const auto& Pair : (*TextureOverrides)->Values)
+						{
+							const FString ParamName(Pair.Key);
+							const FString TexName = Pair.Value->AsString();
+							if (UTexture2D** FoundTex = ImportedTextures.Find(TexName))
+							{
+								MI->SetTextureParameterValueEditorOnly(FMaterialParameterInfo(FName(*ParamName)), *FoundTex);
+							}
 						}
 					}
 				}
 
-				const TSharedPtr<FJsonObject>* StaticSwitchOverrides = nullptr;
-				if (MatObj->TryGetObjectField(TEXT("StaticSwitchParameters"), StaticSwitchOverrides) && StaticSwitchOverrides)
+				if (!ParentMaterialJson.Contains(TEXT("__Perm_")))
 				{
-					for (const auto& Pair : (*StaticSwitchOverrides)->Values)
+					const TSharedPtr<FJsonObject>* StaticSwitchOverrides = nullptr;
+					if (MatObj->TryGetObjectField(TEXT("StaticSwitchParameters"), StaticSwitchOverrides) && StaticSwitchOverrides)
 					{
-						const FString ParamName(Pair.Key);
-						bool bVal = false;
-						if (Pair.Value->TryGetBool(bVal))
+						for (const auto& Pair : (*StaticSwitchOverrides)->Values)
 						{
-							MI->SetStaticSwitchParameterValueEditorOnly(FMaterialParameterInfo(FName(*ParamName)), bVal);
+							const FString ParamName(Pair.Key);
+							bool bVal = false;
+							if (Pair.Value->TryGetBool(bVal))
+							{
+								MI->SetStaticSwitchParameterValueEditorOnly(FMaterialParameterInfo(FName(*ParamName)), bVal);
+							}
 						}
 					}
 				}
@@ -927,22 +1126,101 @@ UMaterialInterface* FUExplorerAssetImporter::ImportMaterialFromJson(const FStrin
 	else if (BlendModeStr.Contains(TEXT("AlphaComposite"))) NewMat->BlendMode = BLEND_AlphaComposite;
 	else if (BlendModeStr.Contains(TEXT("AlphaHoldout"))) NewMat->BlendMode = BLEND_AlphaHoldout;
 
+	const TArray<TSharedPtr<FJsonValue>>* ShadingModelsArr = nullptr;
+	const bool bMultiShadingModels = MatObj->TryGetArrayField(TEXT("ShadingModels"), ShadingModelsArr) && ShadingModelsArr && ShadingModelsArr->Num() > 1;
 	const FString ShadingModelStr = MatObj->GetStringField(TEXT("ShadingModel"));
-	if (ShadingModelStr.Contains(TEXT("Unlit")) || NewMat->MaterialDomain == MD_UI) NewMat->SetShadingModel(MSM_Unlit);
+	if (bMultiShadingModels || ShadingModelStr.Contains(TEXT("FromMaterialExpression"))) NewMat->SetShadingModel(MSM_FromMaterialExpression);
+	else if (ShadingModelStr.Contains(TEXT("Unlit")) || NewMat->MaterialDomain == MD_UI) NewMat->SetShadingModel(MSM_Unlit);
 	else if (ShadingModelStr.Contains(TEXT("SubsurfaceProfile"))) NewMat->SetShadingModel(MSM_SubsurfaceProfile);
 	else if (ShadingModelStr.Contains(TEXT("Subsurface"))) NewMat->SetShadingModel(MSM_Subsurface);
+	else if (ShadingModelStr.Contains(TEXT("PreintegratedSkin"))) NewMat->SetShadingModel(MSM_PreintegratedSkin);
 	else if (ShadingModelStr.Contains(TEXT("ClearCoat"))) NewMat->SetShadingModel(MSM_ClearCoat);
 	else if (ShadingModelStr.Contains(TEXT("TwoSidedFoliage"))) NewMat->SetShadingModel(MSM_TwoSidedFoliage);
+	else if (ShadingModelStr.Contains(TEXT("Hair"))) NewMat->SetShadingModel(MSM_Hair);
+	else if (ShadingModelStr.Contains(TEXT("Cloth"))) NewMat->SetShadingModel(MSM_Cloth);
+	else if (ShadingModelStr.Contains(TEXT("Eye"))) NewMat->SetShadingModel(MSM_Eye);
+	else if (ShadingModelStr.Contains(TEXT("SingleLayerWater"))) NewMat->SetShadingModel(MSM_SingleLayerWater);
+	else if (ShadingModelStr.Contains(TEXT("ThinTranslucent"))) NewMat->SetShadingModel(MSM_ThinTranslucent);
+	else NewMat->SetShadingModel(MSM_DefaultLit);
 
 	NewMat->TwoSided = MatObj->GetBoolField(TEXT("TwoSided"));
+	double ClipValNum = 0.0;
+	if (MatObj->TryGetNumberField(TEXT("OpacityMaskClipValue"), ClipValNum))
+		NewMat->OpacityMaskClipValue = static_cast<float>(ClipValNum);
+	bool bBoolProp = false;
+	if (MatObj->TryGetBoolField(TEXT("DitherOpacityMask"), bBoolProp))
+		NewMat->DitherOpacityMask = bBoolProp;
+	if (MatObj->TryGetBoolField(TEXT("TangentSpaceNormal"), bBoolProp))
+		NewMat->bTangentSpaceNormal = bBoolProp;
+	if (MatObj->TryGetBoolField(TEXT("CastDynamicShadowAsMasked"), bBoolProp))
+		NewMat->bCastDynamicShadowAsMasked = bBoolProp;
+	if (MatObj->TryGetBoolField(TEXT("AllowTranslucentCustomDepthWrites"), bBoolProp))
+		NewMat->AllowTranslucentCustomDepthWrites = bBoolProp;
+
+	FString TlmStr;
+	if (MatObj->TryGetStringField(TEXT("TranslucencyLightingMode"), TlmStr) && !TlmStr.IsEmpty())
+	{
+		if (TlmStr.Contains(TEXT("VolumetricPerVertexDirectional"))) NewMat->TranslucencyLightingMode = TLM_VolumetricPerVertexDirectional;
+		else if (TlmStr.Contains(TEXT("VolumetricPerVertexNonDirectional"))) NewMat->TranslucencyLightingMode = TLM_VolumetricPerVertexNonDirectional;
+		else if (TlmStr.Contains(TEXT("VolumetricDirectional"))) NewMat->TranslucencyLightingMode = TLM_VolumetricDirectional;
+		else if (TlmStr.Contains(TEXT("VolumetricNonDirectional"))) NewMat->TranslucencyLightingMode = TLM_VolumetricNonDirectional;
+		else if (TlmStr.Contains(TEXT("SurfacePerPixelLighting"))) NewMat->TranslucencyLightingMode = TLM_SurfacePerPixelLighting;
+		else if (TlmStr.Contains(TEXT("Surface"))) NewMat->TranslucencyLightingMode = TLM_Surface;
+	}
+
+	FString RefStr;
+	if (MatObj->TryGetStringField(TEXT("RefractionMethod"), RefStr) && !RefStr.IsEmpty())
+	{
+		if (RefStr.Contains(TEXT("PixelNormalOffset"))) NewMat->RefractionMethod = RM_PixelNormalOffset;
+		else if (RefStr.Contains(TEXT("IndexOfRefraction"))) NewMat->RefractionMethod = RM_IndexOfRefraction;
+		else if (RefStr.Contains(TEXT("None"))) NewMat->RefractionMethod = RM_None;
+	}
+
+	FString PixelShaderAsm, VertexShaderAsm;
+	MatObj->TryGetStringField(TEXT("VertexShaderAsm"), VertexShaderAsm);
+	if (MatObj->TryGetStringField(TEXT("PixelShaderAsm"), PixelShaderAsm))
+	{
+		if (PixelShaderAsm.Contains(TEXT("PARTICLE_")) || VertexShaderAsm.Contains(TEXT("PARTICLE_")) ||
+			(MatObj->TryGetBoolField(TEXT("IsParticleMaterial"), bBoolProp) && bBoolProp))
+		{
+			NewMat->bUsedWithParticleSprites = true;
+			NewMat->bUsedWithBeamTrails = true;
+			NewMat->bUsedWithMeshParticles = true;
+			NewMat->bUsedWithNiagaraSprites = true;
+			NewMat->bUsedWithNiagaraRibbons = true;
+			NewMat->bUsedWithNiagaraMeshParticles = true;
+		}
+		if (VertexShaderAsm.Contains(TEXT("ATTRIBUTE               13")) || VertexShaderAsm.Contains(TEXT("ATTRIBUTE13")))
+		{
+			NewMat->bUsedWithInstancedStaticMeshes = true;
+		}
+		if (VertexShaderAsm.Contains(TEXT("BLENDWEIGHT")) || VertexShaderAsm.Contains(TEXT("BLENDINDICES")))
+		{
+			NewMat->bUsedWithSkeletalMesh = true;
+		}
+		if (NewMat->MaterialDomain == MD_Surface)
+		{
+			NewMat->bUsedWithStaticLighting = true;
+		}
+	}
 
 	// Prefer native C++ DXBC PixelShaderAsm -> UE5 Material Expression translator when available
-	FString PixelShaderAsm;
-	if (MatObj->TryGetStringField(TEXT("PixelShaderAsm"), PixelShaderAsm) && !PixelShaderAsm.IsEmpty())
+	if (!PixelShaderAsm.IsEmpty())
 	{
 		if (FUExplorerShaderTranslator::TranslateMaterialShader(NewMat, PixelShaderAsm, MatObj, ImportedTextures))
 		{
 			UMaterialEditingLibrary::RecompileMaterial(NewMat);
+			const FMaterialStatistics MatStats = UMaterialEditingLibrary::GetStatistics(NewMat);
+			if (MatStats.NumPixelShaderInstructions <= 0)
+			{
+				UE_LOG(LogUExplorerImporter, Warning, TEXT("[UExplorerBridge] Translated material '%s' reported 0 PS instructions after compile."), *NewMat->GetName());
+			}
+			else
+			{
+				UE_LOG(LogUExplorerImporter, Display, TEXT("[UExplorerBridge] Translated material '%s': VS=%d PS=%d Samplers=%d TexSamples=%d"),
+					*NewMat->GetName(), MatStats.NumVertexShaderInstructions, MatStats.NumPixelShaderInstructions,
+					MatStats.NumSamplers, MatStats.NumPixelTextureSamples);
+			}
 			FUExplorerShaderTranslator::WriteMaterialHlslReport(NewMat, MatObj);
 			NewMat->MarkPackageDirty();
 			return NewMat;
@@ -966,6 +1244,9 @@ UMaterialInterface* FUExplorerAssetImporter::ImportMaterialFromJson(const FStrin
 		if (PinName.Equals(TEXT("Subsurface Color"), ESearchCase::IgnoreCase) || PinName.Equals(TEXT("Subsurface"), ESearchCase::IgnoreCase)) { OutProp = MP_SubsurfaceColor; return true; }
 		if (PinName.Equals(TEXT("Refraction"), ESearchCase::IgnoreCase)) { OutProp = MP_Refraction; return true; }
 		if (PinName.Equals(TEXT("Pixel Depth Offset"), ESearchCase::IgnoreCase)) { OutProp = MP_PixelDepthOffset; return true; }
+		if (PinName.Equals(TEXT("Shading Model"), ESearchCase::IgnoreCase) || PinName.Equals(TEXT("ShadingModel"), ESearchCase::IgnoreCase)) { OutProp = MP_ShadingModel; return true; }
+		if (PinName.Equals(TEXT("Custom Data 0"), ESearchCase::IgnoreCase) || PinName.Equals(TEXT("CustomData0"), ESearchCase::IgnoreCase)) { OutProp = MP_CustomData0; return true; }
+		if (PinName.Equals(TEXT("Custom Data 1"), ESearchCase::IgnoreCase) || PinName.Equals(TEXT("CustomData1"), ESearchCase::IgnoreCase)) { OutProp = MP_CustomData1; return true; }
 		return false;
 	};
 

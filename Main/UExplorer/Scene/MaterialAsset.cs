@@ -84,6 +84,29 @@ public sealed partial class MaterialAsset
     private readonly float? _opacityMaskClipValue;
     public float OpacityMaskClipValue => _opacityMaskClipValue ?? Parent?.OpacityMaskClipValue ?? DefaultOpacityMaskClipValue;
 
+    private readonly bool? _ditherOpacityMask;
+    public bool DitherOpacityMask => _ditherOpacityMask ?? Parent?.DitherOpacityMask ?? false;
+
+    private readonly bool? _tangentSpaceNormal;
+    public bool TangentSpaceNormal => _tangentSpaceNormal ?? Parent?.TangentSpaceNormal ?? true;
+
+    private readonly bool? _castDynamicShadowAsMasked;
+    public bool CastDynamicShadowAsMasked => _castDynamicShadowAsMasked ?? Parent?.CastDynamicShadowAsMasked ?? false;
+
+    private readonly ETranslucencyLightingMode? _translucencyLightingMode;
+    public ETranslucencyLightingMode TranslucencyLightingMode =>
+        _translucencyLightingMode ?? Parent?.TranslucencyLightingMode ?? ETranslucencyLightingMode.TLM_VolumetricNonDirectional;
+
+    private readonly bool? _allowTranslucentCustomDepthWrites;
+    public bool AllowTranslucentCustomDepthWrites =>
+        _allowTranslucentCustomDepthWrites ?? Parent?.AllowTranslucentCustomDepthWrites ?? false;
+
+    private readonly string? _refractionMethod;
+    public string RefractionMethod => _refractionMethod ?? Parent?.RefractionMethod ?? "RM_IndexOfRefraction";
+
+    private readonly uint? _shadingModelField;
+    public uint ShadingModelField => _shadingModelField ?? Parent?.ShadingModelField ?? 0u;
+
     private ulong? _propertyConnectedMask;
     public ulong? PropertyConnectedMask => _propertyConnectedMask ?? Parent?.PropertyConnectedMask;
 
@@ -497,6 +520,249 @@ public sealed partial class MaterialAsset
         return false;
     }
 
+    public sealed record ExportScalarOverride(string Name, string Association, int Index, float Value);
+    public sealed record ExportVectorOverride(string Name, string Association, int Index, System.Numerics.Vector4 Value);
+    public sealed record ExportTextureOverride(string Name, string Association, int Index, UTexture? Texture, string ObjectPath);
+
+    public MaterialAsset RootMaterialAsset()
+    {
+        var curr = this;
+        for (var guard = 0; guard < 64 && curr.Parent is not null; guard++)
+            curr = curr.Parent;
+        return curr;
+    }
+
+    public MaterialAsset GetStaticPermutationOwner()
+    {
+        for (var curr = this; curr != null; curr = curr.Parent)
+        {
+            if (curr._cookedStrong is { LoadedMaterialResources.Count: > 0 })
+                return curr;
+        }
+        return RootMaterialAsset();
+    }
+
+    public NativeMaterialUniforms.Result? BuildNativeMaterialBuffer(NativeMaterialShaders set, bool includeMiOverrides)
+    {
+        if (!includeMiOverrides && Parent is not null)
+            return RootMaterialAsset().BuildNativeMaterialBuffer(set);
+        return BuildNativeMaterialBuffer(set);
+    }
+
+    public List<string> GetEffectiveShadingModels()
+    {
+        var list = new List<string>();
+        var field = ShadingModelField;
+        if (field != 0)
+        {
+            for (var i = 0; i < (int) EMaterialShadingModel.MSM_NUM && i < 32; i++)
+            {
+                if ((field & (1u << i)) != 0)
+                    list.Add(((EMaterialShadingModel) i).ToString());
+            }
+        }
+        if (list.Count == 0 && ShadingModel is not EMaterialShadingModel.MSM_FromMaterialExpression)
+            list.Add(ShadingModel.ToString());
+        return list;
+    }
+
+    public Dictionary<string, bool> GetEffectiveStaticSwitches()
+    {
+        var chain = new List<MaterialAsset>();
+        for (var curr = this; curr != null && chain.Count < 64; curr = curr.Parent)
+            chain.Add(curr);
+        chain.Reverse();
+
+        var result = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        foreach (var node in chain)
+        {
+            foreach (var (k, v) in node._switches)
+                result[k] = v;
+            if (node._cookedStrong is UMaterialInstance inst && inst.StaticParameters?.StaticSwitchParameters is { } swArr)
+            {
+                foreach (var sw in swArr)
+                {
+                    if (!string.IsNullOrEmpty(sw.Name))
+                        result[sw.Name] = sw.Value;
+                }
+            }
+        }
+        return result;
+    }
+
+    private string ComputePermutationSignatureForChain(List<MaterialAsset> chain, out bool hasOwnShaderResourceAfterRoot)
+    {
+        hasOwnShaderResourceAfterRoot = false;
+        var swMap = new SortedDictionary<string, bool>(StringComparer.Ordinal);
+        var maskMap = new SortedDictionary<string, string>(StringComparer.Ordinal);
+        var layerMap = new SortedDictionary<string, string>(StringComparer.Ordinal);
+        var terrainMap = new SortedDictionary<string, int>(StringComparer.Ordinal);
+
+        for (var idx = 0; idx < chain.Count; idx++)
+        {
+            var node = chain[idx];
+            if (idx > 0 && node._cookedStrong is { LoadedMaterialResources.Count: > 0 })
+                hasOwnShaderResourceAfterRoot = true;
+
+            foreach (var (k, v) in node._switchesByKey)
+                swMap[$"{k.Name}|{k.Association}|{k.Index}"] = v;
+
+            if (node._cookedStrong is UMaterialInstance inst && inst.StaticParameters is { } sp)
+            {
+                foreach (var sw in sp.StaticSwitchParameters ?? [])
+                {
+                    var key = sw.ParameterInfo is { } pi
+                        ? $"{sw.Name}|{pi.Association}|{pi.Index}"
+                        : $"{sw.Name}|GlobalParameter|-1";
+                    swMap[key] = sw.Value;
+                }
+                foreach (var cm in sp.StaticComponentMaskParameters ?? [])
+                {
+                    var key = cm.ParameterInfo is { } pi
+                        ? $"{cm.Name}|{pi.Association}|{pi.Index}"
+                        : $"{cm.Name}|GlobalParameter|-1";
+                    maskMap[key] = $"{(cm.R ? 1 : 0)}{(cm.G ? 1 : 0)}{(cm.B ? 1 : 0)}{(cm.A ? 1 : 0)}";
+                }
+                foreach (var tw in sp.TerrainLayerWeightParameters ?? [])
+                {
+                    var key = tw.ParameterInfo is { } pi
+                        ? $"{tw.Name}|{pi.Association}|{pi.Index}"
+                        : $"{tw.Name}|GlobalParameter|-1";
+                    terrainMap[key] = tw.WeightmapIndex;
+                }
+                foreach (var ml in sp.MaterialLayersParameters ?? [])
+                {
+                    var key = ml.ParameterInfo is { } pi
+                        ? $"{ml.Name}|{pi.Association}|{pi.Index}"
+                        : $"{ml.Name}|GlobalParameter|-1";
+                    layerMap[key] = ml.Value?.KeyString ?? string.Empty;
+                }
+            }
+        }
+
+        var tail = chain[^1];
+        var sb = new System.Text.StringBuilder();
+        sb.Append("BM=").Append(tail.BlendMode)
+          .Append(";SM=").Append(tail.ShadingModel)
+          .Append(";TS=").Append(tail.TwoSided ? 1 : 0)
+          .Append(";OC=").Append(tail.OpacityMaskClipValue.ToString("R", System.Globalization.CultureInfo.InvariantCulture))
+          .Append(";DM=").Append(tail.DitherOpacityMask ? 1 : 0)
+          .Append(";CS=").Append(tail.CastDynamicShadowAsMasked ? 1 : 0)
+          .Append(';');
+        foreach (var (k, v) in swMap)
+            sb.Append("SW:").Append(k).Append('=').Append(v ? '1' : '0').Append(';');
+        foreach (var (k, v) in maskMap)
+            sb.Append("CM:").Append(k).Append('=').Append(v).Append(';');
+        foreach (var (k, v) in terrainMap)
+            sb.Append("TW:").Append(k).Append('=').Append(v).Append(';');
+        foreach (var (k, v) in layerMap)
+            sb.Append("ML:").Append(k).Append('=').Append(v).Append(';');
+        return sb.ToString();
+    }
+
+    public string GetEffectiveStaticPermutationKey()
+    {
+        var chain = new List<MaterialAsset>();
+        for (var curr = this; curr != null && chain.Count < 64; curr = curr.Parent)
+            chain.Add(curr);
+        chain.Reverse();
+        if (chain.Count <= 1)
+            return string.Empty;
+
+        var rootOnly = new List<MaterialAsset> { chain[0] };
+        var rootSig = ComputePermutationSignatureForChain(rootOnly, out _);
+        var effectiveSig = ComputePermutationSignatureForChain(chain, out var hasOwnResource);
+
+        if (string.Equals(rootSig, effectiveSig, StringComparison.Ordinal))
+        {
+            if (!hasOwnResource)
+                return string.Empty;
+            var owner = GetStaticPermutationOwner();
+            if (ReferenceEquals(owner, chain[0]))
+                return string.Empty;
+            effectiveSig += $"|RES={owner._cookedStrong?.GetPathName() ?? owner.Name}";
+        }
+
+        var bytes = System.Text.Encoding.UTF8.GetBytes(effectiveSig);
+        var hash = System.Security.Cryptography.SHA256.HashData(bytes);
+        return Convert.ToHexString(hash.AsSpan(0, 6)).ToLowerInvariant();
+    }
+
+    public void GetDirectOverrideParametersWithInfo(
+        bool flattenHierarchy,
+        out List<ExportScalarOverride> scalars,
+        out List<ExportVectorOverride> vectors,
+        out List<ExportTextureOverride> textures)
+    {
+        scalars = [];
+        vectors = [];
+        textures = [];
+
+        var seenScalar = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenVector = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenTexture = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        for (var node = this; node != null; node = flattenHierarchy ? node.Parent : null)
+        {
+            if (node._cookedStrong is not UMaterialInstance inst)
+                break;
+
+            foreach (var s in inst.GetOrDefault("ScalarParameterValues", Array.Empty<FScalarParameterValue>()))
+            {
+                var name = s.ParameterInfo?.Name.Text ?? s.ParameterName.Text;
+                if (string.IsNullOrEmpty(name) || name == "None") continue;
+                var assoc = s.ParameterInfo?.Association ?? EMaterialParameterAssociation.GlobalParameter;
+                var idx = s.ParameterInfo?.Index ?? -1;
+                var dedupKey = $"{name}|{assoc}|{idx}";
+                if (seenScalar.Add(dedupKey))
+                    scalars.Add(new ExportScalarOverride(name, assoc.ToString(), idx, s.ParameterValue));
+            }
+
+            foreach (var v in inst.GetOrDefault("VectorParameterValues", Array.Empty<FVectorParameterValue>()))
+            {
+                var name = v.ParameterInfo?.Name.Text ?? v.ParameterName.Text;
+                if (string.IsNullOrEmpty(name) || name == "None") continue;
+                var assoc = v.ParameterInfo?.Association ?? EMaterialParameterAssociation.GlobalParameter;
+                var idx = v.ParameterInfo?.Index ?? -1;
+                var dedupKey = $"{name}|{assoc}|{idx}";
+                if (seenVector.Add(dedupKey) && v.ParameterValue is { } lc)
+                    vectors.Add(new ExportVectorOverride(name, assoc.ToString(), idx, new System.Numerics.Vector4(lc.R, lc.G, lc.B, lc.A)));
+            }
+
+            foreach (var dv in inst.GetOrDefault<FStructFallback[]>("DoubleVectorParameterValues", []))
+            {
+                var info = dv.GetOrDefault<FMaterialParameterInfo?>("ParameterInfo");
+                var name = info?.Name.Text ?? dv.GetOrDefault<FName>("ParameterName").Text;
+                if (string.IsNullOrEmpty(name) || name == "None") continue;
+                var assoc = info?.Association ?? EMaterialParameterAssociation.GlobalParameter;
+                var idx = info?.Index ?? -1;
+                var dedupKey = $"{name}|{assoc}|{idx}";
+                if (seenVector.Add(dedupKey))
+                {
+                    var val = dv.GetOrDefault<FVector4>("ParameterValue");
+                    vectors.Add(new ExportVectorOverride(name, assoc.ToString(), idx, new System.Numerics.Vector4(val.X, val.Y, val.Z, val.W)));
+                }
+            }
+
+            foreach (var t in inst.GetOrDefault("TextureParameterValues", Array.Empty<FTextureParameterValue>()))
+            {
+                var name = t.ParameterInfo?.Name.Text ?? t.ParameterName.Text;
+                if (string.IsNullOrEmpty(name) || name == "None") continue;
+                var assoc = t.ParameterInfo?.Association ?? EMaterialParameterAssociation.GlobalParameter;
+                var idx = t.ParameterInfo?.Index ?? -1;
+                var dedupKey = $"{name}|{assoc}|{idx}";
+                if (seenTexture.Add(dedupKey))
+                {
+                    UTexture? tex = null;
+                    if (t.ParameterValue is { IsNull: false } pv)
+                        pv.TryLoad<UTexture>(out tex);
+                    var objPath = tex?.GetPathName() ?? t.ParameterValue?.ResolvedObject?.GetPathName() ?? string.Empty;
+                    textures.Add(new ExportTextureOverride(name, assoc.ToString(), idx, tex, objPath));
+                }
+            }
+        }
+    }
+
     public NativeMaterialUniforms.Result? BuildNativeMaterialBuffer(NativeMaterialShaders set)
     {
         if (set.UniformSet is not { } uniforms)
@@ -568,9 +834,6 @@ public sealed partial class MaterialAsset
 
     private UTexture? GetTextureByExpressionIndex(FUniformExpressionSet uniforms, int index, IFileProvider? provider = null)
     {
-        var textures = uniforms.UniformTextureParameters.SelectMany(x => x ?? []).ToList();
-        if (index >= 0 && index < textures.Count)
-            return ResolveSingleTextureParameter(textures[index], provider);
         return ResolveTextureAtIndexInChain(index);
     }
 
@@ -933,6 +1196,10 @@ public sealed partial class MaterialAsset
                             _twoSided = overrides.GetOrDefault(nameof(TwoSided), DefaultTwoSided);
                         if (overrides.GetOrDefault($"bOverride_{nameof(OpacityMaskClipValue)}", false))
                             _opacityMaskClipValue = overrides.GetOrDefault(nameof(OpacityMaskClipValue), DefaultOpacityMaskClipValue);
+                        if (overrides.GetOrDefault("bOverride_DitherOpacityMask", false))
+                            _ditherOpacityMask = overrides.GetOrDefault("DitherOpacityMask", false);
+                        if (overrides.GetOrDefault("bOverride_CastDynamicShadowAsMasked", false))
+                            _castDynamicShadowAsMasked = overrides.GetOrDefault("CastDynamicShadowAsMasked", false);
                     }
 
                     foreach (var parameter in instance.StaticParameters?.StaticSwitchParameters ?? [])
@@ -985,6 +1252,17 @@ public sealed partial class MaterialAsset
                     _materialDomain = root.GetOrDefault(nameof(MaterialDomain), DefaultMaterialDomain);
                     _twoSided = root.GetOrDefault(nameof(TwoSided), DefaultTwoSided);
                     _opacityMaskClipValue = root.GetOrDefault(nameof(OpacityMaskClipValue), DefaultOpacityMaskClipValue);
+                    _ditherOpacityMask = root.GetOrDefault("DitherOpacityMask", false);
+                    _tangentSpaceNormal = root.GetOrDefault("bTangentSpaceNormal", true);
+                    _castDynamicShadowAsMasked = root.GetOrDefault("CastDynamicShadowAsMasked", false);
+                    _translucencyLightingMode = root.GetOrDefault(nameof(UMaterial.TranslucencyLightingMode), root.TranslucencyLightingMode);
+                    _allowTranslucentCustomDepthWrites = root.GetOrDefault("AllowTranslucentCustomDepthWrites", false);
+                    if (root.TryGetValue(out FName refMethod, "RefractionMethod") && !refMethod.IsNone)
+                        _refractionMethod = refMethod.Text;
+                    else if (root.TryGetValue(out FName refMode, "RefractionMode") && !refMode.IsNone)
+                        _refractionMethod = refMode.Text;
+                    if (root.TryGetValue(out FStructFallback shadingModelsStruct, "ShadingModels"))
+                        _shadingModelField = unchecked((uint) shadingModelsStruct.GetOrDefault<int>("ShadingModelField"));
 
                     for (var i = 0; i < root.ReferencedTextures.Count; i++)
                     {

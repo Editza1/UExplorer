@@ -39,7 +39,6 @@
 #include "Materials/MaterialParameterCollection.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
-#include "Particles/ParticleSystem.h"
 #include "Serialization/JsonSerializer.h"
 #include "Sound/SoundWave.h"
 #include "Sound/SoundWaveProcedural.h"
@@ -114,7 +113,7 @@ namespace
 		if (Kind == TEXT("WidgetBlueprint"))             return FTopLevelAssetPath(TEXT("/Script/UMGEditor"), TEXT("WidgetBlueprint"));
 		if (Kind == TEXT("LevelSequence"))               return FTopLevelAssetPath(TEXT("/Script/LevelSequence"), TEXT("LevelSequence"));
 		if (Kind == TEXT("Niagara"))                     return FTopLevelAssetPath(TEXT("/Script/Niagara"), TEXT("NiagaraSystem"));
-		if (Kind == TEXT("ParticleSystem"))              return UParticleSystem::StaticClass()->GetClassPathName();
+		if (Kind == TEXT("ParticleSystem"))              return FTopLevelAssetPath(TEXT("/Script/CascadeRuntime"), TEXT("ParticleSystem"));
 		if (Kind == TEXT("Blueprint"))                   return UBlueprint::StaticClass()->GetClassPathName();
 		if (Kind == TEXT("Animation"))                   return UAnimSequence::StaticClass()->GetClassPathName();
 		if (Kind == TEXT("Sound"))                       return USoundWave::StaticClass()->GetClassPathName();
