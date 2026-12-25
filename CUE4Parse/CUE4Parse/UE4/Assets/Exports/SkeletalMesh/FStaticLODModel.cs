@@ -567,7 +567,7 @@ public class FStaticLODModel
             }
         }
 
-        if (Ar.Game >= GAME_UE4_23)
+        if (Ar.Versions["SkeletalMesh.HasSkinWeightProfiles"])
         {
             var skinWeightProfilesData = new FSkinWeightProfilesData(Ar);
         }

@@ -9,8 +9,14 @@ class UMaterialInterface;
 class UMaterialFunction;
 class UBlueprint;
 class UStaticMesh;
+class USkeletalMesh;
+class USkeleton;
+class UCurveBase;
+class UCurveLinearColorAtlas;
 class ULevelSequence;
 class UWidgetBlueprint;
+class UFont;
+class UFontFace;
 class USoundWave;
 
 class UEXPLORER_API FUExplorerAssetImporter
@@ -19,11 +25,14 @@ public:
 	static bool ImportManifestFile(const FString& ManifestPath);
 	static bool ImportManifestJson(const FString& JsonText);
 
-	static UTexture2D* ImportTexturePng(const FString& PngFilePath, const FString& DestFolder, bool bIsNormalMap = false, bool bIsMask = false);
+	static UTexture2D* ImportTexturePng(const FString& PngFilePath, const FString& DestFolder, bool bIsNormalMap = false, bool bIsMask = false, bool bDeferPostEditChange = false, bool* OutWasNewlyImported = nullptr);
 	static UTexture* ImportTextureFromJson(const FString& TextureJsonPath);
 	static UMaterialInterface* ImportMaterialFromJson(const FString& MaterialJsonPath, bool bForceRebuild = false);
 	static UMaterialFunction* ImportMaterialFunctionFromJson(const FString& MaterialFunctionJsonPath, bool bForceRebuild = false);
-	static UStaticMesh* ImportStaticMeshFromJson(const FString& MeshJsonPath);
+	static UStaticMesh* ImportStaticMeshFromJson(const FString& MeshJsonPath, bool bForceRebuild = false);
+	static USkeletalMesh* ImportSkeletalMeshFromJson(const FString& MeshJsonPath);
+	static UCurveBase* ImportCurveFromJson(const FString& CurveJsonPath);
+	static UCurveLinearColorAtlas* ImportCurveAtlasFromJson(const FString& AtlasJsonPath);
 	static bool ImportNiagaraFromJson(const FString& NiagaraJsonPath);
 	static bool ImportWorldFromJson(const FString& WorldJsonPath);
 	/** Standalone Blueprint import: rebuilds the SimpleConstructionScript component tree (meshes only)
@@ -32,6 +41,8 @@ public:
 	static UBlueprint* ImportBlueprintFromJson(const FString& BlueprintJsonPath);
 	static ULevelSequence* ImportLevelSequenceFromJson(const FString& SequenceJsonPath);
 	static UWidgetBlueprint* ImportWidgetFromJson(const FString& WidgetJsonPath);
+	static UFont* ImportFontFromJson(const FString& FontJsonPath);
+	static UFontFace* ImportFontFaceFromJson(const FString& FontFaceJsonPath);
 	static USoundWave* ImportSoundFromJson(const FString& SoundJsonPath);
 	/** Decode a pak-extracted audio file (WAV, ADPCM, OGG, BINKA, OPUS) to 16-bit PCM using UE's built-in audio decoders. */
 	static bool DecodeAudioFileToPcm(const FString& AudioFilePath, const FString& Format, TArray<uint8>& OutPcmData, int32& OutSampleRate, int32& OutNumChannels);

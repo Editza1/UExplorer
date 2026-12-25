@@ -190,6 +190,70 @@ public static class ShaderMapLayout
 
         var sw = Stopwatch.StartNew();
         var attempts = 0;
+
+        // Try known mid-generation engine presets before backtracking (0.2 ms, fingerprinted safely on success).
+        var presets = game switch
+        {
+            EGame.GAME_UE4_25 => new[]
+            {
+                new Dictionary<string, int>
+                {
+                    ["Bindings.MergedResources"] = 1,
+                    ["Shader.AfterParameterMapInfo"] = 8,
+                    ["UES.TexParamCount"] = 6
+                }
+            },
+            EGame.GAME_UE5_7 => new[]
+            {
+                new Dictionary<string, int>
+                {
+                    ["UES.Header58"] = 1,
+                    ["UES.HasPreshaderFields"] = 0,
+                    ["UES.TexParamCount"] = 7,
+                    ["UES.HasTexCollections"] = 1,
+                    ["MPD.HasPreshader2"] = 1,
+                    ["MPD.Version"] = 3,
+                    ["UES.HasCompactVS"] = 1
+                }
+            },
+            _ => []
+        };
+        foreach (var preset in presets)
+        {
+            attempts++;
+            var prev = _active;
+            _active = preset;
+            try
+            {
+                fitted = attempt();
+            }
+            catch
+            {
+                fitted = null;
+            }
+            finally
+            {
+                _active = prev;
+            }
+            if (fitted != null)
+            {
+                var profile = new ShaderMapLayoutProfile
+                {
+                    Game = game.ToString(),
+                    FittedAt = DateTime.Now.ToString("s"),
+                    Gaps = preset,
+                    Fingerprint = fingerprint
+                };
+                lock (Sync)
+                {
+                    Profiles[key] = profile;
+                    SaveProfiles();
+                }
+                Record($"Fitted {key} via preset in {sw.ElapsedMilliseconds} ms: {string.Join(", ", preset.Select(kv => $"{kv.Key}={kv.Value}"))}");
+                return true;
+            }
+        }
+
         var state = new FitState();
         Exception? lastErr = null;
 

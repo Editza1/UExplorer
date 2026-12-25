@@ -97,7 +97,7 @@ public class FNaniteResources
             }
 #endif
             NumInputVertices = Ar.Read<uint>();
-            if (Ar.Game < GAME_UE5_6)
+            if (Ar.Game < GAME_UE5_6 && Ar.Versions["Nanite.HasInputMeshesAndTexCoords"])
             {
                 NumInputMeshes = Ar.Read<ushort>();
                 NumInputTexCoords = Ar.Read<ushort>();

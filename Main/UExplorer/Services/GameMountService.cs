@@ -124,7 +124,12 @@ public sealed class GameMountService : IDisposable
                 myCts.Token.ThrowIfCancellationRequested();
                 Report("Scanning archives (Initialize)...", 0.20f);
 
-                var versions = new VersionContainer(engineVersion);
+                var fnProfile = UExPakingsService.TryGuessFortniteProfile(gameDirectory);
+                var applyProfile = fnProfile is not null && fnProfile.EngineVersion == engineVersion;
+                var versions = new VersionContainer(
+                    engineVersion,
+                    ver: applyProfile && fnProfile!.FileVersionOverride is { } verOverride ? verOverride : default,
+                    optionOverrides: applyProfile ? fnProfile!.OptionOverrides : null);
                 provider = new DefaultFileProvider(gameDirectory, SearchOption.AllDirectories, versions, StringComparer.OrdinalIgnoreCase)
                 {
                     ReadShaderMaps = readShaderMaps
@@ -162,6 +167,9 @@ public sealed class GameMountService : IDisposable
                     {
                     }
                 }
+
+                // Always mount unencrypted archives (e.g. OT6.5, OT11, Cert+Full, or games without AES keys)
+                provider.Mount();
 
                 if (keys.Count > 0)
                     provider.SubmitKeys(keys);
@@ -210,11 +218,24 @@ public sealed class GameMountService : IDisposable
                     Report("Loading type mappings (.usmap)...", 0.90f);
                     if (useMappings && (string.IsNullOrWhiteSpace(resolvedMappingsPath) || !File.Exists(resolvedMappingsPath)))
                     {
-                        var localFallback = Path.Combine(AppContext.BaseDirectory, "fortnite_17_50.usmap");
-                        if (File.Exists(localFallback))
-                            resolvedMappingsPath = localFallback;
-                        else if (Directory.Exists(AppContext.BaseDirectory))
-                            resolvedMappingsPath = Directory.EnumerateFiles(AppContext.BaseDirectory, "*.usmap").FirstOrDefault() ?? resolvedMappingsPath;
+                        if (Directory.Exists(AppContext.BaseDirectory))
+                        {
+                            var verMatch = System.Text.RegularExpressions.Regex.Match(gameDirectory, @"(?<!\d)(\d{1,3})\.(\d{1,3})(?!\d)");
+                            if (verMatch.Success)
+                            {
+                                var tokDot = $"{verMatch.Groups[1].Value}.{verMatch.Groups[2].Value}";
+                                var tokUnd = $"{verMatch.Groups[1].Value}_{verMatch.Groups[2].Value}";
+                                var matchedUsmap = Directory.EnumerateFiles(AppContext.BaseDirectory, "*.usmap")
+                                    .FirstOrDefault(f =>
+                                    {
+                                        var name = Path.GetFileNameWithoutExtension(f);
+                                        return name.Contains(tokDot, StringComparison.OrdinalIgnoreCase) ||
+                                               name.Contains(tokUnd, StringComparison.OrdinalIgnoreCase);
+                                    });
+                                if (matchedUsmap is not null)
+                                    resolvedMappingsPath = matchedUsmap;
+                            }
+                        }
                     }
 
                     if (useMappings && !string.IsNullOrWhiteSpace(resolvedMappingsPath) && File.Exists(resolvedMappingsPath))

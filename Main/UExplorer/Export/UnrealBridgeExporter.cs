@@ -3,9 +3,12 @@ using System.Net.Http;
 using System.Numerics;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using CUE4Parse.FileProvider;
 using CUE4Parse.UE4.Assets.Exports;
+using CUE4Parse.UE4.Assets.Exports.Component.Landscape;
+using CUE4Parse.UE4.Assets.Exports.Engine.Font;
 using CUE4Parse.UE4.Assets.Exports.Material;
 using CUE4Parse.UE4.Assets.Exports.SkeletalMesh;
 using CUE4Parse.UE4.Assets.Exports.Sound;
@@ -13,6 +16,7 @@ using CUE4Parse.UE4.Assets.Exports.Sound.Node;
 using CUE4Parse.UE4.Assets.Exports.StaticMesh;
 using CUE4Parse.UE4.Assets.Exports.Texture;
 using CUE4Parse.UE4.Objects.Engine;
+using CUE4Parse.UE4.Objects.Engine.Curves;
 using CUE4Parse_Conversion.Dto;
 using CUE4Parse_Conversion.Sounds;
 using CUE4Parse_Conversion.Textures;
@@ -34,7 +38,23 @@ public static partial class UnrealBridgeExporter
     /// <summary>False when running inside the Unreal plugin (UExplorer.Host): exports are imported in-process, no queue / HTTP ping.</summary>
     public static bool QueueForBridge = true;
     private static readonly HttpClient _http = new() { Timeout = TimeSpan.FromMilliseconds(750) };
-    private static readonly JsonSerializerOptions _jsonOpts = new() { WriteIndented = true };
+    private sealed class FiniteFloatConverter : JsonConverter<float>
+    {
+        public override float Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) => reader.GetSingle();
+        public override void Write(Utf8JsonWriter writer, float value, JsonSerializerOptions options) => writer.WriteNumberValue(float.IsFinite(value) ? value : 0f);
+    }
+
+    private sealed class FiniteDoubleConverter : JsonConverter<double>
+    {
+        public override double Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) => reader.GetDouble();
+        public override void Write(Utf8JsonWriter writer, double value, JsonSerializerOptions options) => writer.WriteNumberValue(double.IsFinite(value) ? value : 0d);
+    }
+
+    private static readonly JsonSerializerOptions _jsonOpts = new()
+    {
+        WriteIndented = true,
+        Converters = { new FiniteFloatConverter(), new FiniteDoubleConverter() }
+    };
 
     public static string BridgeRootDir =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "UExplorer", "UnrealBridge");
@@ -60,7 +80,8 @@ public static partial class UnrealBridgeExporter
             if (!string.IsNullOrWhiteSpace(preferredName))
                 primary = exports.FirstOrDefault(e => e.Name.Equals(preferredName, StringComparison.OrdinalIgnoreCase));
             primary ??= exports.FirstOrDefault(e => e is UWorld)
-                        ?? exports.FirstOrDefault(e => e is UStaticMesh or USkeletalMesh or UUnrealMaterial or UTexture or USoundWave or USoundCue)
+                        ?? exports.FirstOrDefault(e => e is UCurveLinearColorAtlas or UCurveBase)
+                        ?? exports.FirstOrDefault(e => e is UStaticMesh or USkeletalMesh or UUnrealMaterial or UTexture or USoundWave or USoundCue or UFont or UFontFace)
                         ?? exports.FirstOrDefault(e => e.ExportType is "NiagaraSystem")
                         ?? exports.FirstOrDefault(e => e.ExportType is "NiagaraEmitter")
                         ?? exports.FirstOrDefault(e => e.ExportType is "LevelSequence" or "TemplateSequence")
@@ -231,18 +252,73 @@ public static partial class UnrealBridgeExporter
         return new ExportOutcome(true, "Sound", name, outDir, manifestPath, $"Exported Sound '{name}' ({audioFormat})");
     }
 
-    public static ExportOutcome ExportTextureAsset(UTexture tex, Action<string>? log = null)
+    private sealed class ExportedTextureInfo
     {
-        var isCube = tex is UTextureCube || tex.ExportType.Contains("Cube", StringComparison.OrdinalIgnoreCase);
+        public string TextureJsonPath = "";
+        public string ImageFile = "";
+        public string RawSlicesFile = "";
+        public string RawFormat = "";
+        public string Kind = "Texture";
+        public bool IsCube;
+        public bool IsVolume;
+        public bool IsVirtualTexture;
+        public int SizeX;
+        public int SizeY;
+        public int SizeZ = 1;
+        public int NumSlices = 1;
+    }
+
+    private static (string RawFile, string RawFormat) TrySaveRawSlices(CTexture decoded, string outPathBase, int expectedW, int expectedH, int numSlices)
+    {
+        if (numSlices <= 0 || expectedW <= 0 || expectedH <= 0 || decoded.Data.Length == 0)
+            return ("", "");
+
+        var pxCount = expectedW * expectedH * numSlices;
+        if (decoded.PixelFormat == EPixelFormat.PF_FloatRGBA && decoded.Data.Length >= pxCount * 8)
+        {
+            var rawPath = outPathBase + ".rgba16f.bin";
+            var buf = decoded.Data.Length == pxCount * 8 ? decoded.Data : decoded.Data[..(pxCount * 8)];
+            File.WriteAllBytes(rawPath, buf);
+            return (rawPath, "RGBA16F");
+        }
+        if (decoded.PixelFormat == EPixelFormat.PF_B8G8R8A8 && decoded.Data.Length >= pxCount * 4)
+        {
+            var rawPath = outPathBase + ".bgra8.bin";
+            var buf = decoded.Data.Length == pxCount * 4 ? decoded.Data : decoded.Data[..(pxCount * 4)];
+            File.WriteAllBytes(rawPath, buf);
+            return (rawPath, "BGRA8");
+        }
+        if (decoded.PixelFormat == EPixelFormat.PF_R8G8B8A8 && decoded.Data.Length >= pxCount * 4)
+        {
+            var rawPath = outPathBase + ".bgra8.bin";
+            var bgra = new byte[pxCount * 4];
+            for (var i = 0; i < pxCount; i++)
+            {
+                var o = i * 4;
+                bgra[o + 0] = decoded.Data[o + 2];
+                bgra[o + 1] = decoded.Data[o + 1];
+                bgra[o + 2] = decoded.Data[o + 0];
+                bgra[o + 3] = decoded.Data[o + 3];
+            }
+            File.WriteAllBytes(rawPath, bgra);
+            return (rawPath, "BGRA8");
+        }
+        return ("", "");
+    }
+
+    private static ExportedTextureInfo? WriteTextureFiles(UTexture tex, string outDir, string? nameOverride = null)
+    {
+        Directory.CreateDirectory(outDir);
+        var isCube = tex is UTextureCube || tex.ExportType.Equals("TextureCube", StringComparison.OrdinalIgnoreCase);
+        var isVolume = tex is UVolumeTexture || tex.ExportType.Equals("VolumeTexture", StringComparison.OrdinalIgnoreCase);
         var isVirtual = tex.ExportType.Contains("VirtualTexture", StringComparison.OrdinalIgnoreCase) ||
                         tex.GetOrDefault("VirtualTextureStreaming", false);
-        var kind = isCube ? "TextureCube" : "Texture";
-        var name = SanitizeName(tex.Name);
-        var outDir = PrepareExportDir(kind, name);
+        var kind = isCube ? "TextureCube" : (isVolume ? "VolumeTexture" : "Texture");
+        var name = SanitizeName(string.IsNullOrWhiteSpace(nameOverride) ? tex.Name : nameOverride);
 
         var decoded = tex.Decode(ExplorerBridge.ToExportOptions());
         if (decoded is null)
-            return new ExportOutcome(false, kind, name, "", "", $"Failed to decode {tex.ExportType} '{tex.Name}'");
+            return null;
 
         var imgFile = Path.Combine(outDir, $"{name}.png");
         using (var img = decoded.ToImage())
@@ -250,10 +326,40 @@ public static partial class UnrealBridgeExporter
             img.SaveAsPng(imgFile);
         }
 
+        var sizeX = tex.PlatformData?.SizeX ?? decoded.Width;
+        var sizeY = tex.PlatformData?.SizeY ?? (isCube ? decoded.Height / 6 : decoded.Height);
+        var sizeZ = 1;
+        var numSlices = 1;
+        if (isCube)
+        {
+            numSlices = 6;
+            sizeX = decoded.Width;
+            sizeY = decoded.Height >= 6 ? decoded.Height / 6 : decoded.Height;
+        }
+        else if (isVolume)
+        {
+            var mip0 = tex.PlatformData?.Mips?.FirstOrDefault();
+            var slices = mip0?.SizeZ > 1 ? mip0.SizeZ : (tex.PlatformData?.GetNumSlices() ?? 1);
+            if (slices <= 1 && sizeY > 0 && decoded.Height > sizeY)
+                slices = Math.Max(1, decoded.Height / sizeY);
+            numSlices = Math.Max(1, slices);
+            sizeZ = numSlices;
+            sizeX = decoded.Width;
+            sizeY = numSlices > 0 ? decoded.Height / numSlices : decoded.Height;
+        }
+
+        var rawFile = "";
+        var rawFormat = "";
+        if (isCube || isVolume || decoded.PixelFormat == EPixelFormat.PF_FloatRGBA)
+        {
+            (rawFile, rawFormat) = TrySaveRawSlices(decoded, Path.Combine(outDir, name), sizeX, sizeY, numSlices);
+        }
+
         var srgb = tex.GetOrDefault("SRGB", true);
         var comp = tex.Properties.FirstOrDefault(p => p.Name.Text == "CompressionSettings")?.Tag?.GenericValue?.ToString() ?? "";
         var addrX = tex.Properties.FirstOrDefault(p => p.Name.Text == "AddressX")?.Tag?.GenericValue?.ToString() ?? "";
         var addrY = tex.Properties.FirstOrDefault(p => p.Name.Text == "AddressY")?.Tag?.GenericValue?.ToString() ?? "";
+        var addrZ = tex is UVolumeTexture vt ? vt.AddressMode.ToString() : "";
         var filter = tex.Properties.FirstOrDefault(p => p.Name.Text == "Filter")?.Tag?.GenericValue?.ToString() ?? "";
         var texJson = new
         {
@@ -261,21 +367,208 @@ public static partial class UnrealBridgeExporter
             ExportType = tex.ExportType,
             PackagePath = GetPakPackagePath(tex, name),
             ImageFile = imgFile,
+            RawSlicesFile = rawFile,
+            RawFormat = rawFormat,
             SRGB = srgb,
             CompressionSettings = comp,
             AddressX = addrX,
             AddressY = addrY,
+            AddressZ = addrZ,
             Filter = filter,
             IsCube = isCube,
-            IsVirtualTexture = isVirtual
+            IsVolume = isVolume,
+            IsVirtualTexture = isVirtual,
+            IsHDR = tex.IsHDR || rawFormat == "RGBA16F",
+            SizeX = sizeX,
+            SizeY = sizeY,
+            SizeZ = sizeZ,
+            NumSlices = numSlices
         };
         var texJsonPath = Path.Combine(outDir, "texture.json");
         File.WriteAllText(texJsonPath, JsonSerializer.Serialize(texJson, _jsonOpts));
 
+        return new ExportedTextureInfo
+        {
+            TextureJsonPath = texJsonPath,
+            ImageFile = imgFile,
+            RawSlicesFile = rawFile,
+            RawFormat = rawFormat,
+            Kind = kind,
+            IsCube = isCube,
+            IsVolume = isVolume,
+            IsVirtualTexture = isVirtual,
+            SizeX = sizeX,
+            SizeY = sizeY,
+            SizeZ = sizeZ,
+            NumSlices = numSlices
+        };
+    }
+
+    public static ExportOutcome ExportTextureAsset(UTexture tex, Action<string>? log = null)
+    {
+        var isCube = tex is UTextureCube || tex.ExportType.Equals("TextureCube", StringComparison.OrdinalIgnoreCase);
+        var isVolume = tex is UVolumeTexture || tex.ExportType.Equals("VolumeTexture", StringComparison.OrdinalIgnoreCase);
+        var kind = isCube ? "TextureCube" : (isVolume ? "VolumeTexture" : "Texture");
+        var name = SanitizeName(tex.Name);
+        var outDir = PrepareExportDir(kind, name);
+
+        var info = WriteTextureFiles(tex, outDir, name);
+        if (info is null)
+            return new ExportOutcome(false, kind, name, "", "", $"Failed to decode {tex.ExportType} '{tex.Name}'");
+
         var manifestPath = WriteManifestAndQueue(kind, name, GetPakPackagePath(tex, name), outDir,
-            new Dictionary<string, string> { ["TextureJson"] = texJsonPath });
-        log?.Invoke($"[Export to Unreal] Exported {kind} '{name}' ({tex.ExportType}, VT={isVirtual}) -> {outDir}");
+            new Dictionary<string, string> { ["TextureJson"] = info.TextureJsonPath });
+        log?.Invoke($"[Export to Unreal] Exported {kind} '{name}' ({tex.ExportType}, {info.SizeX}x{info.SizeY}x{info.SizeZ}, slices={info.NumSlices}, raw={info.RawFormat}, VT={info.IsVirtualTexture}) -> {outDir}");
         return new ExportOutcome(true, kind, name, outDir, manifestPath, $"Exported {kind} '{name}'");
+    }
+
+    private static object SerializeRichCurve(FRichCurve? curve)
+    {
+        var c = curve ?? new FRichCurve();
+        return new
+        {
+            DefaultValue = c.DefaultValue,
+            PreInfinityExtrap = c.PreInfinityExtrap.ToString(),
+            PostInfinityExtrap = c.PostInfinityExtrap.ToString(),
+            Keys = (c.Keys ?? []).Select(k => new
+            {
+                Time = k.Time,
+                Value = k.Value,
+                ArriveTangent = k.ArriveTangent,
+                ArriveTangentWeight = k.ArriveTangentWeight,
+                LeaveTangent = k.LeaveTangent,
+                LeaveTangentWeight = k.LeaveTangentWeight,
+                InterpMode = k.InterpMode.ToString(),
+                TangentMode = k.TangentMode.ToString(),
+                TangentWeightMode = k.TangentWeightMode.ToString()
+            }).ToArray()
+        };
+    }
+
+    private static FRichCurve[] ExtractCurvesFromObject(UObject obj, int expectedCount)
+    {
+        var list = new List<FRichCurve>(expectedCount);
+        foreach (var prop in obj.Properties)
+        {
+            if (prop.Tag?.GenericValue is CUE4Parse.UE4.Assets.Objects.FScriptStruct { StructType: CUE4Parse.UE4.Assets.Objects.FStructFallback fallback })
+            {
+                if (prop.Name.Text is "FloatCurve" or "FloatCurves" ||
+                    fallback.Properties.Any(p => p.Name.Text is "Keys" or "PreInfinityExtrap" or "PostInfinityExtrap"))
+                {
+                    list.Add(new FRichCurve(fallback));
+                    if (list.Count == expectedCount) break;
+                }
+            }
+        }
+        while (list.Count < expectedCount)
+            list.Add(new FRichCurve());
+        return list.ToArray();
+    }
+
+    private static string WriteCurveFiles(UObject curveObj, string outDir)
+    {
+        Directory.CreateDirectory(outDir);
+        var kind = curveObj switch
+        {
+            UCurveLinearColor => "CurveLinearColor",
+            UCurveVector => "CurveVector",
+            UCurveFloat => "CurveFloat",
+            _ => curveObj.ExportType
+        };
+        var expectedCurves = kind switch
+        {
+            "CurveLinearColor" => 4,
+            "CurveVector" => 3,
+            _ => 1
+        };
+        var curves = ExtractCurvesFromObject(curveObj, expectedCurves);
+        var payload = new
+        {
+            Name = SanitizeName(curveObj.Name),
+            CurveType = kind,
+            PackagePath = GetPakPackagePath(curveObj),
+            Curves = curves.Select(SerializeRichCurve).ToArray(),
+            AdjustHue = curveObj.GetOrDefault<float>("AdjustHue"),
+            AdjustSaturation = curveObj.GetOrDefault("AdjustSaturation", 1f),
+            AdjustBrightness = curveObj.GetOrDefault("AdjustBrightness", 1f),
+            AdjustBrightnessCurve = curveObj.GetOrDefault("AdjustBrightnessCurve", 1f),
+            AdjustVibrance = curveObj.GetOrDefault<float>("AdjustVibrance"),
+            AdjustMinAlpha = curveObj.GetOrDefault<float>("AdjustMinAlpha"),
+            AdjustMaxAlpha = curveObj.GetOrDefault("AdjustMaxAlpha", 1f)
+        };
+        var jsonPath = Path.Combine(outDir, "curve.json");
+        File.WriteAllText(jsonPath, JsonSerializer.Serialize(payload, _jsonOpts));
+        return jsonPath;
+    }
+
+    public static ExportOutcome ExportCurveAsset(UObject curveObj, Action<string>? log = null)
+    {
+        var kind = curveObj switch
+        {
+            UCurveLinearColor => "CurveLinearColor",
+            UCurveVector => "CurveVector",
+            UCurveFloat => "CurveFloat",
+            _ => curveObj.ExportType
+        };
+        var name = SanitizeName(curveObj.Name);
+        var outDir = PrepareExportDir(kind, name);
+        var jsonPath = WriteCurveFiles(curveObj, outDir);
+        var manifestPath = WriteManifestAndQueue(kind, name, GetPakPackagePath(curveObj), outDir,
+            new Dictionary<string, string> { ["CurveJson"] = jsonPath });
+        log?.Invoke($"[Export to Unreal] Exported {kind} '{name}' -> {outDir}");
+        return new ExportOutcome(true, kind, name, outDir, manifestPath, $"Exported {kind} '{name}'");
+    }
+
+    private static string WriteCurveAtlasFiles(UObject atlasObj, string outDir)
+    {
+        Directory.CreateDirectory(outDir);
+        var texSize = atlasObj.GetOrDefault("TextureSize", 256u);
+        var disableAdj = atlasObj.GetOrDefault("bDisableAllAdjustments", false);
+        var gradRefs = atlasObj.GetOrDefault<CUE4Parse.UE4.Objects.UObject.FPackageIndex[]>("GradientCurves") ?? [];
+        var curvesDir = Path.Combine(outDir, "Curves");
+        var gradients = new List<object>();
+        for (var i = 0; i < gradRefs.Length; i++)
+        {
+            var gIdx = gradRefs[i];
+            if (gIdx is not { IsNull: false } || gIdx.Load() is not UObject gCurve)
+            {
+                gradients.Add(new { Index = i, CurveJson = "", PackagePath = "", Name = "" });
+                continue;
+            }
+            var cDir = Path.Combine(curvesDir, $"{i}_{SanitizeName(gCurve.Name)}");
+            var cJson = WriteCurveFiles(gCurve, cDir);
+            gradients.Add(new
+            {
+                Index = i,
+                Name = SanitizeName(gCurve.Name),
+                PackagePath = GetPakPackagePath(gCurve),
+                CurveJson = cJson
+            });
+        }
+
+        // Also export baked texture preview as fallback info if needed
+        var payload = new
+        {
+            Name = SanitizeName(atlasObj.Name),
+            PackagePath = GetPakPackagePath(atlasObj),
+            TextureSize = texSize,
+            bDisableAllAdjustments = disableAdj,
+            GradientCurves = gradients
+        };
+        var jsonPath = Path.Combine(outDir, "curve_atlas.json");
+        File.WriteAllText(jsonPath, JsonSerializer.Serialize(payload, _jsonOpts));
+        return jsonPath;
+    }
+
+    public static ExportOutcome ExportCurveAtlasAsset(UObject atlasObj, Action<string>? log = null)
+    {
+        var name = SanitizeName(atlasObj.Name);
+        var outDir = PrepareExportDir("CurveLinearColorAtlas", name);
+        var jsonPath = WriteCurveAtlasFiles(atlasObj, outDir);
+        var manifestPath = WriteManifestAndQueue("CurveLinearColorAtlas", name, GetPakPackagePath(atlasObj), outDir,
+            new Dictionary<string, string> { ["CurveAtlasJson"] = jsonPath });
+        log?.Invoke($"[Export to Unreal] Exported CurveLinearColorAtlas '{name}' -> {outDir}");
+        return new ExportOutcome(true, "CurveLinearColorAtlas", name, outDir, manifestPath, $"Exported CurveLinearColorAtlas '{name}'");
     }
 
     public static ExportOutcome ExportMaterialFunction(UObject mfObj, IFileProvider provider, Action<string>? log = null)
@@ -312,7 +605,13 @@ public static partial class UnrealBridgeExporter
             {
                 UStaticMesh sm => ExportStaticMesh(sm, log),
                 USkeletalMesh skm => ExportSkeletalMesh(skm, log),
+                UCurveLinearColorAtlas atlas => ExportCurveAtlasAsset(atlas, log),
+                _ when obj.ExportType.Equals("CurveLinearColorAtlas", StringComparison.OrdinalIgnoreCase) => ExportCurveAtlasAsset(obj, log),
+                UCurveLinearColor or UCurveVector or UCurveFloat => ExportCurveAsset(obj, log),
+                _ when obj.ExportType is "CurveLinearColor" or "CurveVector" or "CurveFloat" => ExportCurveAsset(obj, log),
                 UTexture tex => ExportTextureAsset(tex, log),
+                UFont font => ExportFontAsset(font, provider, log),
+                UFontFace face => ExportFontFaceAsset(face, provider, log),
                 UUnrealMaterial mat => ExportMaterial(new MaterialAsset(mat), log),
                 UWorld world when provider is not null => ExportWorld(world, provider, log),
                 USoundWave or USoundCue => ExportSound(obj, provider, log),
@@ -330,22 +629,84 @@ public static partial class UnrealBridgeExporter
         }
     }
 
+    private sealed class SharedTextureCache
+    {
+        public string TexDir { get; }
+        public Dictionary<string, (string TexKey, string PngPath, string? TexJsonPath)> ByLookupKey { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, string> LookupKeyByTexKey { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public SharedTextureCache(string texDir)
+        {
+            TexDir = texDir;
+            Directory.CreateDirectory(texDir);
+        }
+
+        public string ResolveOrReserveKey(string lookupKey, string rawTexName)
+        {
+            if (ByLookupKey.TryGetValue(lookupKey, out var existing))
+                return existing.TexKey;
+            var baseKey = SanitizeName(rawTexName);
+            var key = baseKey;
+            if (LookupKeyByTexKey.TryGetValue(key, out var otherLookup) &&
+                !string.Equals(otherLookup, lookupKey, StringComparison.OrdinalIgnoreCase))
+            {
+                key = $"{baseKey}__{ShortHash6(lookupKey)}";
+            }
+            LookupKeyByTexKey[key] = lookupKey;
+            return key;
+        }
+    }
+
+    private static readonly AsyncLocal<SharedTextureCache?> _sharedTexCache = new();
+
+    private sealed class SharedTextureCacheScope : IDisposable
+    {
+        private readonly SharedTextureCache? _prev;
+        private readonly bool _owns;
+
+        public SharedTextureCacheScope(string texDir)
+        {
+            _prev = _sharedTexCache.Value;
+            if (_prev is null)
+            {
+                _sharedTexCache.Value = new SharedTextureCache(texDir);
+                _owns = true;
+            }
+        }
+
+        public void Dispose()
+        {
+            if (_owns)
+                _sharedTexCache.Value = _prev;
+        }
+    }
+
+    private static SharedTextureCacheScope BeginSharedTextureCache(string texDir) => new(texDir);
+
     public static ExportOutcome ExportLoadedScene(WorldScene scene, Action<string>? log = null, IFileProvider? provider = null)
     {
         ArgumentNullException.ThrowIfNull(scene);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
         var safeName = SanitizeName(scene.WorldName);
         var outDir = PrepareExportDir("World", safeName);
         var worldJsonPath = Path.Combine(outDir, "world.json");
         var meshesDir = Path.Combine(outDir, "Meshes");
         var matsDir = Path.Combine(outDir, "Materials");
         var niagaraDir = Path.Combine(outDir, "Niagara");
+        var landscapesDir = Path.Combine(outDir, "Landscapes");
+        var sharedTexDir = Path.Combine(outDir, "Textures");
         Directory.CreateDirectory(meshesDir);
         Directory.CreateDirectory(matsDir);
         Directory.CreateDirectory(niagaraDir);
+        Directory.CreateDirectory(landscapesDir);
+
+        using var _texCacheScope = BeginSharedTextureCache(sharedTexDir);
+        var sharedTexCache = _sharedTexCache.Value;
 
         var exportedMeshes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var exportedMaterials = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var exportedNiagaras = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var landscapeComponents = new List<(SceneLandscape Node, Matrix4x4 WorldMat, Vector3 LocCm, Vector3 RotDeg, Vector3 Scl)>();
 
         string EnsureMeshExported(UStaticMesh sm)
         {
@@ -634,15 +995,22 @@ public static partial class UnrealBridgeExporter
                         entry["DecalMaterialJson"] = EnsureMaterialExported(decal.DecalMaterial);
                     break;
                 case SceneLandscape sl:
-                    entry["Type"] = "Landscape";
-                    entry["ComponentSizeQuads"] = sl.SourceComponent.ComponentSizeQuads;
-                    entry["SectionBaseX"] = sl.SourceComponent.SectionBaseX;
-                    entry["SectionBaseY"] = sl.SourceComponent.SectionBaseY;
+                    landscapeComponents.Add((sl, nodeWorld, wLoc, wRot, wScl));
                     break;
             }
 
             if (entry.ContainsKey("Type"))
+            {
+                if (node.SourceObject is { } srcActor)
+                {
+                    var rtGrid = UnrealSpace.GetInherited<CUE4Parse.UE4.Objects.UObject.FName>(srcActor, "RuntimeGrid", default);
+                    if (!rtGrid.IsNone && !string.IsNullOrWhiteSpace(rtGrid.Text))
+                        entry["RuntimeGrid"] = rtGrid.Text;
+                    if (UnrealSpace.TryGetInherited(srcActor, "bIsSpatiallyLoaded", out bool bSpatiallyLoaded))
+                        entry["IsSpatiallyLoaded"] = bSpatiallyLoaded;
+                }
                 actors.Add(entry);
+            }
 
             foreach (var child in node.Children)
                 Collect(child);
@@ -651,6 +1019,31 @@ public static partial class UnrealBridgeExporter
         foreach (var root in scene.RootObjects)
             Collect(root);
 
+        var landscapes = ExportLandscapeGroups(landscapeComponents, landscapesDir, EnsureMaterialExported, provider, log);
+        var wpCells = scene.WorldPartitionCells.Select(c => new
+        {
+            c.Name,
+            c.PackagePath,
+            BoundsMinCm = new[] { c.BoundsMinCm.X, c.BoundsMinCm.Y, c.BoundsMinCm.Z },
+            BoundsMaxCm = new[] { c.BoundsMaxCm.X, c.BoundsMaxCm.Y, c.BoundsMaxCm.Z },
+            c.HierarchicalLevel,
+            c.GridName,
+            c.IsSpatiallyLoaded,
+            c.IsHlod,
+            c.IsLoaded
+        }).ToList();
+
+        var streamingLevels = scene.DiscoveredStreamingLevels.Select(s => new
+        {
+            s.Name,
+            s.PackagePath,
+            s.IsAlwaysLoaded,
+            s.InitiallyLoaded,
+            s.InitiallyVisible,
+            s.StreamingClass,
+            s.IsResolvable
+        }).ToList();
+
         var worldPkgPath = ResolvePakPackagePath(provider, scene.Levels.FirstOrDefault()?.PackagePath, scene.WorldName);
         var worldPayload = new
         {
@@ -658,6 +1051,7 @@ public static partial class UnrealBridgeExporter
             PackagePath = worldPkgPath,
             LevelCount = scene.Levels.Count,
             ActorCount = actors.Count,
+            LandscapeCount = landscapes.Count,
             HeightFog = scene.HeightFog is { } hf ? new
             {
                 hf.FogDensity,
@@ -666,6 +1060,14 @@ public static partial class UnrealBridgeExporter
                 hf.StartDistance,
                 InscatteringColor = new[] { hf.FogInscatteringColor.X, hf.FogInscatteringColor.Y, hf.FogInscatteringColor.Z }
             } : null,
+            WorldPartition = new
+            {
+                IsPartitioned = wpCells.Count > 0,
+                CellCount = wpCells.Count,
+                Cells = wpCells
+            },
+            StreamingLevels = streamingLevels,
+            Landscapes = landscapes,
             Actors = actors
         };
 
@@ -674,8 +1076,357 @@ public static partial class UnrealBridgeExporter
         {
             ["WorldJson"] = worldJsonPath
         });
-        log?.Invoke($"[Export to Unreal] Exported World '{scene.WorldName}' ({actors.Count} actors) -> {outDir}");
-        return new ExportOutcome(true, "World", scene.WorldName, outDir, manifestPath, $"Exported World '{scene.WorldName}' ({actors.Count} actors)");
+        sw.Stop();
+        var uniqueTexCount = sharedTexCache?.ByLookupKey.Count ?? 0;
+        log?.Invoke($"[Export to Unreal] Exported World '{scene.WorldName}' ({actors.Count} actors, {exportedMeshes.Count} meshes, {exportedMaterials.Count} materials, {uniqueTexCount} unique textures, {landscapes.Count} landscapes, {wpCells.Count} WP cells) in {sw.Elapsed.TotalSeconds:F2}s -> {outDir}");
+        return new ExportOutcome(true, "World", scene.WorldName, outDir, manifestPath, $"Exported World '{scene.WorldName}' ({actors.Count} actors, {landscapes.Count} landscapes, {wpCells.Count} WP cells) in {sw.Elapsed.TotalSeconds:F2}s");
+    }
+
+    private static List<object> ExportLandscapeGroups(
+        List<(SceneLandscape Node, Matrix4x4 WorldMat, Vector3 LocCm, Vector3 RotDeg, Vector3 Scl)> items,
+        string landscapesDir,
+        Func<MaterialAsset, string> ensureMaterialExported,
+        IFileProvider? provider,
+        Action<string>? log)
+    {
+        var results = new List<object>();
+        if (items.Count == 0)
+            return results;
+
+        var texCache = new Dictionary<string, (byte[] Bytes, int Width, int Height)?>(StringComparer.OrdinalIgnoreCase);
+
+        (byte[] Bytes, int Width, int Height)? GetRawBgra8(UTexture2D? tex)
+        {
+            if (tex is null) return null;
+            var key = tex.GetPathName();
+            if (texCache.TryGetValue(key, out var cached)) return cached;
+
+            try
+            {
+                var mip = tex.GetMip(0);
+                var data = mip?.BulkData?.Data;
+                var w = tex.PlatformData?.SizeX ?? 0;
+                var h = tex.PlatformData?.SizeY ?? 0;
+                if (data is null || w <= 0 || h <= 0 || tex.Format != EPixelFormat.PF_B8G8R8A8)
+                {
+                    texCache[key] = null;
+                    return null;
+                }
+
+                if (tex.Owner?.Provider is { } prov && PixelFormatUtils.PixelFormats.TryGetValue(tex.Format, out var fmtInfo) && fmtInfo.Supported && fmtInfo.BlockBytes > 0)
+                {
+                    var platform = prov.Versions.Platform;
+                    if (platform == ETexturePlatform.XboxAndPlaystation4)
+                        data = PlatformDeswizzlers.DeswizzleXBPS4(data, mip!, fmtInfo);
+                    else if (platform == ETexturePlatform.NintendoSwitch)
+                        data = PlatformDeswizzlers.GetDeswizzledData(data, mip!, fmtInfo);
+                    else if (platform == ETexturePlatform.Playstation5 && tex.CookPlatformTilingSettings is not ETextureCookPlatformTilingSettings.TCPTS_DoNotTile)
+                        data = PlatformDeswizzlers.DeswizzlePS5(data, mip!, fmtInfo);
+                }
+
+                if (data.Length < w * h * 4)
+                {
+                    texCache[key] = null;
+                    return null;
+                }
+
+                var tuple = (data, w, h);
+                texCache[key] = tuple;
+                return tuple;
+            }
+            catch (Exception e)
+            {
+                log?.Invoke($"[Export to Unreal] Landscape texture '{tex.Name}' read failed: {e.Message}");
+                texCache[key] = null;
+                return null;
+            }
+        }
+
+        var valid = items
+            .Where(x => x.Node.SourceComponent is { ComponentSizeQuads: > 0, SubsectionSizeQuads: > 0, NumSubsections: > 0 })
+            .ToList();
+
+        var groups = valid.GroupBy(x =>
+        {
+            var ownerKey = x.Node.Parent?.Path ?? x.Node.SourceComponent.Outer?.GetPathName() ?? "Landscape";
+            return (ownerKey, x.Node.SourceComponent.NumSubsections, x.Node.SourceComponent.SubsectionSizeQuads);
+        });
+
+        int groupIdx = 0;
+        foreach (var grp in groups)
+        {
+            var comps = grp.ToList();
+            int minX = int.MaxValue, minY = int.MaxValue, maxX = int.MinValue, maxY = int.MinValue;
+            foreach (var c in comps)
+                c.Node.SourceComponent.GetComponentExtent(ref minX, ref minY, ref maxX, ref maxY);
+
+            int width = maxX - minX + 1;
+            int height = maxY - minY + 1;
+            if (width <= 1 || height <= 1 || (long)width * height > 8192L * 8192L)
+            {
+                log?.Invoke($"[Export to Unreal] Skipping landscape group '{grp.Key.ownerKey}': invalid dimensions {width}x{height}");
+                continue;
+            }
+
+            var heightData = new ushort[width * height];
+            Array.Fill(heightData, (ushort)32768);
+            var weightLayers = new Dictionary<string, (byte[] Data, float[] DebugColor, string? LayerInfoPkg)>(StringComparer.OrdinalIgnoreCase);
+
+            int numSub = grp.Key.NumSubsections;
+            int subQuads = grp.Key.SubsectionSizeQuads;
+            int subVerts = subQuads + 1;
+            int sampledCount = 0;
+
+            foreach (var item in comps)
+            {
+                var comp = item.Node.SourceComponent;
+                var hTex = GetRawBgra8(comp.GetHeightmap());
+                if (hTex is null) continue;
+                sampledCount++;
+
+                var (hBytes, hW, hH) = hTex.Value;
+                int compVerts = comp.ComponentSizeQuads + 1;
+                int hOffX = (int)Math.Round(hW * comp.HeightmapScaleBias.Z);
+                int hOffY = (int)Math.Round(hH * comp.HeightmapScaleBias.W);
+
+                for (int ly = 0; ly < compVerts; ly++)
+                {
+                    int subNumY = ly > 0 ? (ly - 1) / subQuads : 0;
+                    int subY = ly > 0 ? ((ly - 1) % subQuads) + 1 : 0;
+                    int ty = subNumY * subVerts + subY + hOffY;
+                    int gy = comp.SectionBaseY + ly - minY;
+                    if ((uint)ty >= (uint)hH || (uint)gy >= (uint)height) continue;
+
+                    for (int lx = 0; lx < compVerts; lx++)
+                    {
+                        int subNumX = lx > 0 ? (lx - 1) / subQuads : 0;
+                        int subX = lx > 0 ? ((lx - 1) % subQuads) + 1 : 0;
+                        int tx = subNumX * subVerts + subX + hOffX;
+                        int gx = comp.SectionBaseX + lx - minX;
+                        if ((uint)tx >= (uint)hW || (uint)gx >= (uint)width) continue;
+
+                        int p = (ty * hW + tx) * 4;
+                        heightData[gy * width + gx] = (ushort)((hBytes[p + 2] << 8) | hBytes[p + 1]);
+                    }
+                }
+
+                var wTextures = comp.GetWeightmapTextures();
+                var allocs = comp.GetWeightmapLayerAllocations();
+                if (wTextures.Length > 0 && allocs.Length > 0)
+                {
+                    foreach (var alloc in allocs)
+                    {
+                        if (alloc.WeightmapTextureIndex >= wTextures.Length || alloc.WeightmapTextureChannel > 3)
+                            continue;
+                        var wTex = GetRawBgra8(wTextures[alloc.WeightmapTextureIndex]);
+                        if (wTex is null) continue;
+
+                        string layerName = alloc.GetLayerName();
+                        float[] debugColor = [0.35f, 0.55f, 0.25f, 1f];
+                        string? layerInfoPkg = null;
+                        if (alloc.LayerInfo is { IsNull: false } &&
+                            alloc.LayerInfo.TryLoad<ULandscapeLayerInfoObject>(out var liObj) && liObj is not null)
+                        {
+                            if (!liObj.LayerName.IsNone && !string.IsNullOrWhiteSpace(liObj.LayerName.Text))
+                                layerName = liObj.LayerName.Text;
+                            var dc = liObj.LayerUsageDebugColor;
+                            debugColor = [dc.R, dc.G, dc.B, dc.A];
+                            layerInfoPkg = ResolvePakPackagePath(provider, liObj.GetPathName(), liObj.Name);
+                        }
+                        if (string.IsNullOrWhiteSpace(layerName) || layerName.Equals("None", StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        if (layerName.Equals(LandscapeSystem.VisibilityLayer, StringComparison.OrdinalIgnoreCase))
+                            continue;
+
+                        if (!weightLayers.TryGetValue(layerName, out var layerEntry))
+                        {
+                            layerEntry = (new byte[width * height], debugColor, layerInfoPkg);
+                            weightLayers[layerName] = layerEntry;
+                        }
+
+                        var (wBytes, wW, wH) = wTex.Value;
+                        int wOffX = (int)Math.Round(wW * comp.WeightmapScaleBias.Z);
+                        int wOffY = (int)Math.Round(wH * comp.WeightmapScaleBias.W);
+                        // FColor byte order: B=0, G=1, R=2, A=3
+                        int chOffset = alloc.WeightmapTextureChannel switch
+                        {
+                            0 => 2,
+                            1 => 1,
+                            2 => 0,
+                            _ => 3
+                        };
+
+                        for (int ly = 0; ly < compVerts; ly++)
+                        {
+                            int subNumY = ly > 0 ? (ly - 1) / subQuads : 0;
+                            int subY = ly > 0 ? ((ly - 1) % subQuads) + 1 : 0;
+                            int ty = subNumY * subVerts + subY + wOffY;
+                            int gy = comp.SectionBaseY + ly - minY;
+                            if ((uint)ty >= (uint)wH || (uint)gy >= (uint)height) continue;
+
+                            for (int lx = 0; lx < compVerts; lx++)
+                            {
+                                int subNumX = lx > 0 ? (lx - 1) / subQuads : 0;
+                                int subX = lx > 0 ? ((lx - 1) % subQuads) + 1 : 0;
+                                int tx = subNumX * subVerts + subX + wOffX;
+                                int gx = comp.SectionBaseX + lx - minX;
+                                if ((uint)tx >= (uint)wW || (uint)gx >= (uint)width) continue;
+
+                                layerEntry.Data[gy * width + gx] = wBytes[(ty * wW + tx) * 4 + chOffset];
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (sampledCount == 0)
+            {
+                log?.Invoke($"[Export to Unreal] Skipping landscape group '{grp.Key.ownerKey}': no readable PF_B8G8R8A8 heightmaps");
+                continue;
+            }
+
+            var first = comps[0];
+            // Walk up Parent chain past RootComponent0 (USceneComponent) to reach the actual ALandscape actor!
+            SceneObject? ownerNode = first.Node.Parent;
+            while (ownerNode is not null &&
+                   !ownerNode.ClassName.Contains("Landscape", StringComparison.OrdinalIgnoreCase) &&
+                   ownerNode.Parent is not null)
+            {
+                ownerNode = ownerNode.Parent;
+            }
+            UObject? landscapeObj = (ownerNode?.SourceObject is not null &&
+                                     ownerNode.ClassName.Contains("Landscape", StringComparison.OrdinalIgnoreCase))
+                ? ownerNode.SourceObject
+                : first.Node.SourceComponent.Outer?.Load();
+            var rawName = (ownerNode is not null && ownerNode.ClassName.Contains("Landscape", StringComparison.OrdinalIgnoreCase))
+                ? ownerNode.Name
+                : (landscapeObj?.Name ?? ownerNode?.Name ?? $"Landscape_{groupIdx}");
+            var safeLandName = SanitizeName($"{rawName}_{groupIdx}");
+            groupIdx++;
+
+            // Resolve landscape actor origin (avoid double-applying SectionBaseX/Y from the component transform)
+            Vector3 locCm = first.LocCm;
+            Vector3 rotDeg = first.RotDeg;
+            Vector3 scl = first.Scl;
+            if (ownerNode is not null && ownerNode.SourceObject is not null &&
+                ownerNode.ClassName.Contains("Landscape", StringComparison.OrdinalIgnoreCase))
+            {
+                if (Matrix4x4.Decompose(ownerNode.WorldMatrix, out var oS, out var oR, out var oT))
+                {
+                    locCm = new Vector3(oT.X, oT.Z, oT.Y) * 100f;
+                    scl = new Vector3(oS.X, oS.Z, oS.Y);
+                    var oUR = UnrealSpace.ToUnrealQuat(Quaternion.Normalize(oR)).Rotator();
+                    rotDeg = new Vector3(oUR.Pitch, oUR.Yaw, oUR.Roll);
+                }
+            }
+            else
+            {
+                var fc = first.Node.SourceComponent;
+                locCm -= new Vector3(fc.SectionBaseX * scl.X, fc.SectionBaseY * scl.Y, 0f);
+            }
+            // ALandscapeProxy::Import expects the actor origin at (minX, minY) in actor-local quads
+            locCm += new Vector3(minX * scl.X, minY * scl.Y, 0f);
+
+            string? matJson = null;
+            UUnrealMaterial? resolvedLandMat = null;
+            if (landscapeObj is not null)
+            {
+                if (UnrealSpace.TryGetInherited(landscapeObj, "LandscapeMaterial", out CUE4Parse.UE4.Objects.UObject.FPackageIndex? lmIdx) &&
+                    lmIdx?.TryLoad<UUnrealMaterial>(out var lmMat) == true && lmMat is not null)
+                {
+                    resolvedLandMat = lmMat;
+                }
+                else if (UnrealSpace.TryGetInherited(landscapeObj, "LandscapeMaterialOverride", out CUE4Parse.UE4.Objects.UObject.FPackageIndex? lmoIdx) &&
+                         lmoIdx?.TryLoad<UUnrealMaterial>(out var lmoMat) == true && lmoMat is not null)
+                {
+                    resolvedLandMat = lmoMat;
+                }
+            }
+            if (resolvedLandMat is null && first.Node.SourceComponent.OverrideMaterial is { IsNull: false } omIdx &&
+                omIdx.TryLoad<UUnrealMaterial>(out var omMat) && omMat is not null)
+            {
+                resolvedLandMat = omMat;
+            }
+            if (resolvedLandMat is null &&
+                UnrealSpace.TryGetInherited(first.Node.SourceComponent, "MaterialInstances", out CUE4Parse.UE4.Objects.UObject.FPackageIndex[]? miArr) &&
+                miArr is { Length: > 0 })
+            {
+                foreach (var miIdx in miArr)
+                {
+                    if (miIdx is { IsNull: false } && miIdx.TryLoad<UUnrealMaterial>(out var miMat) && miMat is not null)
+                    {
+                        resolvedLandMat = miMat;
+                        break;
+                    }
+                }
+            }
+            if (resolvedLandMat is not null)
+                matJson = ensureMaterialExported(new MaterialAsset(resolvedLandMat));
+            else if (first.Node.Material is not null)
+                matJson = ensureMaterialExported(first.Node.Material);
+
+            var binPath = Path.Combine(landscapesDir, $"{safeLandName}.bin");
+            using (var fs = File.Create(binPath))
+            using (var bw = new BinaryWriter(fs, Encoding.UTF8))
+            {
+                bw.Write(0x31444E4Cu); // "LND1"
+                bw.Write(minX);
+                bw.Write(minY);
+                bw.Write(maxX);
+                bw.Write(maxY);
+                bw.Write(numSub);
+                bw.Write(subQuads);
+                bw.Write(width);
+                bw.Write(height);
+                bw.Write(weightLayers.Count);
+
+                var hBuf = new byte[heightData.Length * 2];
+                Buffer.BlockCopy(heightData, 0, hBuf, 0, hBuf.Length);
+                bw.Write(hBuf);
+
+                foreach (var (layerName, info) in weightLayers)
+                {
+                    var nameBytes = Encoding.UTF8.GetBytes(layerName);
+                    bw.Write(nameBytes.Length);
+                    bw.Write(nameBytes);
+                    bw.Write(info.DebugColor[0]);
+                    bw.Write(info.DebugColor[1]);
+                    bw.Write(info.DebugColor[2]);
+                    bw.Write(info.DebugColor[3]);
+                    bw.Write(info.Data);
+                }
+            }
+
+            results.Add(new
+            {
+                Name = safeLandName,
+                LandscapeBin = binPath,
+                LandscapeMaterialJson = matJson,
+                PackagePath = ResolvePakPackagePath(provider, ownerNode?.Path ?? first.Node.Path, safeLandName),
+                LocationCm = new[] { locCm.X, locCm.Y, locCm.Z },
+                RotationDeg = new[] { rotDeg.X, rotDeg.Y, rotDeg.Z },
+                Scale = new[] { scl.X, scl.Y, scl.Z },
+                MinX = minX,
+                MinY = minY,
+                MaxX = maxX,
+                MaxY = maxY,
+                NumSubsections = numSub,
+                SubsectionSizeQuads = subQuads,
+                Width = width,
+                Height = height,
+                ComponentCount = sampledCount,
+                LayerCount = weightLayers.Count,
+                Layers = weightLayers.Select(kv => new
+                {
+                    Name = kv.Key,
+                    DebugColor = kv.Value.DebugColor,
+                    LayerInfoPackagePath = kv.Value.LayerInfoPkg
+                }).ToList()
+            });
+            log?.Invoke($"[Export to Unreal] Exported Landscape '{safeLandName}' ({width}x{height}, {sampledCount} comps, {weightLayers.Count} layers) -> {binPath}");
+        }
+
+        return results;
     }
 
     private static ExportOutcome ExportWorld(UWorld world, IFileProvider provider, Action<string>? log)
@@ -777,12 +1528,23 @@ public static partial class UnrealBridgeExporter
                             bw.Write(f);
                     if (vColors is not null)
                         bw.Write(vColors);
-                    foreach (var idx in lod.Indices)
+                    foreach (var idx in lod.Sections.OrderBy(s => s.MaterialIndex)
+                        .SelectMany(sec =>
+                        {
+                            var first = sec.FirstIndex;
+                            var count = Math.Min(sec.NumFaces * 3, Math.Max(0, lod.Indices.Length - first));
+                            var seg = new uint[count - (count % 3)];
+                            if (seg.Length > 0) Array.Copy(lod.Indices, first, seg, 0, seg.Length);
+                            return seg;
+                        }))
                         bw.Write(idx);
                 }
             }
         }
-        catch { }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[WriteStaticMeshFiles] Failed to export mesh geometry for '{mesh.Name}': {ex.Message}");
+        }
 
         var slotMaterials = new List<object>();
         for (var i = 0; i < (mesh.Materials?.Length ?? 0); i++)
@@ -814,7 +1576,7 @@ public static partial class UnrealBridgeExporter
         {
             Name = mesh.Name,
             PackagePath = GetPakPackagePath(mesh),
-            ObjFile = objPath,
+            ObjFile = File.Exists(objPath) ? objPath : "",
             AttribsFile = attribsPath,
             VertexCount = vCount,
             IndexCount = iCount,
@@ -829,6 +1591,139 @@ public static partial class UnrealBridgeExporter
         var safeName = SanitizeName(mesh.Name);
         var outDir = PrepareExportDir("SkeletalMesh", safeName);
         var meshJsonPath = Path.Combine(outDir, "mesh.json");
+        var binPath = Path.Combine(outDir, "skelmesh.bin");
+
+        var vCount = 0;
+        var iCount = 0;
+        var bCount = 0;
+        var extraUvCount = 0;
+        var hasColors = false;
+        var secCount = 0;
+        var wroteBin = false;
+        try
+        {
+            using var dto = new SkeletalMeshDto(mesh, ExplorerBridge.ToExportOptions());
+            if (dto.LODs.Count > 0)
+            {
+                var lod = dto.LODs[0];
+                var bones = dto.Bones ?? [];
+                bCount = bones.Length;
+                vCount = lod.Vertices.Length;
+                iCount = lod.Indices.Length;
+                secCount = lod.Sections.Length;
+
+                var validExtraUvs = (lod.ExtraUvs ?? []).Where(e => e is not null && e.Length == vCount).ToList();
+                extraUvCount = validExtraUvs.Count;
+
+                byte[]? vColors = null;
+                if (lod.VertexColors is { Length: > 0 } vcSets && vcSets[0].Colors is { } srcColors && srcColors.Length == vCount)
+                {
+                    hasColors = true;
+                    vColors = new byte[vCount * 4];
+                    for (var v = 0; v < vCount; v++)
+                    {
+                        vColors[v * 4 + 0] = srcColors[v].R;
+                        vColors[v * 4 + 1] = srcColors[v].G;
+                        vColors[v * 4 + 2] = srcColors[v].B;
+                        vColors[v * 4 + 3] = srcColors[v].A;
+                    }
+                }
+
+                using (var bw = new BinaryWriter(File.Create(binPath)))
+                {
+                    bw.Write(0x314D4B53u); // 'SKM1'
+                    bw.Write(bCount);
+                    bw.Write(vCount);
+                    bw.Write(iCount);
+                    bw.Write(secCount);
+                    bw.Write(extraUvCount);
+                    bw.Write(hasColors ? 1 : 0);
+
+                    foreach (var bone in bones)
+                    {
+                        var nameBytes = Encoding.UTF8.GetBytes(bone.Name ?? "");
+                        bw.Write(nameBytes.Length);
+                        bw.Write(nameBytes);
+                        bw.Write(bone.ParentIndex);
+                        bw.Write(bone.Transform.Translation.X);
+                        bw.Write(bone.Transform.Translation.Y);
+                        bw.Write(bone.Transform.Translation.Z);
+                        bw.Write(bone.Transform.Rotation.X);
+                        bw.Write(bone.Transform.Rotation.Y);
+                        bw.Write(bone.Transform.Rotation.Z);
+                        bw.Write(bone.Transform.Rotation.W);
+                        bw.Write(bone.Transform.Scale3D.X);
+                        bw.Write(bone.Transform.Scale3D.Y);
+                        bw.Write(bone.Transform.Scale3D.Z);
+                    }
+
+                    foreach (var v in lod.Vertices)
+                    {
+                        bw.Write(v.Position.X);
+                        bw.Write(v.Position.Y);
+                        bw.Write(v.Position.Z);
+                        bw.Write(v.Normal.X);
+                        bw.Write(v.Normal.Y);
+                        bw.Write(v.Normal.Z);
+                        bw.Write(v.Tangent.X);
+                        bw.Write(v.Tangent.Y);
+                        bw.Write(v.Tangent.Z);
+                        bw.Write(v.Tangent.W);
+                        bw.Write(v.Uv.U);
+                        bw.Write(v.Uv.V);
+
+                        var infs = v.Influences
+                            .Where(x => x.Weight > 0f && x.Bone < bCount)
+                            .OrderByDescending(x => x.Weight)
+                            .Take(12)
+                            .ToArray();
+                        var wSum = infs.Sum(x => x.Weight);
+                        bw.Write((byte)infs.Length);
+                        foreach (var inf in infs)
+                        {
+                            bw.Write(inf.Bone);
+                            bw.Write(wSum > 1e-6f ? inf.Weight / wSum : 0f);
+                        }
+                    }
+
+                    foreach (var extra in validExtraUvs)
+                    {
+                        for (var v = 0; v < vCount; v++)
+                        {
+                            bw.Write(extra[v].U);
+                            bw.Write(extra[v].V);
+                        }
+                    }
+
+                    if (vColors is not null)
+                        bw.Write(vColors);
+
+                    foreach (var idx in lod.Sections.OrderBy(s => s.MaterialIndex)
+                        .SelectMany(sec =>
+                        {
+                            var first = sec.FirstIndex;
+                            var count = Math.Min(sec.NumFaces * 3, Math.Max(0, lod.Indices.Length - first));
+                            var seg = new uint[count - (count % 3)];
+                            if (seg.Length > 0) Array.Copy(lod.Indices, first, seg, 0, seg.Length);
+                            return seg;
+                        }))
+                        bw.Write(idx);
+
+                    foreach (var sec in lod.Sections)
+                    {
+                        bw.Write(sec.MaterialIndex);
+                        bw.Write(sec.FirstIndex);
+                        bw.Write(sec.NumFaces);
+                        bw.Write((byte)(sec.CastShadow ? 1 : 0));
+                    }
+                }
+                wroteBin = File.Exists(binPath);
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[ExportSkeletalMesh] Failed to export geometry for '{mesh.Name}': {ex.Message}");
+        }
 
         var exportedMaterials = new List<object>();
         var matsDir = Path.Combine(outDir, "Materials");
@@ -843,9 +1738,13 @@ public static partial class UnrealBridgeExporter
             var matSubDir = Path.Combine(matsDir, $"{i}_{SanitizeName(matAsset.Name)}");
             Directory.CreateDirectory(matSubDir);
             var (matJson, matT3d) = WriteMaterialFiles(matAsset, matSubDir);
+            var slotName = (mesh.SkeletalMaterials is not null && i < mesh.SkeletalMaterials.Length)
+                ? mesh.SkeletalMaterials[i].MaterialSlotName?.Text ?? $"Material_{i}"
+                : $"Material_{i}";
             exportedMaterials.Add(new
             {
                 SlotIndex = i,
+                SlotName = slotName,
                 Name = matAsset.Name,
                 PackagePath = GetPakPackagePath(uMat),
                 IsInstance = uMat is UMaterialInstance,
@@ -858,15 +1757,23 @@ public static partial class UnrealBridgeExporter
         {
             Name = mesh.Name,
             PackagePath = GetPakPackagePath(mesh),
+            SkelMeshBin = wroteBin ? binPath : "",
+            BoneCount = bCount,
+            VertexCount = vCount,
+            IndexCount = iCount,
+            SectionCount = secCount,
+            ExtraUvCount = extraUvCount,
+            HasVertexColors = hasColors,
             Materials = exportedMaterials
         };
         File.WriteAllText(meshJsonPath, JsonSerializer.Serialize(payload, _jsonOpts));
 
         var manifestPath = WriteManifestAndQueue("SkeletalMesh", mesh.Name, GetPakPackagePath(mesh), outDir, new Dictionary<string, string>
         {
-            ["MeshJson"] = meshJsonPath
+            ["MeshJson"] = meshJsonPath,
+            ["SkelMeshBin"] = wroteBin ? binPath : ""
         });
-        log?.Invoke($"[Export to Unreal] Exported SkeletalMesh '{mesh.Name}' -> {outDir}");
+        log?.Invoke($"[Export to Unreal] Exported SkeletalMesh '{mesh.Name}' (bones={bCount}, verts={vCount}, tris={iCount / 3}, mats={exportedMaterials.Count}) -> {outDir}");
         return new ExportOutcome(true, "SkeletalMesh", mesh.Name, outDir, manifestPath, $"Exported SkeletalMesh '{mesh.Name}'");
     }
 
@@ -1026,7 +1933,32 @@ public static partial class UnrealBridgeExporter
             // Deduplicate quality-variant duplicate renderers of the same emitter (e.g. Lit + Unlit smoke)
             if (!string.IsNullOrWhiteSpace(se.EmitterName) && !seenSpriteEmitters.Add(se.EmitterName))
                 continue;
-            string? texPath = se.SpriteTexture is not null ? TrySaveTexturePng(se.SpriteTexture, texDir) : null;
+            string? texPath = null;
+            if (se.SpriteTexture is not null)
+            {
+                if (_sharedTexCache.Value is { } stc)
+                {
+                    var pkgPath = GetPakPackagePath(se.SpriteTexture);
+                    var lookupKey = !string.IsNullOrWhiteSpace(pkgPath) ? pkgPath : (se.SpriteTexture.GetPathName() ?? se.SpriteTexture.Name);
+                    if (stc.ByLookupKey.TryGetValue(lookupKey, out var cached) && File.Exists(cached.PngPath))
+                    {
+                        texPath = cached.PngPath;
+                    }
+                    else
+                    {
+                        var texKey = stc.ResolveOrReserveKey(lookupKey, se.SpriteTexture.Name);
+                        if (TrySaveTexturePng(se.SpriteTexture, stc.TexDir, texKey) is { } savedPng)
+                        {
+                            stc.ByLookupKey[lookupKey] = (texKey, savedPng, null);
+                            texPath = savedPng;
+                        }
+                    }
+                }
+                else
+                {
+                    texPath = TrySaveTexturePng(se.SpriteTexture, texDir);
+                }
+            }
             var matJson = EnsureMat(se.Material);
             var vmSamples = SampleVm(se.VmSimulation, isMesh: false);
             var (vmCount, pMin, pMax, velAvg, scaleAvg, vmDyn3, spriteRotAvg) = ExtractVmStats(se.VmSimulation, MathF.Max(0.5f, se.Lifetime * 0.5f), isMesh: false);
@@ -1235,6 +2167,7 @@ public static partial class UnrealBridgeExporter
                 DynamicParam3 = vmDyn3,
                 VmSamples = vmSamples,
                 Baked = NiagaraMotionBaker.Bake(asset, se.VmSimulation, isMesh: false, se.Lifetime, se.OriginOffset, se.SizeMultiplier),
+                VmHlsl = NiagaraVmHlslLifter.TryLiftEmitter(se.VmSimulation, 1),
                 TextureFile = texPath,
                 TexturePackagePath = se.SpriteTexture is not null ? GetPakPackagePath(se.SpriteTexture) : null,
                 MaterialName = se.Material?.Name,
@@ -1263,13 +2196,6 @@ public static partial class UnrealBridgeExporter
             var boxSize = meCount > 1 ? pMax - pMin : System.Numerics.Vector3.Zero;
             var boxCenter = meCount > 1 ? (pMin + pMax) * 0.5f : System.Numerics.Vector3.Zero;
             var effFacingMode = me.FacingMode;
-            // Swimming/orbiting meshes (e.g. Fish): prevent downward dive from instantaneous VM sample and face velocity upright
-            if (meCount > 0 && me.EmitterName.Contains("Fish", StringComparison.OrdinalIgnoreCase))
-            {
-                velAvg = new System.Numerics.Vector3(velAvg.X, velAvg.Y, 0f);
-                if (velAvg.LengthSquared() < 100f) velAvg = new System.Numerics.Vector3(45f, 0f, 0f);
-                effFacingMode = 1; // ENiagaraMeshFacingMode::Velocity
-            }
             if (meCount > 0)
             {
                 effMax = Math.Max(effMax, meCount);
@@ -1313,14 +2239,23 @@ public static partial class UnrealBridgeExporter
                     }
                 }
             }
-            var spawnRate = effMax / MathF.Max(0.1f, me.Lifetime);
+            var variantCount = Math.Max(1, me.MeshVariantCount);
+            var perVariantMax = Math.Max(1, (int) MathF.Round(effMax / (float) variantCount));
+            var spawnRate = (effMax / (float) variantCount) / MathF.Max(0.1f, me.Lifetime);
+            var bakedMesh = NiagaraMotionBaker.Bake(asset, me.VmSimulation, isMesh: true, me.Lifetime, System.Numerics.Vector3.Zero, 1f);
+            if (bakedMesh is not null && variantCount > 1)
+            {
+                bakedMesh.SpawnRate = MathF.Max(0.01f, bakedMesh.SpawnRate / variantCount);
+                bakedMesh.MaxParticles = Math.Max(1, (int) MathF.Ceiling(bakedMesh.MaxParticles / (float) variantCount));
+            }
             meshList.Add(new
             {
                 me.EmitterName,
                 me.Enabled,
                 me.LocalSpace,
-                MaxParticles = effMax,
+                MaxParticles = perVariantMax,
                 SpawnRate = spawnRate,
+                MeshVariantCount = variantCount,
                 me.Lifetime,
                 Scale = effScale,
                 StartOffset = new[] { me.StartOffset.X, me.StartOffset.Y, me.StartOffset.Z },
@@ -1349,7 +2284,8 @@ public static partial class UnrealBridgeExporter
                 DynamicParam1Curve = SerializeFloatCurve(me.DynamicParam1Curve),
                 DynamicParam2Curve = SerializeFloatCurve(me.DynamicParam2Curve),
                 VmSamples = SampleVm(me.VmSimulation, isMesh: true),
-                Baked = NiagaraMotionBaker.Bake(asset, me.VmSimulation, isMesh: true, me.Lifetime, System.Numerics.Vector3.Zero, 1f),
+                Baked = bakedMesh,
+                VmHlsl = NiagaraVmHlslLifter.TryLiftEmitter(me.VmSimulation, variantCount),
                 MeshName = me.Mesh.Name,
                 MeshPath = mKey,
                 MeshJson = meshJson,
@@ -1399,8 +2335,11 @@ public static partial class UnrealBridgeExporter
             : (matAsset.CookedMaterial?.GetPathName() ?? matAsset.Name);
         visitedMaterials.Add(visitKey);
 
-        var texDir = Path.Combine(outDir, "Textures");
-        Directory.CreateDirectory(texDir);
+        using var _texScope = BeginSharedTextureCache(Path.Combine(outDir, "Textures"));
+        var sharedTex = _sharedTexCache.Value;
+        var texDir = sharedTex?.TexDir ?? Path.Combine(outDir, "Textures");
+        if (sharedTex is null)
+            Directory.CreateDirectory(texDir);
 
         var graph = UeMaterialGraphBuilder.Build(propsSource);
         var t3d = UeMaterialGraphBuilder.ExportToUeT3D(graph);
@@ -1418,22 +2357,59 @@ public static partial class UnrealBridgeExporter
             var lookupKey = !string.IsNullOrWhiteSpace(pkgPath) ? pkgPath : (texObj.GetPathName() ?? texObj.Name);
             if (!texKeyByPkgPath.TryGetValue(lookupKey, out var texKey))
             {
-                var baseKey = SanitizeName(texObj.Name);
-                texKey = baseKey;
-                if (exportedTextures.ContainsKey(texKey) &&
-                    (!exportedTexturePaths.TryGetValue(texKey, out var existingPkg) ||
-                     !string.Equals(existingPkg, pkgPath, StringComparison.OrdinalIgnoreCase)))
+                if (sharedTex is not null)
                 {
-                    texKey = $"{baseKey}__{ShortHash6(lookupKey)}";
+                    texKey = sharedTex.ResolveOrReserveKey(lookupKey, texObj.Name);
+                }
+                else
+                {
+                    var baseKey = SanitizeName(texObj.Name);
+                    texKey = baseKey;
+                    if (exportedTextures.ContainsKey(texKey) &&
+                        (!exportedTexturePaths.TryGetValue(texKey, out var existingPkg) ||
+                         !string.Equals(existingPkg, pkgPath, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        texKey = $"{baseKey}__{ShortHash6(lookupKey)}";
+                    }
                 }
                 texKeyByPkgPath[lookupKey] = texKey;
             }
 
-            if (!exportedTextures.ContainsKey(texKey) && TrySaveTexturePng(texObj, texDir, texKey) is { } pngPath)
+            if (!exportedTextures.ContainsKey(texKey))
             {
-                exportedTextures[texKey] = pngPath;
-                exportedTexturePaths[texKey] = pkgPath;
-                exportedTextureMetadata[texKey] = BuildTextureMetadataEntry(texKey, texObj, pkgPath, pngPath, samplerSource);
+                if (sharedTex is not null &&
+                    sharedTex.ByLookupKey.TryGetValue(lookupKey, out var cached) &&
+                    File.Exists(cached.PngPath))
+                {
+                    var typedJsonPath = cached.TexJsonPath;
+                    // If this texture was first saved as a plain PNG (e.g. Niagara sprite, TexJsonPath == null) and is now
+                    // referenced by a material, write any cube/volume/atlas metadata once and store "" when none applies.
+                    if (typedJsonPath is null)
+                    {
+                        var meta = BuildTextureMetadataEntry(texKey, texObj, pkgPath, cached.PngPath, samplerSource, out typedJsonPath, skipTypedWrite: false);
+                        sharedTex.ByLookupKey[lookupKey] = (texKey, cached.PngPath, typedJsonPath ?? "");
+                        exportedTextures[texKey] = cached.PngPath;
+                        exportedTexturePaths[texKey] = pkgPath;
+                        exportedTextureMetadata[texKey] = meta;
+                    }
+                    else
+                    {
+                        exportedTextures[texKey] = cached.PngPath;
+                        exportedTexturePaths[texKey] = pkgPath;
+                        exportedTextureMetadata[texKey] = BuildTextureMetadataEntry(texKey, texObj, pkgPath, cached.PngPath, samplerSource, out _, skipTypedWrite: true, cachedTexJsonPath: typedJsonPath);
+                    }
+                }
+                else if (TrySaveTexturePng(texObj, texDir, texKey) is { } pngPath)
+                {
+                    var meta = BuildTextureMetadataEntry(texKey, texObj, pkgPath, pngPath, samplerSource, out var writtenTypedJsonPath, skipTypedWrite: false);
+                    if (sharedTex is not null)
+                    {
+                        sharedTex.ByLookupKey[lookupKey] = (texKey, pngPath, writtenTypedJsonPath ?? "");
+                    }
+                    exportedTextures[texKey] = pngPath;
+                    exportedTexturePaths[texKey] = pkgPath;
+                    exportedTextureMetadata[texKey] = meta;
+                }
             }
             return texKey;
         }
@@ -1579,17 +2555,24 @@ public static partial class UnrealBridgeExporter
 
                 var ps = domainShader ?? primarySet.Shaders.FirstOrDefault(s =>
                              IsDxbcShader(s) &&
-                             s.ShaderType.Contains("TBasePassPS", StringComparison.OrdinalIgnoreCase) &&
+                             s.ShaderType.Contains("BasePassPS", StringComparison.OrdinalIgnoreCase) &&
                              (s.VertexFactory.Contains("NiagaraMesh", StringComparison.OrdinalIgnoreCase) ||
                               s.VertexFactory.Contains("NiagaraSprite", StringComparison.OrdinalIgnoreCase) ||
                               s.VertexFactory.Contains("NiagaraRibbon", StringComparison.OrdinalIgnoreCase)))
                          ?? primarySet.Shaders.FirstOrDefault(s =>
                              IsDxbcShader(s) &&
-                             s.ShaderType.Contains("TBasePassPS", StringComparison.OrdinalIgnoreCase) &&
+                             s.ShaderType.Contains("BasePassPS", StringComparison.OrdinalIgnoreCase) &&
                              s.VertexFactory.Contains("FLocalVertexFactory", StringComparison.OrdinalIgnoreCase))
-                         ?? primarySet.Shaders.FirstOrDefault(s => IsDxbcShader(s) && s.ShaderType.Contains("TBasePassPS", StringComparison.OrdinalIgnoreCase))
+                         ?? primarySet.Shaders.FirstOrDefault(s => IsDxbcShader(s) && s.ShaderType.Contains("BasePassPS", StringComparison.OrdinalIgnoreCase))
+                         ?? primarySet.Shaders.FirstOrDefault(s =>
+                             IsDxbcShader(s) && s.Stage == ENativeShaderStage.Pixel &&
+                             !s.ShaderType.Contains("HitProxy", StringComparison.OrdinalIgnoreCase) &&
+                             !s.ShaderType.Contains("ShadowDepth", StringComparison.OrdinalIgnoreCase) &&
+                             !s.ShaderType.Contains("DepthOnly", StringComparison.OrdinalIgnoreCase) &&
+                             !s.ShaderType.Contains("Velocity", StringComparison.OrdinalIgnoreCase) &&
+                             !s.ShaderType.Contains("Debug", StringComparison.OrdinalIgnoreCase))
                          ?? primarySet.Shaders.FirstOrDefault(s => IsDxbcShader(s) && s.Stage == ENativeShaderStage.Pixel)
-                         ?? primarySet.Shaders.FirstOrDefault(s => s.ShaderType.Contains("TBasePassPS", StringComparison.OrdinalIgnoreCase))
+                         ?? primarySet.Shaders.FirstOrDefault(s => s.ShaderType.Contains("BasePassPS", StringComparison.OrdinalIgnoreCase))
                          ?? primarySet.Shaders.FirstOrDefault(s => s.ShaderType.Contains("PS", StringComparison.Ordinal));
 
                 var (matResources, _) = matAsset.ResolveNativeMaterialResourceLayout(primarySet);
@@ -1951,25 +2934,51 @@ public static partial class UnrealBridgeExporter
                     cbVectorCount = Math.Max(evaluatedCbSlots.Count, uniforms.UniformVectorPreshaders.Length);
                     foreach (var sp in uniforms.UniformScalarParameters)
                     {
-                        var name = sp.ParameterInfo.Name.PlainText;
-                        if (!string.IsNullOrWhiteSpace(name))
+                        var name = sp.ParameterInfo?.Name.PlainText ?? sp.ParameterName;
+                        if (!string.IsNullOrWhiteSpace(name) && name != "None")
                         {
-                            var assoc = sp.ParameterInfo?.Association.ToString() ?? "GlobalParameter";
-                            var pIdx = sp.ParameterInfo?.Index ?? -1;
+                            var assoc = (sp.ParameterInfo?.Association ?? sp.ParameterInfoOld?.Association ?? EMaterialParameterAssociation.GlobalParameter).ToString();
+                            var pIdx = sp.ParameterInfo?.Index ?? sp.ParameterInfoOld?.Index ?? -1;
                             scalarParams[name] = sp.DefaultValue;
                             orderedScalarParams.Add(new { Name = name, Association = assoc, Index = pIdx, Value = sp.DefaultValue });
                         }
                     }
                     foreach (var vp in uniforms.UniformVectorParameters)
                     {
-                        var name = vp.ParameterInfo.Name.PlainText;
-                        if (!string.IsNullOrWhiteSpace(name))
+                        var name = vp.ParameterInfo?.Name.PlainText ?? vp.ParameterName;
+                        if (!string.IsNullOrWhiteSpace(name) && name != "None")
                         {
-                            var assoc = vp.ParameterInfo?.Association.ToString() ?? "GlobalParameter";
-                            var pIdx = vp.ParameterInfo?.Index ?? -1;
+                            var assoc = (vp.ParameterInfo?.Association ?? vp.ParameterInfoOld?.Association ?? EMaterialParameterAssociation.GlobalParameter).ToString();
+                            var pIdx = vp.ParameterInfo?.Index ?? vp.ParameterInfoOld?.Index ?? -1;
                             var rgba = new[] { vp.DefaultValue.R, vp.DefaultValue.G, vp.DefaultValue.B, vp.DefaultValue.A };
                             vectorParams[name] = rgba;
                             orderedVectorParams.Add(new { Name = name, Association = assoc, Index = pIdx, Value = rgba });
+                        }
+                    }
+                    // UE 5.0+ stores scalars and vectors in UniformNumericParameters (UniformScalar/VectorParameters are empty)
+                    foreach (var np in uniforms.UniformNumericParameters ?? [])
+                    {
+                        var name = np.ParameterInfo?.Name.PlainText;
+                        if (string.IsNullOrWhiteSpace(name) || name == "None")
+                            continue;
+                        var assoc = np.ParameterInfo?.Association.ToString() ?? "GlobalParameter";
+                        var pIdx = np.ParameterInfo?.Index ?? -1;
+                        switch (np.ParameterType)
+                        {
+                            case EMaterialParameterType.Scalar when np.Value is float sf:
+                                scalarParams[name] = sf;
+                                orderedScalarParams.Add(new { Name = name, Association = assoc, Index = pIdx, Value = sf });
+                                break;
+                            case EMaterialParameterType.Vector when np.Value is CUE4Parse.UE4.Objects.Core.Math.FLinearColor lc:
+                                var rgba = new[] { lc.R, lc.G, lc.B, lc.A };
+                                vectorParams[name] = rgba;
+                                orderedVectorParams.Add(new { Name = name, Association = assoc, Index = pIdx, Value = rgba });
+                                break;
+                            case EMaterialParameterType.DoubleVector when np.Value is CUE4Parse.UE4.Objects.Core.Math.FVector4 v4:
+                                var drgba = new[] { (float) v4.X, (float) v4.Y, (float) v4.Z, (float) v4.W };
+                                vectorParams[name] = drgba;
+                                orderedVectorParams.Add(new { Name = name, Association = assoc, Index = pIdx, Value = drgba });
+                                break;
                         }
                     }
                 }
@@ -2005,7 +3014,7 @@ public static partial class UnrealBridgeExporter
             if (needsVariantParent)
             {
                 var permOwner = matAsset.GetStaticPermutationOwner();
-                var variantDirName = $"Material_{SanitizeName(rootAsset.Name)}__Perm_{effectivePermKey}";
+                var variantDirName = GetCleanStaticVariantName(rootAsset, effectivePermKey);
                 variantParentName = variantDirName;
                 var parentRootDir = Directory.GetParent(outDir)?.FullName ?? outDir;
                 var variantDir = Path.Combine(parentRootDir, variantDirName);
@@ -2123,13 +3132,15 @@ public static partial class UnrealBridgeExporter
         }
 
         var engineVersion = matAsset.CookedMaterial?.Owner?.Provider?.Versions.Game.ToString() ?? "Unknown";
+        var viewCbRemap = BuildViewCbRemap(matAsset.CookedMaterial?.Owner?.Provider);
         var effectivePackagePath = forceAsVariantRoot && !string.IsNullOrEmpty(effectivePermKey)
-            ? $"{GetPakPackagePath(rootAsset.CookedMaterial, rootAsset.Name)}__Perm_{effectivePermKey}"
+            ? GetPakPackagePath(rootAsset.CookedMaterial, rootAsset.Name)
             : GetPakPackagePath(matAsset.CookedMaterial, matAsset.Name);
 
         var payload = new
         {
             EngineVersion = engineVersion,
+            ViewCbRemap = viewCbRemap,
             PsShaderType = psShaderType,
             PsLooseTextureRegs = psLooseTextureRegs,
             PsInputSignature = psInputSignature,
@@ -2152,6 +3163,7 @@ public static partial class UnrealBridgeExporter
             IsMaterialInstanceDynamic = !forceAsVariantRoot && matAsset.CookedMaterial is UMaterialInstanceDynamic,
             ParentName = forceAsVariantRoot ? variantParentName : (variantParentName ?? matAsset.Parent?.Name),
             VariantParentName = variantParentName,
+            UsesStaticVariantParent = !forceAsVariantRoot && !string.IsNullOrEmpty(variantParentName),
             StaticPermutationKey = effectivePermKey,
             ParentPath = forceAsVariantRoot ? null : (matAsset.Parent?.CookedMaterial is not null ? GetPakPackagePath(matAsset.Parent.CookedMaterial) : null),
             ParentMaterialJson = forceAsVariantRoot ? null : parentMaterialJson,
@@ -2240,7 +3252,7 @@ public static partial class UnrealBridgeExporter
             sb.AppendFormat(CultureInfo.InvariantCulture, "vn {0:0.######} {1:0.######} {2:0.######}\n", v.Normal.X, -v.Normal.Y, v.Normal.Z);
         }
 
-        foreach (var sec in lod.Sections)
+        foreach (var sec in lod.Sections.OrderBy(s => s.MaterialIndex))
         {
             sb.AppendLine($"usemtl MaterialSlot_{sec.MaterialIndex}");
             var first = sec.FirstIndex;
@@ -2277,6 +3289,79 @@ public static partial class UnrealBridgeExporter
         return (Project(inputs), Project(outputs));
     }
 
+    private static Dictionary<string, int>? BuildViewCbRemap(IFileProvider? provider)
+    {
+        if (provider is null) return null;
+        var game = provider.Versions.Game;
+        // Detect Fortnite release version from mounted archive path when available (needed to separate 14.x/15.x from 16.x inside GAME_UE4_26)
+        int fnMajor = -1;
+        if (provider is CUE4Parse.FileProvider.Vfs.IVfsFileProvider vfs)
+        {
+            var samplePath = vfs.MountedVfs.FirstOrDefault()?.Path;
+            if (!string.IsNullOrEmpty(samplePath))
+            {
+                var m = Regex.Match(samplePath, @"Release-(\d{1,3})\.(\d{1,3})", RegexOptions.IgnoreCase);
+                if (m.Success) int.TryParse(m.Groups[1].Value, out fnMajor);
+            }
+        }
+
+        // Canonical View CB slot table in UExplorerShaderTranslator.cpp is UE 4.27 (Fortnite 16.50 / 17.50 / 18.40).
+        if (fnMajor is 16 or 17 or 18) return null;
+        if (fnMajor == 13 || (fnMajor < 0 && game == CUE4Parse.UE4.Versions.EGame.GAME_UE4_25))
+        {
+            return new Dictionary<string, int>
+            {
+                ["134"] = 135, ["135"] = 136, ["136"] = 137, ["137"] = 138,
+                ["138"] = 139, ["139"] = 140, ["141"] = 142, ["142"] = 143,
+                ["144"] = 145, ["153"] = 154, ["160"] = 161, ["177"] = 183
+            };
+        }
+        if (fnMajor is 14 or 15)
+        {
+            return new Dictionary<string, int>
+            {
+                ["134"] = 135, ["135"] = 136, ["136"] = 137, ["137"] = 138,
+                ["138"] = 139, ["139"] = 140, ["141"] = 142, ["142"] = 143,
+                ["144"] = 145, ["153"] = 154, ["160"] = 161, ["182"] = 183
+            };
+        }
+        if (fnMajor is 19 or 20 or 21 || (fnMajor < 0 && game == CUE4Parse.UE4.Versions.EGame.GAME_UE5_0))
+        {
+            return new Dictionary<string, int>
+            {
+                ["60"] = 67, ["67"] = 65, ["72"] = 70,
+                ["121"] = 126, ["124"] = 129, ["125"] = 130,
+                ["130"] = 135, ["131"] = 136, ["132"] = 137, ["133"] = 138,
+                ["134"] = 139, ["135"] = 140, ["137"] = 142, ["138"] = 143, ["140"] = 145,
+                ["149"] = 154, ["155"] = 161, ["177"] = 183
+            };
+        }
+        if (fnMajor == 22 || (fnMajor < 0 && game == CUE4Parse.UE4.Versions.EGame.GAME_UE5_1))
+        {
+            return new Dictionary<string, int>
+            {
+                ["35"] = 31,
+                ["48"] = 44, ["49"] = 45, ["50"] = 46, ["51"] = 47,
+                ["64"] = 67, ["71"] = 65, ["76"] = 70,
+                ["125"] = 126, ["128"] = 129, ["129"] = 130,
+                ["136"] = 135, ["137"] = 136, ["138"] = 137, ["139"] = 138,
+                ["140"] = 139, ["141"] = 140, ["143"] = 142, ["144"] = 143, ["146"] = 145,
+                ["183"] = 183
+            };
+        }
+        if (fnMajor is >= 40 and <= 41 || (fnMajor < 0 && game >= CUE4Parse.UE4.Versions.EGame.GAME_UE5_7))
+        {
+            return new Dictionary<string, int>
+            {
+                ["128"] = 70,
+                ["148"] = 126, ["152"] = 129, ["153"] = 130,
+                ["160"] = 135, ["161"] = 136, ["162"] = 137, ["163"] = 138,
+                ["164"] = 139, ["165"] = 140, ["167"] = 142, ["171"] = 145, ["187"] = 161, ["209"] = 183
+            };
+        }
+        return null;
+    }
+
     private static string ShortHash6(string text)
     {
         var hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text ?? string.Empty));
@@ -2288,7 +3373,10 @@ public static partial class UnrealBridgeExporter
         UTexture texObj,
         string pkgPath,
         string pngPath,
-        string? samplerSource)
+        string? samplerSource,
+        out string? outTexJsonPath,
+        bool skipTypedWrite = false,
+        string? cachedTexJsonPath = null)
     {
         var pxFmt = texObj.PlatformData?.PixelFormat;
         if (string.IsNullOrWhiteSpace(pxFmt))
@@ -2301,13 +3389,39 @@ public static partial class UnrealBridgeExporter
         }
         catch { }
 
+        var isCube = texObj is UTextureCube || texObj.ExportType.Equals("TextureCube", StringComparison.OrdinalIgnoreCase);
+        var isVolume = texObj is UVolumeTexture || texObj.ExportType.Equals("VolumeTexture", StringComparison.OrdinalIgnoreCase);
+        var isCurveAtlas = texObj is UCurveLinearColorAtlas || texObj.ExportType.Equals("CurveLinearColorAtlas", StringComparison.OrdinalIgnoreCase);
+        string? texJsonPath = cachedTexJsonPath;
+        if (!skipTypedWrite && (isCube || isVolume))
+        {
+            try
+            {
+                var typedDir = Path.Combine(Path.GetDirectoryName(pngPath) ?? "", $"{SanitizeName(key)}_meta");
+                texJsonPath = WriteTextureFiles(texObj, typedDir, key)?.TextureJsonPath;
+            }
+            catch { }
+        }
+        else if (!skipTypedWrite && isCurveAtlas)
+        {
+            try
+            {
+                var typedDir = Path.Combine(Path.GetDirectoryName(pngPath) ?? "", $"{SanitizeName(key)}_atlas");
+                texJsonPath = WriteCurveAtlasFiles(texObj, typedDir);
+            }
+            catch { }
+        }
+        outTexJsonPath = texJsonPath;
+
         return new
         {
             Key = key,
             Name = texObj.Name,
+            ExportType = texObj.ExportType,
             PackagePath = pkgPath,
             ObjectPath = texObj.GetPathName(),
             PngPath = pngPath,
+            TextureJsonPath = texJsonPath ?? "",
             SRGB = texObj.SRGB,
             CompressionSettings = texObj.CompressionSettings.ToString(),
             LODGroup = texObj.LODGroup.ToString(),
@@ -2318,8 +3432,9 @@ public static partial class UnrealBridgeExporter
             IsNormalMap = texObj.IsNormalMap,
             IsHDR = texObj.IsHDR,
             IsVirtualTexture = isVt,
-            IsCube = texObj.ExportType.Contains("Cube", StringComparison.OrdinalIgnoreCase),
-            IsVolume = texObj.ExportType.Contains("Volume", StringComparison.OrdinalIgnoreCase),
+            IsCube = isCube,
+            IsVolume = isVolume,
+            IsCurveAtlas = isCurveAtlas,
             SizeX = texObj.PlatformData?.SizeX ?? 0,
             SizeY = texObj.PlatformData?.SizeY ?? 0,
             SamplerSource = samplerSource ?? "SSM_FromTextureAsset"
@@ -2467,6 +3582,64 @@ public static partial class UnrealBridgeExporter
         return obj.GetPathName();
     }
 
+    private static readonly object PermNameLock = new();
+    private static Dictionary<string, Dictionary<string, int>>? _permNameRegistry;
+    private static string PermNameRegistryPath =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "UExplorer", "StaticPermIndex.json");
+
+    private static int GetOrAssignCleanVariantIndex(string groupKey, string itemKey)
+    {
+        lock (PermNameLock)
+        {
+            if (_permNameRegistry is null)
+            {
+                try
+                {
+                    if (File.Exists(PermNameRegistryPath))
+                    {
+                        _permNameRegistry = JsonSerializer.Deserialize<Dictionary<string, Dictionary<string, int>>>(
+                            File.ReadAllText(PermNameRegistryPath)) ?? new(StringComparer.OrdinalIgnoreCase);
+                    }
+                    else
+                    {
+                        _permNameRegistry = new(StringComparer.OrdinalIgnoreCase);
+                    }
+                }
+                catch
+                {
+                    _permNameRegistry = new(StringComparer.OrdinalIgnoreCase);
+                }
+            }
+
+            if (!_permNameRegistry.TryGetValue(groupKey, out var map))
+            {
+                map = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                _permNameRegistry[groupKey] = map;
+            }
+            if (!map.TryGetValue(itemKey, out var idx))
+            {
+                idx = map.Count == 0 ? 1 : map.Values.Max() + 1;
+                map[itemKey] = idx;
+                try
+                {
+                    var dir = Path.GetDirectoryName(PermNameRegistryPath);
+                    if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                    File.WriteAllText(PermNameRegistryPath, JsonSerializer.Serialize(_permNameRegistry, _jsonOpts));
+                }
+                catch { }
+            }
+            return idx;
+        }
+    }
+
+    private static string GetCleanStaticVariantName(MaterialAsset rootAsset, string permKey)
+    {
+        var baseName = SanitizeName(rootAsset.Name);
+        var groupKey = GetPakPackagePath(rootAsset.CookedMaterial, rootAsset.Name);
+        var idx = GetOrAssignCleanVariantIndex(groupKey, permKey);
+        return $"{baseName}_{idx}";
+    }
+
     private static string GetUniqueMaterialExportName(MaterialAsset matAsset)
     {
         var baseName = SanitizeName(matAsset.Name);
@@ -2474,13 +3647,9 @@ public static partial class UnrealBridgeExporter
             matAsset.Name.StartsWith("MaterialInstanceDynamic", StringComparison.OrdinalIgnoreCase))
         {
             var path = matAsset.CookedMaterial?.GetPathName() ?? matAsset.Name;
-            uint hash = 2166136261u;
-            foreach (var ch in path)
-            {
-                hash ^= ch;
-                hash *= 16777619u;
-            }
-            return $"{baseName}_{hash:X8}";
+            var parentBase = matAsset.Parent is not null ? SanitizeName(matAsset.Parent.Name) : baseName;
+            var idx = GetOrAssignCleanVariantIndex($"MID:{parentBase}", path);
+            return $"{parentBase}_Dyn_{idx}";
         }
         return baseName;
     }

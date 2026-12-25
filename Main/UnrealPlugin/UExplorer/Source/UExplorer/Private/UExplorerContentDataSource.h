@@ -99,9 +99,10 @@ private:
 	FContentBrowserItemData MakeFolderItem(const FString& PakPath, const FString& LeafName);
 	FContentBrowserItemData MakeAssetItem(TSharedPtr<FUExplorerPakItemPayload> Payload);
 
-	/** Convert a pak folder path to its virtual CB path, e.g. "FortniteGame/Content/X" -> "/FortniteGame/Content/X" */
-	FName PakPathToVirtual(const FString& PakPath) const;
-	/** Extract pak folder from a virtual CB path */
+	/** Convert a pak folder path to its virtual CB path using DataSink virtualization so it matches UE's AssetDataSource exactly. */
+	FName PakPathToVirtual(const FString& PakPath);
+	/** Extract pak folder from a virtual CB path; returns false when InPath is only a virtual container (e.g. /All, /All/Plugins). */
+	bool TryVirtualToPakPath(const FName VirtualPath, FString& OutPakPath) const;
 	FString VirtualToPakPath(const FName VirtualPath) const;
 
 	/** One-time full-tree load: fires the "fulltree" RPC once at mount, builds StaticFolders +
@@ -110,7 +111,13 @@ private:
 	 *  storms, no truncated classification. Matches FModel's own one-shot tree load. */
 	void LoadFullTreeAsync();
 
-	/** Check whether an asset is already in the project (asset registry lookup). */
+	/** Rebuild the fast O(1) set of already-imported project package paths from the AssetRegistry. */
+	void RebuildProjectPackageSet();
+	void OnRegistryAssetAdded(const struct FAssetData& AssetData);
+	void OnRegistryAssetRemoved(const struct FAssetData& AssetData);
+	static FString GetExpectedPackagePath(const FUExplorerPakItemPayload& Asset);
+	/** Check whether an asset is already in the project (O(1) lookup against ProjectPackagePaths, falling back to AssetRegistry). */
+	bool IsInProjectFast(const FUExplorerPakItemPayload& Asset) const;
 	static bool IsInProject(const FUExplorerPakItemPayload& Asset);
 
 	const FUExplorerPakItemPayload*   GetAssetPayload(const FContentBrowserItemData& InItem) const;
@@ -163,6 +170,13 @@ private:
 
 	/** Index into StaticAllAssets for the next item to re-check bInProject on Tick (round-robins). */
 	int32 InProjectRefreshCursor = 0;
+
+	/** O(1) map of lowercase long package names currently present in the project under /<GameRoot>. */
+	TSet<FString> ProjectPackagePaths;
+	/** Fast lookup from lowercase expected UE long package name to ghost payload (for instant OnAssetAdded/Removed). */
+	TMap<FString, TSharedPtr<FUExplorerPakItemPayload>> PackagePathToPayload;
+	FDelegateHandle AssetAddedHandle;
+	FDelegateHandle AssetRemovedHandle;
 
 	/** Index into StaticAllAssets for the next item to classify-refine (one-pass, not round-robin —
 	 *  once every asset's real kind is known we stop, since Kind doesn't change on its own). */

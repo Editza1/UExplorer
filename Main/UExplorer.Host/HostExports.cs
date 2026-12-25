@@ -167,8 +167,16 @@ public static class HostExports
         else
         {
             manifest = new UexManifest { Name = "Unreal", GameDirectory = S("gameDirectory") ?? "" };
-            if (S("engineVersion") is { } ev && Enum.TryParse<CUE4Parse.UE4.Versions.EGame>(ev, true, out var game))
+            var ev = S("engineVersion");
+            if (ev is null || ev.Equals("auto", StringComparison.OrdinalIgnoreCase))
+            {
+                if (UExPakingsService.TryGuessFortniteProfile(manifest.GameDirectory) is { } fnProfile)
+                    manifest.EngineVersion = fnProfile.EngineVersion;
+            }
+            else if (Enum.TryParse<CUE4Parse.UE4.Versions.EGame>(ev, true, out var game))
+            {
                 manifest.EngineVersion = game;
+            }
             if (S("mainAesKey") is { } key) manifest.MainAesKey = key;
             if (S("mappings") is { } map) manifest.MappingsPath = map;
         }
@@ -233,7 +241,7 @@ public static class HostExports
 
     private static JsonObject EngineVersions()
     {
-        var arr = new JsonArray();
+        var arr = new JsonArray { "Auto" };
         foreach (var name in Enum.GetNames<CUE4Parse.UE4.Versions.EGame>())
             if (name.StartsWith("GAME_UE", StringComparison.Ordinal)) arr.Add(name);
         return new JsonObject { ["ok"] = true, ["versions"] = arr };
@@ -323,17 +331,24 @@ public static class HostExports
     {
         if (_provider is null) return new JsonObject { ["ok"] = false, ["error"] = "Not mounted" };
 
+        var sw = System.Diagnostics.Stopwatch.StartNew();
         _fullTreeFlat ??= _folders.SelectMany(kv => kv.Value.Assets)
             .OrderBy(a => a.Path, StringComparer.OrdinalIgnoreCase).ToList();
 
         var offset = Math.Max(0, req["offset"]?.GetValue<int>() ?? 0);
-        var count = Math.Clamp(req["count"]?.GetValue<int>() ?? 2000, 1, 5000);
+        var count = Math.Clamp(req["count"]?.GetValue<int>() ?? 5000, 1, 5000);
 
+        // Send the full folder list only on the first page (offset == 0). Previously all ~46k
+        // folder paths were serialized and parsed on every single 2000-asset page (300+ times = 14M+ strings!).
         var folders = new JsonArray();
-        foreach (var folderPath in _folders.Keys) folders.Add(folderPath);
+        if (offset == 0)
+        {
+            foreach (var folderPath in _folders.Keys) folders.Add(folderPath);
+        }
 
         var assets = new JsonArray();
-        for (var i = offset; i < Math.Min(_fullTreeFlat.Count, offset + count); i++)
+        var end = Math.Min(_fullTreeFlat.Count, offset + count);
+        for (var i = offset; i < end; i++)
         {
             var (name, path) = _fullTreeFlat[i];
             var resolved = KindCache.TryGetValue(path, out var cached);
@@ -343,7 +358,7 @@ public static class HostExports
             assets.Add(obj);
         }
 
-        return new JsonObject { ["ok"] = true, ["total"] = _fullTreeFlat.Count, ["offset"] = offset, ["folders"] = folders, ["assets"] = assets };
+        return new JsonObject { ["ok"] = true, ["total"] = _fullTreeFlat.Count, ["offset"] = offset, ["folders"] = folders, ["assets"] = assets, ["ms"] = sw.ElapsedMilliseconds };
     }
 
     private static void BuildFolderIndex(IFileProvider provider)
@@ -638,7 +653,9 @@ public static class HostExports
         string[][] prefixes =
         [
             ["MI_", "MaterialInstance"], ["M_", "Material"], ["MF_", "MaterialFunction"], ["MPC_", "MaterialParameterCollection"],
-            ["T_", "Texture"], ["NS_", "Niagara"], ["NE_", "Niagara"], ["P_", "ParticleSystem"],
+            ["T_", "Texture"], ["TC_", "TextureCube"], ["NS_", "Niagara"], ["NE_", "Niagara"], ["P_", "ParticleSystem"],
+            ["CLA_", "CurveLinearColorAtlas"], ["CLC_", "CurveLinearColor"], ["CL_", "CurveLinearColor"],
+            ["CV_", "CurveVector"], ["CF_", "CurveFloat"],
             ["WBP_", "WidgetBlueprint"], ["LS_", "LevelSequence"], ["BP_", "Blueprint"], ["B_", "Blueprint"],
             ["SK_", "SkeletalMesh"], ["SM_", "StaticMesh"], ["S_", "StaticMesh"],
             ["A_", "Animation"], ["SW_", "Sound"], ["SC_", "Sound"],
@@ -679,6 +696,7 @@ public static class HostExports
         // "AthenaCharacterItemDefinition") while normalizing core UE asset kinds.
         try
         {
+            if (path.EndsWith(".umap", StringComparison.OrdinalIgnoreCase)) return "World";
             if (!provider.TryLoadPackage(path, out var pkg)) return null;
             var exportCount = pkg.ExportMapLength;
             if (exportCount <= 0) return "Asset";
@@ -705,12 +723,19 @@ public static class HostExports
                 if (mainClass == "Material") return "Material";
                 if (mainClass.StartsWith("MaterialInstance", StringComparison.Ordinal)) return "MaterialInstance";
                 if (mainClass.StartsWith("MaterialFunction", StringComparison.Ordinal)) return "MaterialFunction";
+                if (mainClass == "CurveLinearColorAtlas") return "CurveLinearColorAtlas";
+                if (mainClass == "CurveLinearColor") return "CurveLinearColor";
+                if (mainClass == "CurveFloat") return "CurveFloat";
+                if (mainClass == "CurveVector") return "CurveVector";
+                if (mainClass == "TextureCube") return "TextureCube";
+                if (mainClass == "VolumeTexture") return "VolumeTexture";
                 if (mainClass.StartsWith("Texture", StringComparison.Ordinal)) return "Texture";
                 if (mainClass.StartsWith("Niagara", StringComparison.Ordinal)) return "Niagara";
                 if (mainClass.StartsWith("Anim", StringComparison.Ordinal)) return "Animation";
                 if (mainClass.StartsWith("Sound", StringComparison.Ordinal)) return "Sound";
-                // Game-specific DataAssets / ItemDefinitions (e.g. FortPlaysetPropItemDefinition, AthenaCharacterItemDefinition)
+                // Game-specific DataAssets / ItemDefinitions (e.g. FortPlaysetPropItemDefinition, AthenaCharacterItemDefinition, AthenaItemWrapDefinition)
                 if (mainClass.Contains("ItemDefinition", StringComparison.OrdinalIgnoreCase) ||
+                    mainClass.Contains("ItemWrapDefinition", StringComparison.OrdinalIgnoreCase) ||
                     mainClass.EndsWith("DataAsset", StringComparison.OrdinalIgnoreCase) ||
                     mainClass is "DataTable" or "CurveTable" or "MaterialParameterCollection" or "ParticleSystem")
                 {
@@ -742,6 +767,12 @@ public static class HostExports
                 "Material" => "Material",
                 _ when c.StartsWith("MaterialInstance", StringComparison.Ordinal) => "MaterialInstance",
                 _ when c.StartsWith("MaterialFunction", StringComparison.Ordinal) => "MaterialFunction",
+                "CurveLinearColorAtlas" => "CurveLinearColorAtlas",
+                "CurveLinearColor" => "CurveLinearColor",
+                "CurveFloat" => "CurveFloat",
+                "CurveVector" => "CurveVector",
+                "TextureCube" => "TextureCube",
+                "VolumeTexture" => "VolumeTexture",
                 _ when c.StartsWith("Texture", StringComparison.Ordinal) => "Texture",
                 _ when c.StartsWith("Niagara", StringComparison.Ordinal) => "Niagara",
                 _ when c.StartsWith("Anim", StringComparison.Ordinal) => "Animation",

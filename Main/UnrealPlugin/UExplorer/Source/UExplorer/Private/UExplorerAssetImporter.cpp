@@ -1,4 +1,5 @@
 #include "UExplorerAssetImporter.h"
+#include "Misc/EngineVersionComparison.h"
 #include "AudioDecompress.h"
 #include "Components/DecalComponent.h"
 #include "Engine/DecalActor.h"
@@ -33,6 +34,7 @@
 #include "NiagaraSystem.h"
 #include "NiagaraEmitter.h"
 #include "NiagaraSpriteRendererProperties.h"
+#include "NiagaraRibbonRendererProperties.h"
 #include "NiagaraMeshRendererProperties.h"
 #include "NiagaraLightRendererProperties.h"
 #include "NiagaraSystemFactoryNew.h"
@@ -41,17 +43,35 @@
 #include "NiagaraNodeOutput.h"
 #include "NiagaraNodeFunctionCall.h"
 #include "NiagaraNodeAssignment.h"
+#include "NiagaraNodeCustomHlsl.h"
 #include "NiagaraScriptSource.h"
 #include "NiagaraDataInterfaceCurve.h"
 #include "NiagaraDataInterfaceColorCurve.h"
 #include "NiagaraDataInterfaceVectorCurve.h"
+#include "NiagaraDataInterfaceVector2DCurve.h"
 #include "ViewModels/Stack/NiagaraStackGraphUtilities.h"
 #include "ViewModels/Stack/NiagaraParameterHandle.h"
 #include "EdGraphSchema_Niagara.h"
 #include "Engine/Texture2D.h"
+#include "Engine/TextureCube.h"
+#include "Engine/VolumeTexture.h"
+#include "Curves/CurveBase.h"
+#include "Curves/CurveFloat.h"
+#include "Curves/CurveVector.h"
+#include "Curves/CurveLinearColor.h"
+#include "Curves/CurveLinearColorAtlas.h"
 #include "Engine/StaticMesh.h"
+#include "Engine/SkeletalMesh.h"
+#include "Rendering/SkeletalMeshModel.h"
+#include "Rendering/SkeletalMeshLODModel.h"
+#include "Animation/Skeleton.h"
+#include "ReferenceSkeleton.h"
 #include "MeshDescription.h"
 #include "StaticMeshAttributes.h"
+#include "SkeletalMeshAttributes.h"
+#include "IImageWrapper.h"
+#include "IImageWrapperModule.h"
+#include "Modules/ModuleManager.h"
 #include "Engine/StaticMeshActor.h"
 #include "Engine/PointLight.h"
 #include "Engine/SpotLight.h"
@@ -59,6 +79,10 @@
 #include "Engine/DirectionalLight.h"
 #include "Engine/SkyLight.h"
 #include "Engine/ExponentialHeightFog.h"
+#include "Landscape.h"
+#include "LandscapeInfo.h"
+#include "LandscapeLayerInfoObject.h"
+#include "WorldPartition/WorldPartitionConverter.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/Blueprint.h"
 #include "Engine/BlueprintGeneratedClass.h"
@@ -78,11 +102,26 @@
 #include "NiagaraComponent.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
+#include "Misc/ScopedSlowTask.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonReader.h"
 #include "UObject/SavePackage.h"
 
+#include "HAL/IConsoleManager.h"
+
 DEFINE_LOG_CATEGORY_STATIC(LogUExplorerImporter, Log, All);
+
+static TAutoConsoleVariable<FString> CVarUExplorerTranslatorMode(
+	TEXT("uexplorer.TranslatorMode"),
+	TEXT("nodes"),
+	TEXT("Material shader backend: 'nodes' (default DXBC->node graph) or 'hlsl' (DXBC->Custom HLSL lifter)."),
+	ECVF_Default);
+
+static TAutoConsoleVariable<FString> CVarUExplorerNiagaraMode(
+	TEXT("uexplorer.NiagaraMode"),
+	TEXT("baked"),
+	TEXT("Niagara import backend: 'baked' (default NiagaraMotionBaker modules) or 'vmhlsl' (VectorVM->UNiagaraNodeCustomHlsl with baked fallback)."),
+	ECVF_Default);
 
 TSharedPtr<FJsonObject> FUExplorerAssetImporter::LoadJsonObjectFromFile(const FString& FilePath)
 {
@@ -362,15 +401,29 @@ bool FUExplorerAssetImporter::ImportManifestJson(const FString& JsonText)
 
 	if (Kind.Equals(TEXT("Material"), ESearchCase::IgnoreCase) || Kind.Equals(TEXT("MaterialInstance"), ESearchCase::IgnoreCase))
 	{
-		return ImportMaterialFromJson((*FilesObj)->GetStringField(TEXT("MaterialJson")), /*bForceRebuild=*/true) != nullptr;
+		return ImportMaterialFromJson((*FilesObj)->GetStringField(TEXT("MaterialJson")), /*bForceRebuild=*/IsRunningCommandlet()) != nullptr;
 	}
 	if (Kind.Equals(TEXT("MaterialFunction"), ESearchCase::IgnoreCase))
 	{
-		return ImportMaterialFunctionFromJson((*FilesObj)->GetStringField(TEXT("MaterialFunctionJson")), /*bForceRebuild=*/true) != nullptr;
+		return ImportMaterialFunctionFromJson((*FilesObj)->GetStringField(TEXT("MaterialFunctionJson")), /*bForceRebuild=*/IsRunningCommandlet()) != nullptr;
 	}
 	if (Kind.Equals(TEXT("StaticMesh"), ESearchCase::IgnoreCase))
 	{
 		return ImportStaticMeshFromJson((*FilesObj)->GetStringField(TEXT("MeshJson"))) != nullptr;
+	}
+	if (Kind.Equals(TEXT("SkeletalMesh"), ESearchCase::IgnoreCase))
+	{
+		return ImportSkeletalMeshFromJson((*FilesObj)->GetStringField(TEXT("MeshJson"))) != nullptr;
+	}
+	if (Kind.Equals(TEXT("CurveLinearColorAtlas"), ESearchCase::IgnoreCase))
+	{
+		return ImportCurveAtlasFromJson((*FilesObj)->GetStringField(TEXT("CurveAtlasJson"))) != nullptr;
+	}
+	if (Kind.Equals(TEXT("CurveLinearColor"), ESearchCase::IgnoreCase) ||
+		Kind.Equals(TEXT("CurveFloat"), ESearchCase::IgnoreCase) ||
+		Kind.Equals(TEXT("CurveVector"), ESearchCase::IgnoreCase))
+	{
+		return ImportCurveFromJson((*FilesObj)->GetStringField(TEXT("CurveJson"))) != nullptr;
 	}
 	if (Kind.Equals(TEXT("Niagara"), ESearchCase::IgnoreCase))
 	{
@@ -393,11 +446,21 @@ bool FUExplorerAssetImporter::ImportManifestJson(const FString& JsonText)
 	{
 		return ImportWidgetFromJson((*FilesObj)->GetStringField(TEXT("WidgetJson"))) != nullptr;
 	}
+	if (Kind.Equals(TEXT("Font"), ESearchCase::IgnoreCase))
+	{
+		return ImportFontFromJson((*FilesObj)->GetStringField(TEXT("FontJson"))) != nullptr;
+	}
+	if (Kind.Equals(TEXT("FontFace"), ESearchCase::IgnoreCase))
+	{
+		return ImportFontFaceFromJson((*FilesObj)->GetStringField(TEXT("FontFaceJson"))) != nullptr;
+	}
 	if (Kind.Equals(TEXT("Sound"), ESearchCase::IgnoreCase))
 	{
 		return ImportSoundFromJson((*FilesObj)->GetStringField(TEXT("SoundJson"))) != nullptr;
 	}
-	if (Kind.Equals(TEXT("Texture"), ESearchCase::IgnoreCase) || Kind.Equals(TEXT("TextureCube"), ESearchCase::IgnoreCase))
+	if (Kind.Equals(TEXT("Texture"), ESearchCase::IgnoreCase) ||
+		Kind.Equals(TEXT("TextureCube"), ESearchCase::IgnoreCase) ||
+		Kind.Equals(TEXT("VolumeTexture"), ESearchCase::IgnoreCase))
 	{
 		return ImportTextureFromJson((*FilesObj)->GetStringField(TEXT("TextureJson"))) != nullptr;
 	}
@@ -406,8 +469,12 @@ bool FUExplorerAssetImporter::ImportManifestJson(const FString& JsonText)
 	return false;
 }
 
-UTexture2D* FUExplorerAssetImporter::ImportTexturePng(const FString& PngFilePath, const FString& DestFolder, bool bIsNormalMap, bool bIsMask)
+UTexture2D* FUExplorerAssetImporter::ImportTexturePng(const FString& PngFilePath, const FString& DestFolder, bool bIsNormalMap, bool bIsMask, bool bDeferPostEditChange, bool* OutWasNewlyImported)
 {
+	if (OutWasNewlyImported)
+	{
+		*OutWasNewlyImported = false;
+	}
 	if (!FPaths::FileExists(PngFilePath))
 	{
 		return nullptr;
@@ -431,6 +498,10 @@ UTexture2D* FUExplorerAssetImporter::ImportTexturePng(const FString& PngFilePath
 	{
 		if (UTexture2D* Tex = Cast<UTexture2D>(Obj))
 		{
+			if (OutWasNewlyImported)
+			{
+				*OutWasNewlyImported = true;
+			}
 			if (bIsNormalMap)
 			{
 				Tex->CompressionSettings = TC_Normalmap;
@@ -441,7 +512,10 @@ UTexture2D* FUExplorerAssetImporter::ImportTexturePng(const FString& PngFilePath
 				Tex->CompressionSettings = TC_Masks;
 				Tex->SRGB = false;
 			}
-			Tex->PostEditChange();
+			if (!bDeferPostEditChange)
+			{
+				Tex->PostEditChange();
+			}
 			return Tex;
 		}
 	}
@@ -453,62 +527,223 @@ UTexture* FUExplorerAssetImporter::ImportTextureFromJson(const FString& TextureJ
 	TSharedPtr<FJsonObject> Root = LoadJsonObjectFromFile(TextureJsonPath);
 	if (!Root.IsValid()) return nullptr;
 
-	const FString TexName     = SanitizeAssetName(Root->GetStringField(TEXT("TextureName")));
-	const FString PackagePath = Root->GetStringField(TEXT("PackagePath"));
-	const FString ImageFile   = Root->GetStringField(TEXT("ImageFile"));
-	const FString CompStr     = Root->GetStringField(TEXT("CompressionSettings"));
+	const FString TexName       = SanitizeAssetName(Root->GetStringField(TEXT("TextureName")));
+	const FString PackagePath   = Root->GetStringField(TEXT("PackagePath"));
+	const FString ImageFile     = Root->GetStringField(TEXT("ImageFile"));
+	const FString CompStr       = Root->GetStringField(TEXT("CompressionSettings"));
+	FString RawSlicesFile, RawFormat;
+	Root->TryGetStringField(TEXT("RawSlicesFile"), RawSlicesFile);
+	Root->TryGetStringField(TEXT("RawFormat"), RawFormat);
 	bool bSRGB = true;
 	Root->TryGetBoolField(TEXT("SRGB"), bSRGB);
 	bool bIsCube = false;
 	Root->TryGetBoolField(TEXT("IsCube"), bIsCube);
+	bool bIsVolume = false;
+	Root->TryGetBoolField(TEXT("IsVolume"), bIsVolume);
 	bool bIsVirtual = false;
 	Root->TryGetBoolField(TEXT("IsVirtualTexture"), bIsVirtual);
+	bool bIsHDR = false;
+	Root->TryGetBoolField(TEXT("IsHDR"), bIsHDR);
+	int32 SizeX = 0, SizeY = 0, SizeZ = 1, NumSlices = 1;
+	Root->TryGetNumberField(TEXT("SizeX"), SizeX);
+	Root->TryGetNumberField(TEXT("SizeY"), SizeY);
+	Root->TryGetNumberField(TEXT("SizeZ"), SizeZ);
+	Root->TryGetNumberField(TEXT("NumSlices"), NumSlices);
 
-	if (ImageFile.IsEmpty() || !FPaths::FileExists(ImageFile))
+	const bool bHasRaw = !RawSlicesFile.IsEmpty() && FPaths::FileExists(RawSlicesFile);
+	const bool bHasImg = !ImageFile.IsEmpty() && FPaths::FileExists(ImageFile);
+	if (!bHasRaw && !bHasImg)
 	{
 		return nullptr;
 	}
 
 	const FString DestFolder = PackagePathToDestFolder(PackagePath, TEXT("/Game/UExplorer/Textures"));
-	const FString FullPath = FString::Printf(TEXT("%s/%s.%s"), *DestFolder, *TexName, *TexName);
-	if (UTexture* Existing = LoadObject<UTexture>(nullptr, *FullPath))
+	const FString PackageName = FString::Printf(TEXT("%s/%s"), *DestFolder, *TexName);
+	const FString FullPath = FString::Printf(TEXT("%s.%s"), *PackageName, *TexName);
+
+	const bool bWantCube = bIsCube;
+	const bool bWantVolume = !bWantCube && bIsVolume && SizeZ > 1;
+	if (UTexture* Existing = LoadObject<UTexture>(nullptr, *FullPath, nullptr, LOAD_NoWarn | LOAD_Quiet))
 	{
-		return Existing;
+		const bool bMatchesClass = bWantCube ? Existing->IsA<UTextureCube>()
+			: (bWantVolume ? Existing->IsA<UVolumeTexture>() : Existing->IsA<UTexture2D>());
+		if (bMatchesClass)
+		{
+			return Existing;
+		}
+		// Previously imported as the wrong texture class (e.g. Texture2D instead of TextureCube): rename aside so we can replace it
+		Existing->Rename(nullptr, GetTransientPackage(), REN_DontCreateRedirectors | REN_NonTransactional);
 	}
 
 	const bool bIsNormal = CompStr.Contains(TEXT("Normalmap")) || TexName.Contains(TEXT("Normal")) || TexName.EndsWith(TEXT("_N"));
 	const bool bIsMask   = !bIsNormal && (CompStr.Contains(TEXT("Masks")) || TexName.Contains(TEXT("_S")) || TexName.Contains(TEXT("Mask")) || TexName.Contains(TEXT("ORM")));
 
-	UTexture2D* Tex = ImportTexturePng(ImageFile, DestFolder, bIsNormal, bIsMask);
-	if (!Tex) return nullptr;
+	auto ApplyCommonSettings = [&](UTexture* T)
+	{
+		if (bIsNormal) T->CompressionSettings = TC_Normalmap;
+		else if (bIsMask) T->CompressionSettings = TC_Masks;
+		else if (CompStr.Contains(TEXT("Grayscale"))) T->CompressionSettings = TC_Grayscale;
+		else if (CompStr.Contains(TEXT("Alpha"))) T->CompressionSettings = TC_Alpha;
+		else if (CompStr.Contains(TEXT("VectorDisplacementmap"))) T->CompressionSettings = TC_VectorDisplacementmap;
+		else if (CompStr.Contains(TEXT("Displacementmap"))) T->CompressionSettings = TC_Displacementmap;
+		else if (CompStr.Contains(TEXT("HDR_Compressed")) || CompStr.Contains(TEXT("HDRCompressed"))) T->CompressionSettings = TC_HDR_Compressed;
+		else if (CompStr.Contains(TEXT("HDR")) || bIsHDR) T->CompressionSettings = TC_HDR;
+		else if (CompStr.Contains(TEXT("BC7"))) T->CompressionSettings = TC_BC7;
+		else if (CompStr.Contains(TEXT("Default"))) T->CompressionSettings = TC_Default;
 
-	Tex->SRGB = bIsNormal || bIsMask ? false : bSRGB;
+		T->SRGB = (bIsNormal || bIsMask || bIsHDR || RawFormat.Equals(TEXT("RGBA16F"), ESearchCase::IgnoreCase)) ? false : bSRGB;
+		FString FilterStr;
+		if (Root->TryGetStringField(TEXT("Filter"), FilterStr) && !FilterStr.IsEmpty())
+		{
+			if (FilterStr.Contains(TEXT("Nearest"))) T->Filter = TF_Nearest;
+			else if (FilterStr.Contains(TEXT("Bilinear"))) T->Filter = TF_Bilinear;
+			else if (FilterStr.Contains(TEXT("Trilinear"))) T->Filter = TF_Trilinear;
+		}
+		if (bIsVirtual && !bWantCube && !bWantVolume)
+		{
+			T->VirtualTextureStreaming = true;
+		}
+	};
+
 	auto ParseAddress = [](const FString& S) -> TextureAddress
 	{
 		if (S.Contains(TEXT("Clamp"))) return TA_Clamp;
 		if (S.Contains(TEXT("Mirror"))) return TA_Mirror;
 		return TA_Wrap;
 	};
-	FString AddrXStr, AddrYStr, FilterStr;
+
+	auto LoadSlicePixels = [&](TArray<uint8>& OutBytes, int32& OutW, int32& OutH, int32& OutSlices, ETextureSourceFormat& OutFmt) -> bool
+	{
+		if (bHasRaw && FFileHelper::LoadFileToArray(OutBytes, *RawSlicesFile) && OutBytes.Num() > 0)
+		{
+			OutSlices = FMath::Max(1, bWantCube ? 6 : (bWantVolume ? SizeZ : NumSlices));
+			OutW = SizeX;
+			OutH = SizeY;
+			if (RawFormat.Equals(TEXT("RGBA16F"), ESearchCase::IgnoreCase) && OutBytes.Num() >= OutW * OutH * OutSlices * 8)
+			{
+				OutFmt = TSF_RGBA16F;
+				return true;
+			}
+			if (RawFormat.Equals(TEXT("BGRA8"), ESearchCase::IgnoreCase) && OutBytes.Num() >= OutW * OutH * OutSlices * 4)
+			{
+				OutFmt = TSF_BGRA8;
+				return true;
+			}
+			OutBytes.Reset();
+		}
+		if (bHasImg)
+		{
+			TArray<uint8> Compressed;
+			if (!FFileHelper::LoadFileToArray(Compressed, *ImageFile)) return false;
+			IImageWrapperModule& ImgMod = FModuleManager::LoadModuleChecked<IImageWrapperModule>(TEXT("ImageWrapper"));
+			TSharedPtr<IImageWrapper> Wrapper = ImgMod.CreateImageWrapper(EImageFormat::PNG);
+			if (!Wrapper.IsValid() || !Wrapper->SetCompressed(Compressed.GetData(), Compressed.Num())) return false;
+			TArray<uint8> Raw;
+			if (!Wrapper->GetRaw(ERGBFormat::BGRA, 8, Raw)) return false;
+			const int32 ImgW = Wrapper->GetWidth();
+			const int32 ImgH = Wrapper->GetHeight();
+			OutSlices = FMath::Max(1, bWantCube ? 6 : (bWantVolume ? SizeZ : 1));
+			if (ImgW <= 0 || ImgH < OutSlices) return false;
+			OutW = ImgW;
+			OutH = ImgH / OutSlices;
+			if (Raw.Num() < OutW * OutH * OutSlices * 4) return false;
+			OutBytes = MoveTemp(Raw);
+			OutFmt = TSF_BGRA8;
+			return true;
+		}
+		return false;
+	};
+
+	if (bWantCube)
+	{
+		TArray<uint8> Pixels;
+		int32 FaceW = 0, FaceH = 0, Slices = 6;
+		ETextureSourceFormat SrcFmt = TSF_BGRA8;
+		if (!LoadSlicePixels(Pixels, FaceW, FaceH, Slices, SrcFmt) || FaceW <= 0 || FaceH <= 0)
+			return nullptr;
+
+		UPackage* Pkg = CreatePackage(*PackageName);
+		Pkg->FullyLoad();
+		UTextureCube* Cube = NewObject<UTextureCube>(Pkg, *TexName, RF_Public | RF_Standalone | RF_Transactional);
+		Cube->PreEditChange(nullptr);
+		Cube->Source.Init(FaceW, FaceH, 6, 1, SrcFmt, Pixels.GetData());
+		Cube->MipGenSettings = TMGS_FromTextureGroup;
+		if (SrcFmt == TSF_RGBA16F && CompStr.IsEmpty())
+		{
+			Cube->CompressionSettings = TC_HDR;
+		}
+		ApplyCommonSettings(Cube);
+		Cube->UpdateResource();
+		Cube->PostEditChange();
+		FAssetRegistryModule::AssetCreated(Cube);
+		Cube->MarkPackageDirty();
+		UEditorLoadingAndSavingUtils::SavePackages({ Pkg }, false);
+		UE_LOG(LogUExplorerImporter, Log, TEXT("Imported UTextureCube '%s' (%dx%dx6, fmt=%d)"), *Cube->GetPathName(), FaceW, FaceH, static_cast<int32>(SrcFmt));
+		return Cube;
+	}
+
+	if (bWantVolume)
+	{
+		TArray<uint8> Pixels;
+		int32 VolW = 0, VolH = 0, VolZ = SizeZ;
+		ETextureSourceFormat SrcFmt = TSF_BGRA8;
+		if (!LoadSlicePixels(Pixels, VolW, VolH, VolZ, SrcFmt) || VolW <= 0 || VolH <= 0 || VolZ <= 0)
+			return nullptr;
+
+		UPackage* Pkg = CreatePackage(*PackageName);
+		Pkg->FullyLoad();
+		UVolumeTexture* Vol = NewObject<UVolumeTexture>(Pkg, *TexName, RF_Public | RF_Standalone | RF_Transactional);
+		Vol->PreEditChange(nullptr);
+		Vol->Source.Init(VolW, VolH, VolZ, 1, SrcFmt, Pixels.GetData());
+		Vol->MipGenSettings = TMGS_NoMipmaps;
+		ApplyCommonSettings(Vol);
+		FString AddrZStr;
+		if (Root->TryGetStringField(TEXT("AddressZ"), AddrZStr) && !AddrZStr.IsEmpty())
+			Vol->AddressMode = ParseAddress(AddrZStr);
+		Vol->UpdateResource();
+		Vol->PostEditChange();
+		FAssetRegistryModule::AssetCreated(Vol);
+		Vol->MarkPackageDirty();
+		UEditorLoadingAndSavingUtils::SavePackages({ Pkg }, false);
+		UE_LOG(LogUExplorerImporter, Log, TEXT("Imported UVolumeTexture '%s' (%dx%dx%d, fmt=%d)"), *Vol->GetPathName(), VolW, VolH, VolZ, static_cast<int32>(SrcFmt));
+		return Vol;
+	}
+
+	if (bHasRaw && RawFormat.Equals(TEXT("RGBA16F"), ESearchCase::IgnoreCase))
+	{
+		TArray<uint8> Pixels;
+		int32 W = 0, H = 0, Slices = 1;
+		ETextureSourceFormat SrcFmt = TSF_RGBA16F;
+		if (LoadSlicePixels(Pixels, W, H, Slices, SrcFmt) && W > 0 && H > 0)
+		{
+			UPackage* Pkg = CreatePackage(*PackageName);
+			Pkg->FullyLoad();
+			UTexture2D* HdrTex = NewObject<UTexture2D>(Pkg, *TexName, RF_Public | RF_Standalone | RF_Transactional);
+			HdrTex->PreEditChange(nullptr);
+			HdrTex->Source.Init(W, H, 1, 1, TSF_RGBA16F, Pixels.GetData());
+			HdrTex->CompressionSettings = TC_HDR;
+			ApplyCommonSettings(HdrTex);
+			FString AddrXStr, AddrYStr;
+			if (Root->TryGetStringField(TEXT("AddressX"), AddrXStr) && !AddrXStr.IsEmpty()) HdrTex->AddressX = ParseAddress(AddrXStr);
+			if (Root->TryGetStringField(TEXT("AddressY"), AddrYStr) && !AddrYStr.IsEmpty()) HdrTex->AddressY = ParseAddress(AddrYStr);
+			HdrTex->UpdateResource();
+			HdrTex->PostEditChange();
+			FAssetRegistryModule::AssetCreated(HdrTex);
+			HdrTex->MarkPackageDirty();
+			UEditorLoadingAndSavingUtils::SavePackages({ Pkg }, false);
+			return HdrTex;
+		}
+	}
+
+	UTexture2D* Tex = ImportTexturePng(ImageFile, DestFolder, bIsNormal, bIsMask);
+	if (!Tex) return nullptr;
+
+	ApplyCommonSettings(Tex);
+	FString AddrXStr, AddrYStr;
 	if (Root->TryGetStringField(TEXT("AddressX"), AddrXStr) && !AddrXStr.IsEmpty())
 		Tex->AddressX = ParseAddress(AddrXStr);
 	if (Root->TryGetStringField(TEXT("AddressY"), AddrYStr) && !AddrYStr.IsEmpty())
 		Tex->AddressY = ParseAddress(AddrYStr);
-	if (Root->TryGetStringField(TEXT("Filter"), FilterStr) && !FilterStr.IsEmpty())
-	{
-		if (FilterStr.Contains(TEXT("Nearest"))) Tex->Filter = TF_Nearest;
-		else if (FilterStr.Contains(TEXT("Bilinear"))) Tex->Filter = TF_Bilinear;
-		else if (FilterStr.Contains(TEXT("Trilinear"))) Tex->Filter = TF_Trilinear;
-	}
-	if (bIsVirtual)
-	{
-		Tex->VirtualTextureStreaming = true;
-	}
-	if (bIsCube)
-	{
-		// Preserve cubemap metadata & HDR/lat-long settings cleanly on the imported texture
-		Tex->MipGenSettings = TMGS_NoMipmaps;
-	}
 	Tex->PostEditChange();
 	Tex->MarkPackageDirty();
 	UEditorLoadingAndSavingUtils::SavePackages({ Tex->GetOutermost() }, false);
@@ -575,8 +810,59 @@ UMaterialFunction* FUExplorerAssetImporter::ImportMaterialFunctionFromJson(const
 	return MF;
 }
 
+namespace
+{
+	// Per-import cache (active only during ImportWorldFromJson / bulk calls) to avoid re-reading and
+	// re-parsing the same multi-MB material.json / static mesh files for every actor sharing an asset.
+	TMap<FString, TWeakObjectPtr<UMaterialInterface>>* GActiveMaterialImportCache = nullptr;
+	TMap<FString, TWeakObjectPtr<UStaticMesh>>* GActiveStaticMeshImportCache = nullptr;
+
+	struct FScopedMaterialImportCache
+	{
+		TMap<FString, TWeakObjectPtr<UMaterialInterface>> Map;
+		TMap<FString, TWeakObjectPtr<UStaticMesh>> MeshMap;
+		TMap<FString, TWeakObjectPtr<UMaterialInterface>>* Prev = nullptr;
+		TMap<FString, TWeakObjectPtr<UStaticMesh>>* PrevMesh = nullptr;
+		FScopedMaterialImportCache()
+		{
+			if (!GActiveMaterialImportCache)
+			{
+				Prev = GActiveMaterialImportCache;
+				GActiveMaterialImportCache = &Map;
+			}
+			if (!GActiveStaticMeshImportCache)
+			{
+				PrevMesh = GActiveStaticMeshImportCache;
+				GActiveStaticMeshImportCache = &MeshMap;
+			}
+		}
+		~FScopedMaterialImportCache()
+		{
+			if (GActiveMaterialImportCache == &Map)
+			{
+				GActiveMaterialImportCache = Prev;
+			}
+			if (GActiveStaticMeshImportCache == &MeshMap)
+			{
+				GActiveStaticMeshImportCache = PrevMesh;
+			}
+		}
+	};
+}
+
 UMaterialInterface* FUExplorerAssetImporter::ImportMaterialFromJson(const FString& MaterialJsonPath, bool bForceRebuild)
 {
+	if (!bForceRebuild && GActiveMaterialImportCache)
+	{
+		if (const TWeakObjectPtr<UMaterialInterface>* Cached = GActiveMaterialImportCache->Find(MaterialJsonPath))
+		{
+			if (Cached->IsValid())
+			{
+				return Cached->Get();
+			}
+		}
+	}
+
 	TSharedPtr<FJsonObject> MatObj = LoadJsonObjectFromFile(MaterialJsonPath);
 	if (!MatObj.IsValid())
 	{
@@ -585,25 +871,19 @@ UMaterialInterface* FUExplorerAssetImporter::ImportMaterialFromJson(const FStrin
 
 	const FString RawName = MatObj->GetStringField(TEXT("Name"));
 	FString AssetName = SanitizeAssetName(RawName);
+	// Strip legacy "Material_" prefix / "__Perm_<hex>" suffix only if an old export slips through.
+	if (RawName.StartsWith(TEXT("Material_"), ESearchCase::CaseSensitive) && RawName.Contains(TEXT("__Perm_")))
+	{
+		AssetName = AssetName.RightChop(9);
+	}
 	bool bIsMid = false;
 	MatObj->TryGetBoolField(TEXT("IsMaterialInstanceDynamic"), bIsMid);
-	if ((bIsMid || RawName.StartsWith(TEXT("MaterialInstanceDynamic"), ESearchCase::IgnoreCase)))
+	if (bIsMid && AssetName.Equals(TEXT("MaterialInstanceDynamic"), ESearchCase::IgnoreCase))
 	{
-		// Ensure unique asset name per MID even if an older export didn't hash PackagePath
-		FString PkgPath;
-		if (!MatObj->TryGetStringField(TEXT("PackagePath"), PkgPath) || PkgPath.IsEmpty())
-			PkgPath = MaterialJsonPath;
-		const int32 LastUnderscore = AssetName.Find(TEXT("_"), ESearchCase::IgnoreCase, ESearchDir::FromEnd);
-		const bool bAlreadyHasHex8 = (LastUnderscore != INDEX_NONE && AssetName.Len() - LastUnderscore - 1 == 8);
-		if (!bAlreadyHasHex8)
+		FString ParentName;
+		if (MatObj->TryGetStringField(TEXT("ParentName"), ParentName) && !ParentName.IsEmpty())
 		{
-			uint32 Hash = 2166136261u;
-			for (int32 ci = 0; ci < PkgPath.Len(); ++ci)
-			{
-				Hash ^= static_cast<uint32>(PkgPath[ci]);
-				Hash *= 16777619u;
-			}
-			AssetName = FString::Printf(TEXT("%s_%08X"), *AssetName, Hash);
+			AssetName = SanitizeAssetName(ParentName) + TEXT("_Dyn");
 		}
 	}
 	FString MatPkgPath;
@@ -615,11 +895,16 @@ UMaterialInterface* FUExplorerAssetImporter::ImportMaterialFromJson(const FStrin
 	UMaterialInterface* Existing = LoadObject<UMaterialInterface>(nullptr, *FullPath);
 	if (Existing && !bForceRebuild)
 	{
+		if (GActiveMaterialImportCache)
+		{
+			GActiveMaterialImportCache->Add(MaterialJsonPath, Existing);
+		}
 		return Existing;
 	}
 
-	// 1. Import all referenced PNG textures
+	// 1. Import all referenced textures (typed TextureCube / VolumeTexture / CurveLinearColorAtlas when metadata provides JSON)
 	TMap<FString, UTexture2D*> ImportedTextures;
+	TMap<FString, UTexture*> ImportedAnyTextures;
 	const TSharedPtr<FJsonObject>* TexPathsObj = nullptr;
 	MatObj->TryGetObjectField(TEXT("TexturePaths"), TexPathsObj);
 	const TSharedPtr<FJsonObject>* TexMetaRoot = nullptr;
@@ -695,7 +980,31 @@ UMaterialInterface* FUExplorerAssetImporter::ImportMaterialFromJson(const FStrin
 				bIsMask = !bIsNormal && (TexName.Contains(TEXT("_S")) || TexName.Contains(TEXT("Mask")) || TexName.Contains(TEXT("ARM")) || TexName.Contains(TEXT("ORM")));
 			}
 
-			if (UTexture2D* Tex = ImportTexturePng(PngPath, TexDestFolder, bIsNormal, bIsMask))
+			FString TypedJsonPath;
+			bool bMetaIsCube = false, bMetaIsVolume = false, bMetaIsAtlas = false;
+			if (MetaObj.IsValid())
+			{
+				MetaObj->TryGetStringField(TEXT("TextureJsonPath"), TypedJsonPath);
+				MetaObj->TryGetBoolField(TEXT("IsCube"), bMetaIsCube);
+				MetaObj->TryGetBoolField(TEXT("IsVolume"), bMetaIsVolume);
+				MetaObj->TryGetBoolField(TEXT("IsCurveAtlas"), bMetaIsAtlas);
+			}
+			if (!TypedJsonPath.IsEmpty() && FPaths::FileExists(TypedJsonPath))
+			{
+				UTexture* TypedTex = bMetaIsAtlas
+					? static_cast<UTexture*>(ImportCurveAtlasFromJson(TypedJsonPath))
+					: ImportTextureFromJson(TypedJsonPath);
+				if (TypedTex)
+				{
+					ImportedAnyTextures.Add(TexName, TypedTex);
+					if (UTexture2D* As2D = Cast<UTexture2D>(TypedTex))
+						ImportedTextures.Add(TexName, As2D);
+					continue;
+				}
+			}
+
+			bool bWasNewlyImported = false;
+			if (UTexture2D* Tex = ImportTexturePng(PngPath, TexDestFolder, bIsNormal, bIsMask, /*bDeferPostEditChange=*/MetaObj.IsValid(), &bWasNewlyImported))
 			{
 				if (MetaObj.IsValid())
 				{
@@ -738,13 +1047,15 @@ UMaterialInterface* FUExplorerAssetImporter::ImportMaterialFromJson(const FStrin
 						Tex->VirtualTextureStreaming = bMetaVT;
 						bChanged = true;
 					}
-					if (bChanged)
+					// Only rebuild when newly imported (deferred above) or when metadata actually changed.
+					if (bChanged || bWasNewlyImported)
 					{
 						Tex->PostEditChange();
 						Tex->MarkPackageDirty();
 					}
 				}
 				ImportedTextures.Add(TexName, Tex);
+				ImportedAnyTextures.Add(TexName, Tex);
 			}
 		}
 	}
@@ -867,7 +1178,8 @@ UMaterialInterface* FUExplorerAssetImporter::ImportMaterialFromJson(const FStrin
 	if (MatObj->TryGetBoolField(TEXT("IsMaterialInstance"), bIsMaterialInstance) && bIsMaterialInstance &&
 		MatObj->TryGetStringField(TEXT("ParentMaterialJson"), ParentMaterialJson) && !ParentMaterialJson.IsEmpty())
 	{
-		if (UMaterialInterface* ParentMat = ImportMaterialFromJson(ParentMaterialJson, bForceRebuild))
+		// Never force-rebuild an already-imported parent master when importing an MI; prevents repeated full shader recompiles.
+		if (UMaterialInterface* ParentMat = ImportMaterialFromJson(ParentMaterialJson, /*bForceRebuild=*/false))
 		{
 			UMaterialInstanceConstant* MI = nullptr;
 			if (Existing)
@@ -987,22 +1299,22 @@ UMaterialInterface* FUExplorerAssetImporter::ImportMaterialFromJson(const FStrin
 						{
 							Obj->TryGetStringField(TEXT("Association"), AssocStr);
 							Obj->TryGetNumberField(TEXT("Index"), IndexD);
-							UTexture2D** FoundTex = ImportedTextures.Find(TexName);
-							if (!FoundTex)
+							UTexture** FoundAny = ImportedAnyTextures.Find(TexName);
+							if (!FoundAny)
 							{
 								const FString SanitizedTarget = SanitizeAssetName(TexName);
-								for (auto& Pair : ImportedTextures)
+								for (auto& Pair : ImportedAnyTextures)
 								{
 									if (SanitizeAssetName(Pair.Key).Equals(SanitizedTarget, ESearchCase::IgnoreCase))
 									{
-										FoundTex = &Pair.Value;
+										FoundAny = &Pair.Value;
 										break;
 									}
 								}
 							}
-							if (FoundTex && *FoundTex)
+							if (FoundAny && *FoundAny)
 							{
-								MI->SetTextureParameterValueEditorOnly(MakeParamInfo(Name, AssocStr, static_cast<int32>(IndexD)), *FoundTex);
+								MI->SetTextureParameterValueEditorOnly(MakeParamInfo(Name, AssocStr, static_cast<int32>(IndexD)), *FoundAny);
 							}
 						}
 					}
@@ -1016,15 +1328,17 @@ UMaterialInterface* FUExplorerAssetImporter::ImportMaterialFromJson(const FStrin
 						{
 							const FString ParamName(Pair.Key);
 							const FString TexName = Pair.Value->AsString();
-							if (UTexture2D** FoundTex = ImportedTextures.Find(TexName))
+							if (UTexture** FoundAny = ImportedAnyTextures.Find(TexName))
 							{
-								MI->SetTextureParameterValueEditorOnly(FMaterialParameterInfo(FName(*ParamName)), *FoundTex);
+								MI->SetTextureParameterValueEditorOnly(FMaterialParameterInfo(FName(*ParamName)), *FoundAny);
 							}
 						}
 					}
 				}
 
-				if (!ParentMaterialJson.Contains(TEXT("__Perm_")))
+				bool bUsesVariantParent = ParentMaterialJson.Contains(TEXT("__Perm_"));
+				MatObj->TryGetBoolField(TEXT("UsesStaticVariantParent"), bUsesVariantParent);
+				if (!bUsesVariantParent && !ParentMaterialJson.Contains(TEXT("__Perm_")))
 				{
 					const TSharedPtr<FJsonObject>* StaticSwitchOverrides = nullptr;
 					if (MatObj->TryGetObjectField(TEXT("StaticSwitchParameters"), StaticSwitchOverrides) && StaticSwitchOverrides)
@@ -1043,6 +1357,10 @@ UMaterialInterface* FUExplorerAssetImporter::ImportMaterialFromJson(const FStrin
 
 				MI->PostEditChange();
 				MI->MarkPackageDirty();
+				if (GActiveMaterialImportCache)
+				{
+					GActiveMaterialImportCache->Add(MaterialJsonPath, MI);
+				}
 				UE_LOG(LogUExplorerImporter, Log, TEXT("Imported Material Instance '%s' (Parent: '%s')"), *AssetName, *ParentMat->GetName());
 				return MI;
 			}
@@ -1129,7 +1447,12 @@ UMaterialInterface* FUExplorerAssetImporter::ImportMaterialFromJson(const FStrin
 	const TArray<TSharedPtr<FJsonValue>>* ShadingModelsArr = nullptr;
 	const bool bMultiShadingModels = MatObj->TryGetArrayField(TEXT("ShadingModels"), ShadingModelsArr) && ShadingModelsArr && ShadingModelsArr->Num() > 1;
 	const FString ShadingModelStr = MatObj->GetStringField(TEXT("ShadingModel"));
-	if (bMultiShadingModels || ShadingModelStr.Contains(TEXT("FromMaterialExpression"))) NewMat->SetShadingModel(MSM_FromMaterialExpression);
+	if (bMultiShadingModels || ShadingModelStr.Contains(TEXT("FromMaterialExpression")))
+	{
+		if (FProperty* SmProp = NewMat->GetClass()->FindPropertyByName(TEXT("ShadingModel")))
+			SmProp->ImportText_Direct(TEXT("MSM_FromMaterialExpression"), SmProp->ContainerPtrToValuePtr<void>(NewMat), NewMat, PPF_None);
+		NewMat->RebuildShadingModelField();
+	}
 	else if (ShadingModelStr.Contains(TEXT("Unlit")) || NewMat->MaterialDomain == MD_UI) NewMat->SetShadingModel(MSM_Unlit);
 	else if (ShadingModelStr.Contains(TEXT("SubsurfaceProfile"))) NewMat->SetShadingModel(MSM_SubsurfaceProfile);
 	else if (ShadingModelStr.Contains(TEXT("Subsurface"))) NewMat->SetShadingModel(MSM_Subsurface);
@@ -1180,15 +1503,26 @@ UMaterialInterface* FUExplorerAssetImporter::ImportMaterialFromJson(const FStrin
 	MatObj->TryGetStringField(TEXT("VertexShaderAsm"), VertexShaderAsm);
 	if (MatObj->TryGetStringField(TEXT("PixelShaderAsm"), PixelShaderAsm))
 	{
-		if (PixelShaderAsm.Contains(TEXT("PARTICLE_")) || VertexShaderAsm.Contains(TEXT("PARTICLE_")) ||
-			(MatObj->TryGetBoolField(TEXT("IsParticleMaterial"), bBoolProp) && bBoolProp))
+		// FXC drops unused PARTICLE_ semantics, even for sprite materials.
+		// UE 5.9 VolumetricFogVoxelization.usf requires VertexId, which particle VFs lack on MD_Volume.
+		if (NewMat->MaterialDomain != MD_Volume)
 		{
-			NewMat->bUsedWithParticleSprites = true;
-			NewMat->bUsedWithBeamTrails = true;
-			NewMat->bUsedWithMeshParticles = true;
-			NewMat->bUsedWithNiagaraSprites = true;
-			NewMat->bUsedWithNiagaraRibbons = true;
-			NewMat->bUsedWithNiagaraMeshParticles = true;
+			FString SourceFactory;
+			MatObj->TryGetStringField(TEXT("PsVertexFactory"), SourceFactory);
+			if (SourceFactory.Contains(TEXT("NiagaraSprite"))) NewMat->bUsedWithNiagaraSprites = true;
+			if (SourceFactory.Contains(TEXT("NiagaraRibbon"))) NewMat->bUsedWithNiagaraRibbons = true;
+			if (SourceFactory.Contains(TEXT("NiagaraMesh"))) NewMat->bUsedWithNiagaraMeshParticles = true;
+			if (NewMat->MaterialDomain != MD_Volume &&
+				(PixelShaderAsm.Contains(TEXT("PARTICLE_")) || VertexShaderAsm.Contains(TEXT("PARTICLE_")) ||
+				(MatObj->TryGetBoolField(TEXT("IsParticleMaterial"), bBoolProp) && bBoolProp)))
+			{
+				NewMat->bUsedWithParticleSprites = true;
+				NewMat->bUsedWithBeamTrails = true;
+				NewMat->bUsedWithMeshParticles = true;
+				NewMat->bUsedWithNiagaraSprites = true;
+				NewMat->bUsedWithNiagaraRibbons = true;
+				NewMat->bUsedWithNiagaraMeshParticles = true;
+			}
 		}
 		if (VertexShaderAsm.Contains(TEXT("ATTRIBUTE               13")) || VertexShaderAsm.Contains(TEXT("ATTRIBUTE13")))
 		{
@@ -1204,10 +1538,15 @@ UMaterialInterface* FUExplorerAssetImporter::ImportMaterialFromJson(const FStrin
 		}
 	}
 
-	// Prefer native C++ DXBC PixelShaderAsm -> UE5 Material Expression translator when available
+	// Prefer native C++ DXBC PixelShaderAsm -> UE5 Material Expression translator (or side-by-side Custom HLSL lifter)
 	if (!PixelShaderAsm.IsEmpty())
 	{
-		if (FUExplorerShaderTranslator::TranslateMaterialShader(NewMat, PixelShaderAsm, MatObj, ImportedTextures))
+		const bool bUseHlslLifter = CVarUExplorerTranslatorMode.GetValueOnAnyThread().Equals(TEXT("hlsl"), ESearchCase::IgnoreCase)
+			|| FParse::Param(FCommandLine::Get(), TEXT("UExplorerHlslLifter"));
+		const bool bTranslated = bUseHlslLifter
+			? FUExplorerShaderTranslator::TranslateMaterialShaderCustomHlsl(NewMat, PixelShaderAsm, MatObj, ImportedTextures)
+			: FUExplorerShaderTranslator::TranslateMaterialShader(NewMat, PixelShaderAsm, MatObj, ImportedTextures);
+		if (bTranslated)
 		{
 			UMaterialEditingLibrary::RecompileMaterial(NewMat);
 			const FMaterialStatistics MatStats = UMaterialEditingLibrary::GetStatistics(NewMat);
@@ -1221,8 +1560,17 @@ UMaterialInterface* FUExplorerAssetImporter::ImportMaterialFromJson(const FStrin
 					*NewMat->GetName(), MatStats.NumVertexShaderInstructions, MatStats.NumPixelShaderInstructions,
 					MatStats.NumSamplers, MatStats.NumPixelTextureSamples);
 			}
-			FUExplorerShaderTranslator::WriteMaterialHlslReport(NewMat, MatObj);
+			if (IsRunningCommandlet() || FParse::Param(FCommandLine::Get(), TEXT("UExplorerWriteReports")))
+			{
+				FUExplorerShaderTranslator::WriteMaterialHlslReport(NewMat, MatObj);
+			}
+			PixelShaderAsm.Empty();
+			VertexShaderAsm.Empty();
 			NewMat->MarkPackageDirty();
+			if (GActiveMaterialImportCache)
+			{
+				GActiveMaterialImportCache->Add(MaterialJsonPath, NewMat);
+			}
 			return NewMat;
 		}
 	}
@@ -1306,7 +1654,7 @@ UMaterialInterface* FUExplorerAssetImporter::ImportMaterialFromJson(const FStrin
 			FString TexName;
 			if (NodeObj->TryGetStringField(TEXT("TextureName"), TexName) && !TexName.IsEmpty())
 			{
-				if (UTexture2D** FoundTex = ImportedTextures.Find(TexName))
+				if (UTexture** FoundTex = ImportedAnyTextures.Find(TexName))
 				{
 					if (UMaterialExpressionTextureBase* TexBase = Cast<UMaterialExpressionTextureBase>(Expr))
 					{
@@ -1581,8 +1929,34 @@ UBlueprint* FUExplorerAssetImporter::ImportBlueprintFromJson(const FString& Blue
 	return BP;
 }
 
-UStaticMesh* FUExplorerAssetImporter::ImportStaticMeshFromJson(const FString& MeshJsonPath)
+static int32 ResolveStaticMeshSlotIndex(UStaticMesh* Mesh, int32 OrigSlotIdx)
 {
+	if (!Mesh) return OrigSlotIdx;
+	const FName TargetSlot(*FString::Printf(TEXT("MaterialSlot_%d"), OrigSlotIdx));
+	const TArray<FStaticMaterial>& StaticMats = Mesh->GetStaticMaterials();
+	for (int32 i = 0; i < StaticMats.Num(); ++i)
+	{
+		if (StaticMats[i].MaterialSlotName == TargetSlot || StaticMats[i].ImportedMaterialSlotName == TargetSlot)
+		{
+			return i;
+		}
+	}
+	return OrigSlotIdx;
+}
+
+UStaticMesh* FUExplorerAssetImporter::ImportStaticMeshFromJson(const FString& MeshJsonPath, bool bForceRebuild)
+{
+	if (!bForceRebuild && GActiveStaticMeshImportCache)
+	{
+		if (const TWeakObjectPtr<UStaticMesh>* Cached = GActiveStaticMeshImportCache->Find(MeshJsonPath))
+		{
+			if (Cached->IsValid())
+			{
+				return Cached->Get();
+			}
+		}
+	}
+
 	TSharedPtr<FJsonObject> MeshObj = LoadJsonObjectFromFile(MeshJsonPath);
 	if (!MeshObj.IsValid())
 	{
@@ -1598,6 +1972,15 @@ UStaticMesh* FUExplorerAssetImporter::ImportStaticMeshFromJson(const FString& Me
 	const FString FullPath = FString::Printf(TEXT("%s/%s.%s"), *DestFolder, *AssetName, *AssetName);
 
 	UStaticMesh* Mesh = LoadObject<UStaticMesh>(nullptr, *FullPath);
+	if (Mesh && !bForceRebuild)
+	{
+		if (GActiveStaticMeshImportCache)
+		{
+			GActiveStaticMeshImportCache->Add(MeshJsonPath, Mesh);
+		}
+		return Mesh;
+	}
+
 	if (!Mesh && FPaths::FileExists(ObjFile))
 	{
 		IAssetTools& AssetTools = FModuleManager::LoadModuleChecked<FAssetToolsModule>("AssetTools").Get();
@@ -1619,9 +2002,11 @@ UStaticMesh* FUExplorerAssetImporter::ImportStaticMeshFromJson(const FString& Me
 
 	if (!Mesh)
 	{
+		UE_LOG(LogUExplorerImporter, Warning, TEXT("ImportStaticMeshFromJson: failed to load/import '%s' (ObjFile='%s')"), *AssetName, *ObjFile);
 		return nullptr;
 	}
 
+	bool bAppliedAttribs = false;
 	// Apply extra UV channels (UV1+, e.g. BaseSimple_4Layers layer index) & VertexColors from mesh_attribs.bin
 	FString AttribsFile;
 	if (MeshObj->TryGetStringField(TEXT("AttribsFile"), AttribsFile) && !AttribsFile.IsEmpty() && FPaths::FileExists(AttribsFile))
@@ -1682,8 +2067,9 @@ UStaticMesh* FUExplorerAssetImporter::ImportStaticMeshFromJson(const FString& Me
 								}
 							}
 						}
+						// Commit without calling Build() here; PostEditChange() below rebuilds once after materials are assigned.
 						Mesh->CommitMeshDescription(0);
-						Mesh->Build(false);
+						bAppliedAttribs = true;
 					}
 					else
 					{
@@ -1694,6 +2080,7 @@ UStaticMesh* FUExplorerAssetImporter::ImportStaticMeshFromJson(const FString& Me
 		}
 	}
 
+	bool bAssignedMats = false;
 	// Import & assign all slot materials (and their textures!)
 	const TArray<TSharedPtr<FJsonValue>>* MatsArr = nullptr;
 	if (MeshObj->TryGetArrayField(TEXT("Materials"), MatsArr) && MatsArr)
@@ -1703,16 +2090,563 @@ UStaticMesh* FUExplorerAssetImporter::ImportStaticMeshFromJson(const FString& Me
 			const TSharedPtr<FJsonObject> SlotObj = Val->AsObject();
 			if (!SlotObj.IsValid()) continue;
 			const int32 SlotIdx = SlotObj->GetIntegerField(TEXT("SlotIndex"));
+			if (SlotIdx < 0) continue;
 			const FString MatJson = SlotObj->GetStringField(TEXT("MaterialJson"));
 			if (UMaterialInterface* Mat = ImportMaterialFromJson(MatJson))
 			{
-				Mesh->SetMaterial(SlotIdx, Mat);
+				const int32 TargetIdx = ResolveStaticMeshSlotIndex(Mesh, SlotIdx);
+				Mesh->SetMaterial(TargetIdx, Mat);
+				bAssignedMats = true;
 			}
 		}
+	}
+
+	if (bAppliedAttribs || bAssignedMats)
+	{
 		Mesh->PostEditChange();
 		Mesh->MarkPackageDirty();
 	}
 
+	if (GActiveStaticMeshImportCache)
+	{
+		GActiveStaticMeshImportCache->Add(MeshJsonPath, Mesh);
+	}
+	return Mesh;
+}
+
+static ERichCurveExtrapolation ParseCurveExtrap(const FString& S)
+{
+	if (S.Contains(TEXT("CycleWithOffset"))) return RCCE_CycleWithOffset;
+	if (S.Contains(TEXT("Cycle"))) return RCCE_Cycle;
+	if (S.Contains(TEXT("Oscillate"))) return RCCE_Oscillate;
+	if (S.Contains(TEXT("Linear"))) return RCCE_Linear;
+	if (S.Contains(TEXT("None"))) return RCCE_None;
+	return RCCE_Constant;
+}
+
+static ERichCurveInterpMode ParseCurveInterp(const FString& S)
+{
+	if (S.Contains(TEXT("Constant"))) return RCIM_Constant;
+	if (S.Contains(TEXT("Cubic"))) return RCIM_Cubic;
+	if (S.Contains(TEXT("None"))) return RCIM_None;
+	return RCIM_Linear;
+}
+
+static ERichCurveTangentMode ParseCurveTangentMode(const FString& S)
+{
+	if (S.Contains(TEXT("User"))) return RCTM_User;
+	if (S.Contains(TEXT("Break"))) return RCTM_Break;
+	if (S.Contains(TEXT("None"))) return RCTM_None;
+	return RCTM_Auto;
+}
+
+static ERichCurveTangentWeightMode ParseCurveTangentWeightMode(const FString& S)
+{
+	if (S.Contains(TEXT("Both"))) return RCTWM_WeightedBoth;
+	if (S.Contains(TEXT("Arrive"))) return RCTWM_WeightedArrive;
+	if (S.Contains(TEXT("Leave"))) return RCTWM_WeightedLeave;
+	return RCTWM_WeightedNone;
+}
+
+static void PopulateRichCurveFromJson(FRichCurve& Curve, const TSharedPtr<FJsonObject>& Obj)
+{
+	Curve.Reset();
+	if (!Obj.IsValid()) return;
+	double DefVal = 0.0;
+	if (Obj->TryGetNumberField(TEXT("DefaultValue"), DefVal))
+		Curve.DefaultValue = static_cast<float>(DefVal);
+	FString PreEx, PostEx;
+	if (Obj->TryGetStringField(TEXT("PreInfinityExtrap"), PreEx))
+		Curve.PreInfinityExtrap = ParseCurveExtrap(PreEx);
+	if (Obj->TryGetStringField(TEXT("PostInfinityExtrap"), PostEx))
+		Curve.PostInfinityExtrap = ParseCurveExtrap(PostEx);
+
+	const TArray<TSharedPtr<FJsonValue>>* Keys = nullptr;
+	if (!Obj->TryGetArrayField(TEXT("Keys"), Keys) || !Keys) return;
+	for (const TSharedPtr<FJsonValue>& KV : *Keys)
+	{
+		const TSharedPtr<FJsonObject> KO = KV->AsObject();
+		if (!KO.IsValid()) continue;
+		const float Time = static_cast<float>(KO->GetNumberField(TEXT("Time")));
+		const float Value = static_cast<float>(KO->GetNumberField(TEXT("Value")));
+		const FKeyHandle Handle = Curve.AddKey(Time, Value);
+		FRichCurveKey& Key = Curve.GetKey(Handle);
+		double D = 0.0;
+		if (KO->TryGetNumberField(TEXT("ArriveTangent"), D)) Key.ArriveTangent = static_cast<float>(D);
+		if (KO->TryGetNumberField(TEXT("ArriveTangentWeight"), D)) Key.ArriveTangentWeight = static_cast<float>(D);
+		if (KO->TryGetNumberField(TEXT("LeaveTangent"), D)) Key.LeaveTangent = static_cast<float>(D);
+		if (KO->TryGetNumberField(TEXT("LeaveTangentWeight"), D)) Key.LeaveTangentWeight = static_cast<float>(D);
+		FString S;
+		if (KO->TryGetStringField(TEXT("InterpMode"), S)) Key.InterpMode = ParseCurveInterp(S);
+		if (KO->TryGetStringField(TEXT("TangentMode"), S)) Key.TangentMode = ParseCurveTangentMode(S);
+		if (KO->TryGetStringField(TEXT("TangentWeightMode"), S)) Key.TangentWeightMode = ParseCurveTangentWeightMode(S);
+	}
+}
+
+UCurveBase* FUExplorerAssetImporter::ImportCurveFromJson(const FString& CurveJsonPath)
+{
+	TSharedPtr<FJsonObject> Root = LoadJsonObjectFromFile(CurveJsonPath);
+	if (!Root.IsValid()) return nullptr;
+
+	const FString Name = SanitizeAssetName(Root->GetStringField(TEXT("Name")));
+	const FString CurveType = Root->GetStringField(TEXT("CurveType"));
+	FString PkgPath;
+	Root->TryGetStringField(TEXT("PackagePath"), PkgPath);
+	const FString DestFolder = PackagePathToDestFolder(PkgPath, TEXT("/Game/UExplorer/Curves"));
+	const FString PackageName = FString::Printf(TEXT("%s/%s"), *DestFolder, *Name);
+	const FString FullPath = FString::Printf(TEXT("%s.%s"), *PackageName, *Name);
+
+	UClass* TargetClass = UCurveFloat::StaticClass();
+	if (CurveType.Equals(TEXT("CurveLinearColor"), ESearchCase::IgnoreCase)) TargetClass = UCurveLinearColor::StaticClass();
+	else if (CurveType.Equals(TEXT("CurveVector"), ESearchCase::IgnoreCase)) TargetClass = UCurveVector::StaticClass();
+
+	UCurveBase* Curve = LoadObject<UCurveBase>(nullptr, *FullPath, nullptr, LOAD_NoWarn | LOAD_Quiet);
+	if (Curve && !Curve->IsA(TargetClass))
+	{
+		Curve->Rename(nullptr, GetTransientPackage(), REN_DontCreateRedirectors | REN_NonTransactional);
+		Curve = nullptr;
+	}
+	bool bCreated = false;
+	if (!Curve)
+	{
+		UPackage* Pkg = CreatePackage(*PackageName);
+		Pkg->FullyLoad();
+		Curve = NewObject<UCurveBase>(Pkg, TargetClass, *Name, RF_Public | RF_Standalone | RF_Transactional);
+		bCreated = true;
+	}
+	Curve->Modify();
+
+	const TArray<TSharedPtr<FJsonValue>>* CurvesArr = nullptr;
+	Root->TryGetArrayField(TEXT("Curves"), CurvesArr);
+	if (UCurveLinearColor* CLC = Cast<UCurveLinearColor>(Curve))
+	{
+		for (int32 i = 0; i < 4 && CurvesArr && i < CurvesArr->Num(); ++i)
+			PopulateRichCurveFromJson(CLC->FloatCurves[i], (*CurvesArr)[i]->AsObject());
+		double D = 0.0;
+		if (Root->TryGetNumberField(TEXT("AdjustHue"), D)) CLC->AdjustHue = static_cast<float>(D);
+		if (Root->TryGetNumberField(TEXT("AdjustSaturation"), D)) CLC->AdjustSaturation = static_cast<float>(D);
+		if (Root->TryGetNumberField(TEXT("AdjustBrightness"), D)) CLC->AdjustBrightness = static_cast<float>(D);
+		if (Root->TryGetNumberField(TEXT("AdjustBrightnessCurve"), D)) CLC->AdjustBrightnessCurve = static_cast<float>(D);
+		if (Root->TryGetNumberField(TEXT("AdjustVibrance"), D)) CLC->AdjustVibrance = static_cast<float>(D);
+		if (Root->TryGetNumberField(TEXT("AdjustMinAlpha"), D)) CLC->AdjustMinAlpha = static_cast<float>(D);
+		if (Root->TryGetNumberField(TEXT("AdjustMaxAlpha"), D)) CLC->AdjustMaxAlpha = static_cast<float>(D);
+	}
+	else if (UCurveVector* CV = Cast<UCurveVector>(Curve))
+	{
+		for (int32 i = 0; i < 3 && CurvesArr && i < CurvesArr->Num(); ++i)
+			PopulateRichCurveFromJson(CV->FloatCurves[i], (*CurvesArr)[i]->AsObject());
+	}
+	else if (UCurveFloat* CF = Cast<UCurveFloat>(Curve))
+	{
+		if (CurvesArr && CurvesArr->Num() > 0)
+			PopulateRichCurveFromJson(CF->FloatCurve, (*CurvesArr)[0]->AsObject());
+	}
+
+	if (bCreated) FAssetRegistryModule::AssetCreated(Curve);
+	Curve->PostEditChange();
+	Curve->MarkPackageDirty();
+	UEditorLoadingAndSavingUtils::SavePackages({ Curve->GetOutermost() }, false);
+	UE_LOG(LogUExplorerImporter, Log, TEXT("Imported %s '%s'"), *TargetClass->GetName(), *Curve->GetPathName());
+	return Curve;
+}
+
+UCurveLinearColorAtlas* FUExplorerAssetImporter::ImportCurveAtlasFromJson(const FString& AtlasJsonPath)
+{
+	TSharedPtr<FJsonObject> Root = LoadJsonObjectFromFile(AtlasJsonPath);
+	if (!Root.IsValid()) return nullptr;
+
+	const FString Name = SanitizeAssetName(Root->GetStringField(TEXT("Name")));
+	FString PkgPath;
+	Root->TryGetStringField(TEXT("PackagePath"), PkgPath);
+	const FString DestFolder = PackagePathToDestFolder(PkgPath, TEXT("/Game/UExplorer/CurveAtlases"));
+	const FString PackageName = FString::Printf(TEXT("%s/%s"), *DestFolder, *Name);
+	const FString FullPath = FString::Printf(TEXT("%s.%s"), *PackageName, *Name);
+
+	UCurveLinearColorAtlas* Atlas = LoadObject<UCurveLinearColorAtlas>(nullptr, *FullPath, nullptr, LOAD_NoWarn | LOAD_Quiet);
+	if (UObject* Existing = (!Atlas ? LoadObject<UObject>(nullptr, *FullPath, nullptr, LOAD_NoWarn | LOAD_Quiet) : nullptr))
+	{
+		// Replace previously imported plain UTexture2D with a real UCurveLinearColorAtlas
+		Existing->Rename(nullptr, GetTransientPackage(), REN_DontCreateRedirectors | REN_NonTransactional);
+	}
+	bool bCreated = false;
+	if (!Atlas)
+	{
+		UPackage* Pkg = CreatePackage(*PackageName);
+		Pkg->FullyLoad();
+		Atlas = NewObject<UCurveLinearColorAtlas>(Pkg, *Name, RF_Public | RF_Standalone | RF_Transactional);
+		bCreated = true;
+	}
+	Atlas->Modify();
+
+	double TexSize = 256.0;
+	if (Root->TryGetNumberField(TEXT("TextureSize"), TexSize) && TexSize >= 16.0)
+		Atlas->TextureSize = static_cast<uint32>(TexSize);
+	bool bDisableAdj = false;
+	if (Root->TryGetBoolField(TEXT("bDisableAllAdjustments"), bDisableAdj))
+		Atlas->bDisableAllAdjustments = bDisableAdj ? 1 : 0;
+
+	Atlas->GradientCurves.Empty();
+	const TArray<TSharedPtr<FJsonValue>>* Grads = nullptr;
+	if (Root->TryGetArrayField(TEXT("GradientCurves"), Grads) && Grads)
+	{
+		for (const TSharedPtr<FJsonValue>& GV : *Grads)
+		{
+			const TSharedPtr<FJsonObject> GO = GV->AsObject();
+			if (!GO.IsValid()) { Atlas->GradientCurves.Add(nullptr); continue; }
+			FString CurveJson;
+			GO->TryGetStringField(TEXT("CurveJson"), CurveJson);
+			UCurveLinearColor* CLC = (!CurveJson.IsEmpty() && FPaths::FileExists(CurveJson))
+				? Cast<UCurveLinearColor>(ImportCurveFromJson(CurveJson))
+				: nullptr;
+			Atlas->GradientCurves.Add(CLC);
+		}
+	}
+
+	Atlas->UpdateTextures();
+	if (bCreated) FAssetRegistryModule::AssetCreated(Atlas);
+	Atlas->PostEditChange();
+	Atlas->MarkPackageDirty();
+	UEditorLoadingAndSavingUtils::SavePackages({ Atlas->GetOutermost() }, false);
+	UE_LOG(LogUExplorerImporter, Log, TEXT("Imported UCurveLinearColorAtlas '%s' (%d curves, size=%u)"), *Atlas->GetPathName(), Atlas->GradientCurves.Num(), Atlas->TextureSize);
+	return Atlas;
+}
+
+USkeletalMesh* FUExplorerAssetImporter::ImportSkeletalMeshFromJson(const FString& MeshJsonPath)
+{
+	TSharedPtr<FJsonObject> MeshObj = LoadJsonObjectFromFile(MeshJsonPath);
+	if (!MeshObj.IsValid()) return nullptr;
+
+	const FString AssetName = SanitizeAssetName(MeshObj->GetStringField(TEXT("Name")));
+	FString MeshPkgPath, BinPath;
+	MeshObj->TryGetStringField(TEXT("PackagePath"), MeshPkgPath);
+	MeshObj->TryGetStringField(TEXT("SkelMeshBin"), BinPath);
+	if (BinPath.IsEmpty() || !FPaths::FileExists(BinPath))
+	{
+		UE_LOG(LogUExplorerImporter, Warning, TEXT("ImportSkeletalMeshFromJson: missing SkelMeshBin for '%s'"), *AssetName);
+		return nullptr;
+	}
+
+	TArray<uint8> Bytes;
+	if (!FFileHelper::LoadFileToArray(Bytes, *BinPath) || Bytes.Num() < 28)
+		return nullptr;
+
+	const uint8* Data = Bytes.GetData();
+	const int32 TotalLen = Bytes.Num();
+	int32 Off = 0;
+	auto CanRead = [&](int32 N) { return N >= 0 && Off <= TotalLen - N; };
+	auto ReadU32 = [&]() -> uint32 { uint32 V = 0; if (CanRead(4)) { FMemory::Memcpy(&V, Data + Off, 4); Off += 4; } return V; };
+	auto ReadI32 = [&]() -> int32 { int32 V = 0; if (CanRead(4)) { FMemory::Memcpy(&V, Data + Off, 4); Off += 4; } return V; };
+	auto ReadU16 = [&]() -> uint16 { uint16 V = 0; if (CanRead(2)) { FMemory::Memcpy(&V, Data + Off, 2); Off += 2; } return V; };
+	auto ReadU8  = [&]() -> uint8  { uint8 V = 0;  if (CanRead(1)) { V = Data[Off++]; } return V; };
+	auto ReadF32 = [&]() -> float  { float V = 0.f; if (CanRead(4)) { FMemory::Memcpy(&V, Data + Off, 4); Off += 4; } return V; };
+
+	const uint32 Magic = ReadU32();
+	if (Magic != 0x314D4B53u) // 'SKM1'
+	{
+		UE_LOG(LogUExplorerImporter, Warning, TEXT("ImportSkeletalMeshFromJson: bad magic in '%s'"), *BinPath);
+		return nullptr;
+	}
+	const int32 BoneCount = ReadI32();
+	const int32 VertCount = ReadI32();
+	const int32 IndexCount = ReadI32();
+	const int32 SectionCount = ReadI32();
+	const int32 ExtraUvCount = ReadI32();
+	const int32 HasColors = ReadI32();
+	if (BoneCount <= 0 || VertCount <= 0 || IndexCount <= 0 || SectionCount <= 0)
+		return nullptr;
+
+	struct FBoneRec { FName Name; int32 Parent; FTransform Pose; };
+	TArray<FBoneRec> Bones;
+	Bones.Reserve(BoneCount);
+	for (int32 i = 0; i < BoneCount; ++i)
+	{
+		const int32 NameLen = ReadI32();
+		if (NameLen < 0 || !CanRead(NameLen + 4 + 40)) return nullptr;
+		FUTF8ToTCHAR Conv(reinterpret_cast<const ANSICHAR*>(Data + Off), NameLen);
+		Off += NameLen;
+		FString BoneStr(Conv.Length(), Conv.Get());
+		if (BoneStr.IsEmpty()) BoneStr = FString::Printf(TEXT("Bone_%d"), i);
+		const int32 Parent = ReadI32();
+		const FVector Pos(ReadF32(), ReadF32(), ReadF32());
+		const FQuat Rot(ReadF32(), ReadF32(), ReadF32(), ReadF32());
+		const FVector Scl(ReadF32(), ReadF32(), ReadF32());
+		Bones.Add({ FName(*BoneStr), (i == 0 ? INDEX_NONE : Parent), FTransform(Rot.GetNormalized(), Pos, Scl) });
+	}
+
+	struct FVertRec
+	{
+		FVector3f Pos;
+		FVector3f Normal;
+		FVector4f Tangent;
+		FVector2f UV0;
+		TArray<UE::AnimationCore::FBoneWeight> Weights;
+	};
+	TArray<FVertRec> Verts;
+	Verts.Reserve(VertCount);
+	FBox Bounds(ForceInit);
+	for (int32 i = 0; i < VertCount; ++i)
+	{
+		if (!CanRead(49)) return nullptr;
+		FVertRec V;
+		V.Pos = FVector3f(ReadF32(), ReadF32(), ReadF32());
+		V.Normal = FVector3f(ReadF32(), ReadF32(), ReadF32());
+		V.Tangent = FVector4f(ReadF32(), ReadF32(), ReadF32(), ReadF32());
+		V.UV0 = FVector2f(ReadF32(), ReadF32());
+		const uint8 NumInf = ReadU8();
+		if (!CanRead(NumInf * 6)) return nullptr;
+		V.Weights.Reserve(NumInf);
+		for (uint8 k = 0; k < NumInf; ++k)
+		{
+			const uint16 BoneIdx = ReadU16();
+			const float W = ReadF32();
+			if (BoneIdx < BoneCount && W > 0.f)
+				V.Weights.Add(UE::AnimationCore::FBoneWeight(static_cast<FBoneIndexType>(BoneIdx), W));
+		}
+		if (V.Weights.Num() == 0)
+			V.Weights.Add(UE::AnimationCore::FBoneWeight(0, 1.0f));
+		Bounds += FVector(V.Pos);
+		Verts.Add(MoveTemp(V));
+	}
+
+	TArray<TArray<FVector2f>> ExtraUvs;
+	ExtraUvs.SetNum(FMath::Max(0, ExtraUvCount));
+	for (int32 c = 0; c < ExtraUvCount; ++c)
+	{
+		if (!CanRead(VertCount * 8)) return nullptr;
+		ExtraUvs[c].Reserve(VertCount);
+		for (int32 v = 0; v < VertCount; ++v)
+			ExtraUvs[c].Add(FVector2f(ReadF32(), ReadF32()));
+	}
+
+	TArray<FColor> VColors;
+	if (HasColors)
+	{
+		if (!CanRead(VertCount * 4)) return nullptr;
+		VColors.Reserve(VertCount);
+		for (int32 v = 0; v < VertCount; ++v)
+		{
+			const uint8 R = ReadU8(), G = ReadU8(), B = ReadU8(), A = ReadU8();
+			VColors.Add(FColor(R, G, B, A));
+		}
+	}
+
+	if (!CanRead(IndexCount * 4)) return nullptr;
+	TArray<uint32> Indices;
+	Indices.Reserve(IndexCount);
+	for (int32 i = 0; i < IndexCount; ++i)
+		Indices.Add(ReadU32());
+
+	struct FSecRec { int32 MatIdx; int32 FirstIdx; int32 NumFaces; bool bCastShadow; };
+	TArray<FSecRec> Sections;
+	Sections.Reserve(SectionCount);
+	for (int32 i = 0; i < SectionCount; ++i)
+	{
+		if (!CanRead(13)) return nullptr;
+		FSecRec S;
+		S.MatIdx = ReadI32();
+		S.FirstIdx = ReadI32();
+		S.NumFaces = ReadI32();
+		S.bCastShadow = ReadU8() != 0;
+		Sections.Add(S);
+	}
+
+	const FString DestFolder = PackagePathToDestFolder(MeshPkgPath, TEXT("/Game/UExplorer/SkeletalMeshes"));
+	const FString MeshPkgName = FString::Printf(TEXT("%s/%s"), *DestFolder, *AssetName);
+	const FString SkelName = AssetName + TEXT("_Skeleton");
+	const FString SkelPkgName = FString::Printf(TEXT("%s/%s"), *DestFolder, *SkelName);
+
+	// Create/update USkeleton + USkeletalMesh
+	USkeleton* Skel = LoadObject<USkeleton>(nullptr, *FString::Printf(TEXT("%s.%s"), *SkelPkgName, *SkelName), nullptr, LOAD_NoWarn | LOAD_Quiet);
+	bool bCreatedSkel = false;
+	if (!Skel)
+	{
+		UPackage* SkelPkg = CreatePackage(*SkelPkgName);
+		SkelPkg->FullyLoad();
+		Skel = NewObject<USkeleton>(SkelPkg, *SkelName, RF_Public | RF_Standalone | RF_Transactional);
+		bCreatedSkel = true;
+	}
+
+	USkeletalMesh* Mesh = LoadObject<USkeletalMesh>(nullptr, *FString::Printf(TEXT("%s.%s"), *MeshPkgName, *AssetName), nullptr, LOAD_NoWarn | LOAD_Quiet);
+	bool bCreatedMesh = false;
+	if (!Mesh)
+	{
+		UPackage* MeshPkg = CreatePackage(*MeshPkgName);
+		MeshPkg->FullyLoad();
+		Mesh = NewObject<USkeletalMesh>(MeshPkg, *AssetName, RF_Public | RF_Standalone | RF_Transactional);
+		bCreatedMesh = true;
+	}
+
+	Mesh->Modify();
+	Mesh->ResetLODInfo();
+	FSkeletalMeshLODInfo& LODInfo = Mesh->AddLODInfo();
+	LODInfo.ScreenSize.Default = 1.0f;
+	LODInfo.LODHysteresis = 0.02f;
+	LODInfo.BuildSettings.bRecomputeNormals = false;
+	LODInfo.BuildSettings.bRecomputeTangents = false;
+	LODInfo.BuildSettings.bUseMikkTSpace = false;
+
+	// Build reference skeleton on USkeletalMesh (empty first so re-imports are idempotent)
+	Mesh->GetRefSkeleton().Empty();
+	{
+		FReferenceSkeletonModifier RefMod(Mesh->GetRefSkeleton(), Skel);
+		for (int32 i = 0; i < Bones.Num(); ++i)
+		{
+			const int32 Parent = (i == 0 || Bones[i].Parent < 0 || Bones[i].Parent >= i) ? (i == 0 ? INDEX_NONE : 0) : Bones[i].Parent;
+			RefMod.Add(FMeshBoneInfo(Bones[i].Name, Bones[i].Name.ToString(), Parent), Bones[i].Pose);
+		}
+	}
+	Mesh->CalculateInvRefMatrices();
+	Mesh->SetImportedBounds(FBoxSphereBounds(Bounds));
+
+	// Import materials first so slots map cleanly
+	TArray<FSkeletalMaterial>& MeshMats = Mesh->GetMaterials();
+	MeshMats.Empty();
+	const TArray<TSharedPtr<FJsonValue>>* MatsArr = nullptr;
+	if (MeshObj->TryGetArrayField(TEXT("Materials"), MatsArr) && MatsArr)
+	{
+		for (const TSharedPtr<FJsonValue>& Val : *MatsArr)
+		{
+			const TSharedPtr<FJsonObject> SlotObj = Val->AsObject();
+			if (!SlotObj.IsValid()) continue;
+			const int32 SlotIdx = SlotObj->GetIntegerField(TEXT("SlotIndex"));
+			if (SlotIdx < 0) continue;
+			while (MeshMats.Num() <= SlotIdx)
+				MeshMats.Add(FSkeletalMaterial(nullptr, FName(*FString::Printf(TEXT("Material_%d"), MeshMats.Num()))));
+			FString SlotName, MatJson;
+			SlotObj->TryGetStringField(TEXT("SlotName"), SlotName);
+			SlotObj->TryGetStringField(TEXT("MaterialJson"), MatJson);
+			UMaterialInterface* Mat = !MatJson.IsEmpty() ? ImportMaterialFromJson(MatJson) : nullptr;
+			const FName FSlot = (SlotName.IsEmpty() || SlotName.Equals(TEXT("None"), ESearchCase::IgnoreCase))
+				? FName(*FString::Printf(TEXT("Material_%d"), SlotIdx))
+				: FName(*SlotName);
+			MeshMats[SlotIdx] = FSkeletalMaterial(Mat, FSlot, FSlot);
+		}
+	}
+	if (MeshMats.Num() == 0)
+	{
+		for (const FSecRec& S : Sections)
+		{
+			while (MeshMats.Num() <= S.MatIdx)
+				MeshMats.Add(FSkeletalMaterial(nullptr, FName(*FString::Printf(TEXT("Material_%d"), MeshMats.Num()))));
+		}
+	}
+
+	// Ensure LOD 0 exists in ImportedModel before CreateMeshDescription(0) to avoid engine ensure
+	if (FSkeletalMeshModel* ImportedModel = Mesh->GetImportedModel())
+	{
+		while (ImportedModel->LODModels.Num() <= 0)
+		{
+			ImportedModel->LODModels.Add(new FSkeletalMeshLODModel());
+		}
+	}
+
+	// Build LOD 0 MeshDescription with bones + skin weights + UVs + colors
+	FMeshDescription* MD = Mesh->CreateMeshDescription(0);
+	MD->Empty();
+	FSkeletalMeshAttributes Attrs(*MD);
+	Attrs.Register();
+
+	Attrs.ReserveNewBones(Bones.Num());
+	FSkeletalMeshAttributes::FBoneNameAttributesRef BoneNames = Attrs.GetBoneNames();
+	FSkeletalMeshAttributes::FBoneParentIndexAttributesRef BoneParents = Attrs.GetBoneParentIndices();
+	FSkeletalMeshAttributes::FBonePoseAttributesRef BonePoses = Attrs.GetBonePoses();
+	for (int32 i = 0; i < Bones.Num(); ++i)
+	{
+		const FBoneID BoneID = Attrs.CreateBone();
+		BoneNames.Set(BoneID, Bones[i].Name);
+		const int32 Parent = (i == 0 || Bones[i].Parent < 0 || Bones[i].Parent >= i) ? (i == 0 ? INDEX_NONE : 0) : Bones[i].Parent;
+		BoneParents.Set(BoneID, Parent);
+		BonePoses.Set(BoneID, Bones[i].Pose);
+	}
+
+	TVertexAttributesRef<FVector3f> Positions = Attrs.GetVertexPositions();
+	FSkinWeightsVertexAttributesRef SkinWeights = Attrs.GetVertexSkinWeights();
+	TVertexInstanceAttributesRef<FVector3f> Normals = Attrs.GetVertexInstanceNormals();
+	TVertexInstanceAttributesRef<FVector3f> Tangents = Attrs.GetVertexInstanceTangents();
+	TVertexInstanceAttributesRef<float> BinormalSigns = Attrs.GetVertexInstanceBinormalSigns();
+	TVertexInstanceAttributesRef<FVector2f> UVs = Attrs.GetVertexInstanceUVs();
+	TVertexInstanceAttributesRef<FVector4f> Colors = Attrs.GetVertexInstanceColors();
+	TPolygonGroupAttributesRef<FName> SlotNames = Attrs.GetPolygonGroupMaterialSlotNames();
+
+	const int32 NumUvCh = 1 + ExtraUvs.Num();
+	UVs.SetNumChannels(NumUvCh);
+
+	MD->ReserveNewVertices(Verts.Num());
+	TArray<FVertexID> VertIDs;
+	VertIDs.SetNumUninitialized(Verts.Num());
+	for (int32 i = 0; i < Verts.Num(); ++i)
+	{
+		const FVertexID VID = MD->CreateVertex();
+		VertIDs[i] = VID;
+		Positions.Set(VID, Verts[i].Pos);
+		SkinWeights.Set(VID, Verts[i].Weights);
+	}
+
+	TMap<int32, FPolygonGroupID> MatToPolyGroup;
+	for (int32 i = 0; i < MeshMats.Num(); ++i)
+	{
+		const FPolygonGroupID PG = MD->CreatePolygonGroup();
+		SlotNames.Set(PG, MeshMats[i].MaterialSlotName);
+		MatToPolyGroup.Add(i, PG);
+	}
+
+	MD->ReserveNewVertexInstances(Indices.Num());
+	MD->ReserveNewTriangles(Indices.Num() / 3);
+	for (const FSecRec& S : Sections)
+	{
+		FPolygonGroupID* FoundPG = MatToPolyGroup.Find(S.MatIdx);
+		if (!FoundPG)
+		{
+			const FPolygonGroupID PG = MD->CreatePolygonGroup();
+			SlotNames.Set(PG, FName(*FString::Printf(TEXT("Material_%d"), S.MatIdx)));
+			FoundPG = &MatToPolyGroup.Add(S.MatIdx, PG);
+		}
+		const int32 TriCount = S.NumFaces;
+		for (int32 t = 0; t < TriCount; ++t)
+		{
+			const int32 Base = S.FirstIdx + t * 3;
+			if (Base + 2 >= Indices.Num()) break;
+			const uint32 I0 = Indices[Base], I1 = Indices[Base + 1], I2 = Indices[Base + 2];
+			if (I0 >= static_cast<uint32>(Verts.Num()) || I1 >= static_cast<uint32>(Verts.Num()) || I2 >= static_cast<uint32>(Verts.Num()))
+				continue;
+			if (I0 == I1 || I1 == I2 || I0 == I2)
+				continue;
+			TArray<FVertexInstanceID> TriInsts;
+			TriInsts.Reserve(3);
+			const uint32 TriIdx[3] = { I0, I1, I2 };
+			for (int32 k = 0; k < 3; ++k)
+			{
+				const uint32 VIdx = TriIdx[k];
+				const FVertexInstanceID Inst = MD->CreateVertexInstance(VertIDs[VIdx]);
+				Normals.Set(Inst, Verts[VIdx].Normal.GetSafeNormal());
+				Tangents.Set(Inst, FVector3f(Verts[VIdx].Tangent.X, Verts[VIdx].Tangent.Y, Verts[VIdx].Tangent.Z).GetSafeNormal());
+				BinormalSigns.Set(Inst, Verts[VIdx].Tangent.W < 0.f ? -1.0f : 1.0f);
+				UVs.Set(Inst, 0, Verts[VIdx].UV0);
+				for (int32 c = 0; c < ExtraUvs.Num(); ++c)
+					UVs.Set(Inst, 1 + c, ExtraUvs[c][VIdx]);
+				if (HasColors && VIdx < static_cast<uint32>(VColors.Num()))
+					Colors.Set(Inst, FVector4f(FLinearColor::FromSRGBColor(VColors[VIdx])));
+				TriInsts.Add(Inst);
+			}
+			MD->CreateTriangle(*FoundPG, TriInsts);
+		}
+	}
+
+	Mesh->SetSkeleton(Skel);
+	Skel->MergeAllBonesToBoneTree(Mesh, false);
+	USkeletalMesh::FCommitMeshDescriptionParams Params;
+	Params.bMarkPackageDirty = true;
+	Params.bForceUpdate = true;
+	Mesh->CommitMeshDescription(0, Params);
+	Mesh->PostEditChange();
+
+	if (bCreatedSkel) FAssetRegistryModule::AssetCreated(Skel);
+	if (bCreatedMesh) FAssetRegistryModule::AssetCreated(Mesh);
+	Skel->MarkPackageDirty();
+	Mesh->MarkPackageDirty();
+	UEditorLoadingAndSavingUtils::SavePackages({ Skel->GetOutermost(), Mesh->GetOutermost() }, false);
+	UE_LOG(LogUExplorerImporter, Log, TEXT("Imported USkeletalMesh '%s' (bones=%d, verts=%d, tris=%d, mats=%d)"),
+		*Mesh->GetPathName(), Bones.Num(), Verts.Num(), Indices.Num() / 3, MeshMats.Num());
 	return Mesh;
 }
 
@@ -1774,23 +2708,47 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 	{
 		bool bValid = false;
 		FString Model;
+		FString MotionMode;
+		FString RadialMode;
 		float Lifetime = 1.0f;
 		float SpawnRate = 1.0f;
+		bool bIsBurst = false;
+		int32 BurstCount = 0;
+		float LoopDuration = 1.0f;
 		int32 MaxParticles = 0;
 		FLinearColor InitialColor = FLinearColor::White;
 		FVector3f InitialSize = FVector3f(1.0f, 1.0f, 1.0f);
 		bool bHasOrientation = false;
 		FQuat4f Orientation = FQuat4f::Identity;
+		FVector3f AngularVelocityDeg = FVector3f::ZeroVector;
+		float SpriteRotationRateDeg = 0.0f;
 		FString SpawnShape;
+		FVector3f Center = FVector3f::ZeroVector;
 		FVector3f SpawnCenter = FVector3f::ZeroVector;
 		FVector3f SpawnSize = FVector3f::ZeroVector;
 		float SpawnRadius = 0.0f;
 		float SpawnInnerRadius = 0.0f;
 		float SpawnHeight = 0.0f;
+		float OrbitRadPerSec = 0.0f;
+		float TangentialSpeed = 0.0f;
+		float RadialSpeed = 0.0f;
+		float SpeedRms = 0.0f;
+		float SpeedSpread = 0.0f;
+		FVector3f InitialVelMean = FVector3f::ZeroVector;
+		FVector3f InitialVelSpread = FVector3f::ZeroVector;
+		float Drag = 0.0f;
+		float GravityZ = 0.0f;
+		float NoiseStrength = 0.0f;
+		float AvgRadius = 0.0f;
 		TArray<FVector4f> VelocityKeys; // (age, x, y, z)
+		TArray<FFloatCurveKey> RadialSpeedKeys;
 		TArray<FVector4f> ScaleKeys;    // (age, x, y, z)
 		TArray<FFloatCurveKey> SizeKeys;
+		TArray<FVector3f> SizeKeysXY;   // (age, sx, sy)
 		TArray<FColorCurveKey> ColorKeys;
+		TArray<FVector4f> DynParamKeys; // (age, p0, p1, p2) -- full xyzw kept in parallel array
+		TArray<float> DynParamAges;
+		TArray<FVector4f> DynParamVals; // (x, y, z, w)
 	};
 
 	auto ParseBaked = [](const TSharedPtr<FJsonObject>& Obj, FBakedMotion& Out)
@@ -1815,18 +2773,47 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 			}
 		};
 		B->TryGetStringField(TEXT("Model"), Out.Model);
+		B->TryGetStringField(TEXT("MotionMode"), Out.MotionMode);
+		B->TryGetStringField(TEXT("RadialMode"), Out.RadialMode);
 		B->TryGetStringField(TEXT("SpawnShape"), Out.SpawnShape);
+		B->TryGetBoolField(TEXT("IsBurst"), Out.bIsBurst);
 		double Num = 0.0;
 		if (B->TryGetNumberField(TEXT("Lifetime"), Num)) Out.Lifetime = FMath::Max(0.05f, static_cast<float>(Num));
 		if (B->TryGetNumberField(TEXT("SpawnRate"), Num)) Out.SpawnRate = FMath::Max(0.01f, static_cast<float>(Num));
+		if (B->TryGetNumberField(TEXT("BurstCount"), Num)) Out.BurstCount = FMath::Max(0, static_cast<int32>(FMath::RoundToInt(Num)));
+		if (B->TryGetNumberField(TEXT("LoopDuration"), Num)) Out.LoopDuration = FMath::Max(0.1f, static_cast<float>(Num));
 		if (B->TryGetNumberField(TEXT("SpawnRadius"), Num)) Out.SpawnRadius = static_cast<float>(Num);
 		if (B->TryGetNumberField(TEXT("SpawnInnerRadius"), Num)) Out.SpawnInnerRadius = static_cast<float>(Num);
 		if (B->TryGetNumberField(TEXT("SpawnHeight"), Num)) Out.SpawnHeight = static_cast<float>(Num);
+		if (B->TryGetNumberField(TEXT("OrbitRadPerSec"), Num)) Out.OrbitRadPerSec = static_cast<float>(Num);
+		if (B->TryGetNumberField(TEXT("TangentialSpeed"), Num)) Out.TangentialSpeed = static_cast<float>(Num);
+		if (B->TryGetNumberField(TEXT("RadialSpeed"), Num)) Out.RadialSpeed = static_cast<float>(Num);
+		if (B->TryGetNumberField(TEXT("SpeedRms"), Num)) Out.SpeedRms = static_cast<float>(Num);
+		if (B->TryGetNumberField(TEXT("SpeedSpread"), Num)) Out.SpeedSpread = static_cast<float>(Num);
+		if (B->TryGetNumberField(TEXT("Drag"), Num)) Out.Drag = static_cast<float>(Num);
+		if (B->TryGetNumberField(TEXT("GravityZ"), Num)) Out.GravityZ = static_cast<float>(Num);
+		if (B->TryGetNumberField(TEXT("NoiseStrength"), Num)) Out.NoiseStrength = static_cast<float>(Num);
+		if (B->TryGetNumberField(TEXT("SpriteRotationRateDeg"), Num)) Out.SpriteRotationRateDeg = static_cast<float>(Num);
+		const TArray<TSharedPtr<FJsonValue>>* MeanRadArr = nullptr;
+		if (B->TryGetArrayField(TEXT("MeanRadius"), MeanRadArr) && MeanRadArr && MeanRadArr->Num() > 0)
+		{
+			float Sum = 0.0f;
+			for (const TSharedPtr<FJsonValue>& V : *MeanRadArr) Sum += F(V);
+			Out.AvgRadius = Sum / MeanRadArr->Num();
+		}
+		else
+		{
+			Out.AvgRadius = Out.SpawnRadius;
+		}
 		int32 IntVal = 0;
 		if (B->TryGetNumberField(TEXT("MaxParticles"), IntVal)) Out.MaxParticles = IntVal;
+		Vec3(TEXT("Center"), Out.Center);
 		Vec3(TEXT("InitialSize"), Out.InitialSize);
 		Vec3(TEXT("SpawnCenter"), Out.SpawnCenter);
 		Vec3(TEXT("SpawnSize"), Out.SpawnSize);
+		Vec3(TEXT("InitialVelMean"), Out.InitialVelMean);
+		Vec3(TEXT("InitialVelSpread"), Out.InitialVelSpread);
+		Vec3(TEXT("AngularVelocityDeg"), Out.AngularVelocityDeg);
 		const TArray<TSharedPtr<FJsonValue>>* Arr = nullptr;
 		if (B->TryGetArrayField(TEXT("InitialColor"), Arr) && Arr && Arr->Num() >= 4)
 			Out.InitialColor = FLinearColor(F((*Arr)[0]), F((*Arr)[1]), F((*Arr)[2]), F((*Arr)[3]));
@@ -1836,10 +2823,72 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 			Out.Orientation = FQuat4f(F((*Arr)[0]), F((*Arr)[1]), F((*Arr)[2]), F((*Arr)[3]));
 		}
 		Rows(TEXT("VelocityKeys"), 4, [&](const TArray<TSharedPtr<FJsonValue>>& R) { Out.VelocityKeys.Add(FVector4f(F(R[0]), F(R[1]), F(R[2]), F(R[3]))); });
+		Rows(TEXT("RadialSpeedKeys"), 2, [&](const TArray<TSharedPtr<FJsonValue>>& R) { FFloatCurveKey K; K.Time = F(R[0]); K.Value = F(R[1]); Out.RadialSpeedKeys.Add(K); });
 		Rows(TEXT("ScaleKeys"), 4, [&](const TArray<TSharedPtr<FJsonValue>>& R) { Out.ScaleKeys.Add(FVector4f(F(R[0]), F(R[1]), F(R[2]), F(R[3]))); });
 		Rows(TEXT("SizeKeys"), 2, [&](const TArray<TSharedPtr<FJsonValue>>& R) { FFloatCurveKey K; K.Time = F(R[0]); K.Value = F(R[1]); Out.SizeKeys.Add(K); });
+		Rows(TEXT("SizeKeysXY"), 3, [&](const TArray<TSharedPtr<FJsonValue>>& R) { Out.SizeKeysXY.Add(FVector3f(F(R[0]), F(R[1]), F(R[2]))); });
 		Rows(TEXT("ColorKeys"), 5, [&](const TArray<TSharedPtr<FJsonValue>>& R) { FColorCurveKey K; K.Time = F(R[0]); K.Color = FLinearColor(F(R[1]), F(R[2]), F(R[3]), F(R[4])); Out.ColorKeys.Add(K); });
-		Out.bValid = Out.VelocityKeys.Num() >= 2;
+		Rows(TEXT("DynParamKeys"), 5, [&](const TArray<TSharedPtr<FJsonValue>>& R) { Out.DynParamAges.Add(F(R[0])); Out.DynParamVals.Add(FVector4f(F(R[1]), F(R[2]), F(R[3]), F(R[4]))); });
+		Out.bValid = Out.VelocityKeys.Num() >= 2 || Out.MotionMode.Equals(TEXT("Static"), ESearchCase::IgnoreCase);
+	};
+
+	struct FVmHlslPin
+	{
+		FString Name;
+		FString NiagaraType;
+		FString AttrName;
+		FString SlotKey;
+	};
+	struct FVmHlslScript
+	{
+		bool bValid = false;
+		FString Stage;
+		FString Hlsl;
+		TArray<FVmHlslPin> Inputs;
+		TArray<FVmHlslPin> Outputs;
+	};
+	struct FVmHlslEmitter
+	{
+		FVmHlslScript Spawn;
+		FVmHlslScript Update;
+		FString SkipReason;
+	};
+
+	auto ParseVmHlslScript = [](const TSharedPtr<FJsonObject>& Obj, const TCHAR* FieldName, FVmHlslScript& Out)
+	{
+		const TSharedPtr<FJsonObject>* SObj = nullptr;
+		if (!Obj->TryGetObjectField(FieldName, SObj) || !SObj || !SObj->IsValid()) return;
+		const TSharedPtr<FJsonObject>& S = *SObj;
+		S->TryGetStringField(TEXT("Stage"), Out.Stage);
+		S->TryGetStringField(TEXT("Hlsl"), Out.Hlsl);
+		auto ReadPins = [&](const TCHAR* ArrName, TArray<FVmHlslPin>& Dest)
+		{
+			const TArray<TSharedPtr<FJsonValue>>* Arr = nullptr;
+			if (!S->TryGetArrayField(ArrName, Arr) || !Arr) return;
+			for (const TSharedPtr<FJsonValue>& PV : *Arr)
+			{
+				const TSharedPtr<FJsonObject> PO = PV->AsObject();
+				if (!PO.IsValid()) continue;
+				FVmHlslPin P;
+				PO->TryGetStringField(TEXT("Name"), P.Name);
+				PO->TryGetStringField(TEXT("NiagaraType"), P.NiagaraType);
+				PO->TryGetStringField(TEXT("AttributeName"), P.AttrName);
+				PO->TryGetStringField(TEXT("SlotKey"), P.SlotKey);
+				if (!P.Name.IsEmpty()) Dest.Add(MoveTemp(P));
+			}
+		};
+		ReadPins(TEXT("Inputs"), Out.Inputs);
+		ReadPins(TEXT("Outputs"), Out.Outputs);
+		Out.bValid = !Out.Hlsl.IsEmpty() && Out.Outputs.Num() > 0;
+	};
+
+	auto ParseVmHlsl = [&](const TSharedPtr<FJsonObject>& Obj, FVmHlslEmitter& Out)
+	{
+		const TSharedPtr<FJsonObject>* VObj = nullptr;
+		if (!Obj->TryGetObjectField(TEXT("VmHlsl"), VObj) || !VObj || !VObj->IsValid()) return;
+		(*VObj)->TryGetStringField(TEXT("SkipReason"), Out.SkipReason);
+		ParseVmHlslScript(*VObj, TEXT("Spawn"), Out.Spawn);
+		ParseVmHlslScript(*VObj, TEXT("Update"), Out.Update);
 	};
 
 	struct FImportedSpriteEmitter
@@ -1868,6 +2917,8 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 		FVector2D SubImageSize = FVector2D(1.0, 1.0);
 		FVector2D PivotInUVSpace = FVector2D(0.5, 0.5);
 		bool bSubImageBlend = false;
+		bool bIsRibbon = false;
+		float RibbonWidth = 12.0f;
 		TArray<FColorCurveKey> ColorCurve;
 		TArray<FFloatCurveKey> ScaleCurve;
 		TArray<FFloatCurveKey> LatheProfileCurve;
@@ -1877,6 +2928,7 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 		TArray<FFloatCurveKey> DynamicParam2Curve;
 		float DynamicParam3 = 0.0f;
 		FBakedMotion Baked;
+		FVmHlslEmitter VmHlsl;
 	};
 	struct FImportedMeshEmitter
 	{
@@ -1912,6 +2964,7 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 		TArray<FFloatCurveKey> DynamicParam1Curve;
 		TArray<FFloatCurveKey> DynamicParam2Curve;
 		FBakedMotion Baked;
+		FVmHlslEmitter VmHlsl;
 	};
 	struct FImportedLightEmitter
 	{
@@ -1949,6 +3002,8 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 			if (S->TryGetNumberField(TEXT("GravityZ"), Num)) Entry.GravityZ = static_cast<float>(Num);
 			if (S->TryGetNumberField(TEXT("DynamicParam3"), Num)) Entry.DynamicParam3 = static_cast<float>(Num);
 			S->TryGetBoolField(TEXT("SubImageBlend"), Entry.bSubImageBlend);
+			S->TryGetBoolField(TEXT("IsRibbon"), Entry.bIsRibbon);
+			if (S->TryGetNumberField(TEXT("RibbonWidth"), Num)) Entry.RibbonWidth = FMath::Max(0.01f, static_cast<float>(Num));
 
 			const TArray<TSharedPtr<FJsonValue>>* Arr = nullptr;
 			if (S->TryGetArrayField(TEXT("OriginOffset"), Arr) && Arr && Arr->Num() >= 3)
@@ -1972,6 +3027,7 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 			ParseFloatCurve(S, TEXT("DynamicParam1Curve"), Entry.DynamicParam1Curve);
 			ParseFloatCurve(S, TEXT("DynamicParam2Curve"), Entry.DynamicParam2Curve);
 			ParseBaked(S, Entry.Baked);
+			ParseVmHlsl(S, Entry.VmHlsl);
 			if (Entry.Baked.bValid)
 			{
 				Entry.SpawnRate = Entry.Baked.SpawnRate;
@@ -2031,6 +3087,9 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 			M->TryGetBoolField(TEXT("LockedAxisEnable"), Entry.bLockedAxisEnable);
 			M->TryGetBoolField(TEXT("HasVm"), Entry.bHasVm);
 			if (M->TryGetNumberField(TEXT("LockedAxisSpace"), IntVal)) Entry.LockedAxisSpace = IntVal;
+			const TArray<TSharedPtr<FJsonValue>>* AxisArr = nullptr;
+			if (M->TryGetArrayField(TEXT("LockedAxis"), AxisArr) && AxisArr && AxisArr->Num() >= 3)
+				Entry.LockedAxis = FVector3f(static_cast<float>((*AxisArr)[0]->AsNumber()), static_cast<float>((*AxisArr)[1]->AsNumber()), static_cast<float>((*AxisArr)[2]->AsNumber()));
 
 			const TArray<TSharedPtr<FJsonValue>>* Arr = nullptr;
 			if (M->TryGetArrayField(TEXT("Scale"), Arr) && Arr && Arr->Num() >= 3)
@@ -2062,6 +3121,7 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 			ParseFloatCurve(M, TEXT("DynamicParam1Curve"), Entry.DynamicParam1Curve);
 			ParseFloatCurve(M, TEXT("DynamicParam2Curve"), Entry.DynamicParam2Curve);
 			ParseBaked(M, Entry.Baked);
+			ParseVmHlsl(M, Entry.VmHlsl);
 			if (Entry.Baked.bValid)
 			{
 				Entry.SpawnRate = Entry.Baked.SpawnRate;
@@ -2143,6 +3203,8 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 			UNiagaraScript* FloatCurveDI = LoadObject<UNiagaraScript>(nullptr, TEXT("/Niagara/DynamicInputs/ValueFromCurve/FloatFromCurve.FloatFromCurve"));
 			UNiagaraScript* ColorCurveDI = LoadObject<UNiagaraScript>(nullptr, TEXT("/Niagara/DynamicInputs/ValueFromCurve/ColorFromCurve.ColorFromCurve"));
 			UNiagaraScript* VectorCurveDI = LoadObject<UNiagaraScript>(nullptr, TEXT("/Niagara/DynamicInputs/ValueFromCurve/VectorFromCurve.VectorFromCurve"));
+			UNiagaraScript* Vector2CurveDI = LoadObject<UNiagaraScript>(nullptr, TEXT("/Niagara/DynamicInputs/ValueFromCurve/Vector2DFromCurve.Vector2DFromCurve"));
+			UNiagaraScript* UniformRangedVecDI = LoadObject<UNiagaraScript>(nullptr, TEXT("/Niagara/DynamicInputs/UniformRange/UniformRangedVector.UniformRangedVector"));
 
 			auto FindExistingModule = [](FVersionedNiagaraEmitterData* EmitterData, const TCHAR* NameContains) -> UNiagaraNodeFunctionCall*
 			{
@@ -2405,6 +3467,8 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 						CurveObj->Curve.Reset();
 						for (const FFloatCurveKey& K : Keys)
 							CurveObj->Curve.AddKey(K.Time, K.Value);
+						if (Keys.Num() == 1)
+							CurveObj->Curve.AddKey(Keys[0].Time + 1.0f, Keys[0].Value);
 						CurveObj->UpdateLUT();
 						CurveObj->PostEditChange();
 					}
@@ -2439,6 +3503,14 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 							CurveObj->GreenCurve.AddKey(K.Time, K.Color.G);
 							CurveObj->BlueCurve.AddKey(K.Time, K.Color.B);
 							CurveObj->AlphaCurve.AddKey(K.Time, K.Color.A);
+						}
+						if (Keys.Num() == 1)
+						{
+							const float T2 = Keys[0].Time + 1.0f;
+							CurveObj->RedCurve.AddKey(T2, Keys[0].Color.R);
+							CurveObj->GreenCurve.AddKey(T2, Keys[0].Color.G);
+							CurveObj->BlueCurve.AddKey(T2, Keys[0].Color.B);
+							CurveObj->AlphaCurve.AddKey(T2, Keys[0].Color.A);
 						}
 						CurveObj->UpdateLUT();
 						CurveObj->PostEditChange();
@@ -2511,9 +3583,51 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 				return true;
 			};
 
-			// Reproduces the cooked VM motion: spawn distribution of the youngest particles + Particles.Velocity driven every frame
-			// by the measured velocity-over-age curve (integrates back to the cooked mean path), color / size / scale over age.
-			// Returns false (caller keeps the old module heuristics) when there is no baked data.
+			auto SetVector2CurveInput = [&](UNiagaraNodeFunctionCall* ModNode, const TCHAR* InputName, const TArray<FVector3f>& Keys) -> bool
+			{
+				if (!ModNode || !Vector2CurveDI || Keys.Num() == 0) return false;
+				const FNiagaraParameterHandle Handle(FName(*ModNode->GetFunctionName()), FName(InputName));
+				UEdGraphPin& OverridePin = FNiagaraStackGraphUtilities::GetOrCreateStackFunctionInputOverridePin(
+					*ModNode, Handle, FNiagaraTypeDefinition::GetVec2Def(), FGuid(), FGuid());
+				UNiagaraNodeFunctionCall* DynNode = nullptr;
+				FNiagaraStackGraphUtilities::SetDynamicInputForFunctionInput(OverridePin, Vector2CurveDI, DynNode);
+				if (!DynNode) return false;
+				BindCurveIndexToNormalizedAge(DynNode);
+				const FNiagaraParameterHandle CurveHandle(FName(*DynNode->GetFunctionName()), FName(TEXT("Vector2Curve")));
+				UEdGraphPin& CurvePin = FNiagaraStackGraphUtilities::GetOrCreateStackFunctionInputOverridePin(
+					*DynNode, CurveHandle, FNiagaraTypeDefinition(UNiagaraDataInterfaceVector2DCurve::StaticClass()), FGuid(), FGuid());
+				UNiagaraDataInterface* OutDI = nullptr;
+				FNiagaraStackGraphUtilities::SetDataInterfaceValueForFunctionInput(CurvePin, UNiagaraDataInterfaceVector2DCurve::StaticClass(), TEXT("Vector2Curve"), OutDI);
+				UNiagaraDataInterfaceVector2DCurve* CurveObj = Cast<UNiagaraDataInterfaceVector2DCurve>(OutDI);
+				if (!CurveObj) return false;
+				CurveObj->XCurve.Reset();
+				CurveObj->YCurve.Reset();
+				for (const FVector3f& K : Keys)
+				{
+					CurveObj->XCurve.AddKey(K.X, K.Y);
+					CurveObj->YCurve.AddKey(K.X, K.Z);
+				}
+				CurveObj->UpdateLUT();
+				CurveObj->PostEditChange();
+				return true;
+			};
+
+			auto SetUniformRangedVec3 = [&](FVersionedNiagaraEmitterData* EmitterData, const FString& UniqueName, ENiagaraScriptUsage Usage, UNiagaraNodeFunctionCall* ModNode, const TCHAR* InputName, const FVector3f& MinV, const FVector3f& MaxV) -> bool
+			{
+				if (!EmitterData || !ModNode || !UniformRangedVecDI) return false;
+				const FNiagaraParameterHandle Handle(FName(*ModNode->GetFunctionName()), FName(InputName));
+				UEdGraphPin& OverridePin = FNiagaraStackGraphUtilities::GetOrCreateStackFunctionInputOverridePin(
+					*ModNode, Handle, FNiagaraTypeDefinition::GetVec3Def(), FGuid(), FGuid());
+				UNiagaraNodeFunctionCall* DynNode = nullptr;
+				FNiagaraStackGraphUtilities::SetDynamicInputForFunctionInput(OverridePin, UniformRangedVecDI, DynNode);
+				if (!DynNode) return false;
+				SetRapidVec3(EmitterData, UniqueName, Usage, DynNode, TEXT("Minimum"), MinV);
+				SetRapidVec3(EmitterData, UniqueName, Usage, DynNode, TEXT("Maximum"), MaxV);
+				return true;
+			};
+
+			// Reproduces the cooked VM motion from real Particles.Velocity / UID-tracked motion without finite-difference spikes
+			// or hardcoded Vortex/Drag overrides.
 			auto ApplyBakedMotion = [&](FVersionedNiagaraEmitterData* EmitterData, const FString& UniqueName, const FBakedMotion& B, bool bIsMesh) -> bool
 			{
 				if (!EmitterData || !B.bValid) return false;
@@ -2521,9 +3635,6 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 				if (!Source || !Source->NodeGraph) return false;
 				UNiagaraNodeOutput* UpdateOut = Source->NodeGraph->FindEquivalentOutputNode(ENiagaraScriptUsage::ParticleUpdateScript, FGuid());
 				if (!UpdateOut) return false;
-
-				// Baked data is in system local space (that is how UExplorer simulates and draws it)
-				EmitterData->bLocalSpace = true;
 
 				// 1) Spawn distribution
 				if (UNiagaraNodeFunctionCall* ShapeMod = AddNiagaraModule(EmitterData, ENiagaraScriptUsage::ParticleSpawnScript, TEXT("/Niagara/Modules/Spawn/Location/V2/ShapeLocation.ShapeLocation")))
@@ -2549,16 +3660,130 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 					SetRapidVec3(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleSpawnScript, ShapeMod, TEXT("Offset"), B.SpawnCenter);
 				}
 
-				// 2) Particles.Velocity = VelocityCurve(NormalizedAge) every frame, then integrate
-				TArray<FNiagaraVariable> Vars;
-				Vars.Add(FNiagaraVariable(FNiagaraTypeDefinition::GetVec3Def(), FName(TEXT("Particles.Velocity"))));
-				TArray<FString> Defaults;
-				Defaults.Add(FString());
-				UNiagaraNodeAssignment* Assign = FNiagaraStackGraphUtilities::AddParameterModuleToStack(Vars, *UpdateOut, INDEX_NONE, Defaults);
-				const bool bVelOk = Assign && SetVectorCurveXYZ(Assign, FName(TEXT("Particles.Velocity")), B.VelocityKeys);
-				AddNiagaraModule(EmitterData, ENiagaraScriptUsage::ParticleUpdateScript, TEXT("/Niagara/Modules/Solvers/SolveForcesAndVelocity.SolveForcesAndVelocity"));
+				// 2) Velocity & fitted forces by classified MotionMode
+				const FString Mode = B.MotionMode.IsEmpty()
+					? (B.Model.Equals(TEXT("Cylindrical"), ESearchCase::IgnoreCase) ? TEXT("Vortex") : TEXT("BulkPath"))
+					: B.MotionMode;
+				const float EffRadius = FMath::Max(B.AvgRadius, B.SpawnRadius);
+				bool bNeedsSolver = false;
+				bool bVelOk = false;
 
-				// 3) Color / size over age
+				auto ApplyFittedForces = [&]()
+				{
+					if (B.Drag > 0.05f)
+					{
+						if (UNiagaraNodeFunctionCall* DragMod = AddNiagaraModule(EmitterData, ENiagaraScriptUsage::ParticleUpdateScript, TEXT("/Niagara/Modules/Update/Forces/Drag.Drag")))
+							SetRapidFloat(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleUpdateScript, DragMod, TEXT("Drag"), B.Drag);
+						bNeedsSolver = true;
+					}
+					if (FMath::Abs(B.GravityZ) > 20.0f)
+					{
+						if (UNiagaraNodeFunctionCall* GravMod = AddNiagaraModule(EmitterData, ENiagaraScriptUsage::ParticleUpdateScript, TEXT("/Niagara/Modules/Update/Forces/GravityForce.GravityForce")))
+							SetRapidVec3(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleUpdateScript, GravMod, TEXT("Gravity"), FVector3f(0.0f, 0.0f, B.GravityZ));
+						bNeedsSolver = true;
+					}
+					if (B.NoiseStrength > 30.0f)
+					{
+						if (UNiagaraNodeFunctionCall* CurlMod = AddNiagaraModule(EmitterData, ENiagaraScriptUsage::ParticleUpdateScript, TEXT("/Niagara/Modules/Update/Forces/V2/CurlNoiseForce.CurlNoiseForce")))
+							SetRapidFloat(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleUpdateScript, CurlMod, TEXT("Noise Strength"), FMath::Min(B.NoiseStrength, 3000.0f));
+						bNeedsSolver = true;
+					}
+				};
+
+				if (Mode.Equals(TEXT("Static"), ESearchCase::IgnoreCase))
+				{
+					bVelOk = true;
+				}
+				else if (Mode.Equals(TEXT("Vortex"), ESearchCase::IgnoreCase))
+				{
+					if (FMath::Abs(B.InitialVelMean.Z) > 5.0f)
+					{
+						if (UNiagaraNodeFunctionCall* VelMod = AddNiagaraModule(EmitterData, ENiagaraScriptUsage::ParticleSpawnScript, TEXT("/Niagara/Modules/Spawn/Velocity/AddVelocity.AddVelocity")))
+							SetRapidVec3(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleSpawnScript, VelMod, TEXT("Velocity"), FVector3f(0.0f, 0.0f, B.InitialVelMean.Z));
+					}
+					if (FMath::Abs(B.RadialSpeed) > 10.0f && !B.RadialMode.Equals(TEXT("None"), ESearchCase::IgnoreCase))
+					{
+						if (UNiagaraNodeFunctionCall* RadMod = AddNiagaraModule(EmitterData, ENiagaraScriptUsage::ParticleSpawnScript, TEXT("/Niagara/Modules/Spawn/Velocity/AddVelocityFromPoint.AddVelocityFromPoint")))
+						{
+							SetRapidFloat(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleSpawnScript, RadMod, TEXT("Velocity Strength"), B.RadialSpeed);
+							SetRapidVec3(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleSpawnScript, RadMod, TEXT("Origin Offset"), B.Center);
+						}
+					}
+					const float TanAmt = (FMath::Abs(B.TangentialSpeed) > 5.0f) ? B.TangentialSpeed : (B.OrbitRadPerSec * EffRadius);
+					if (UNiagaraNodeFunctionCall* VortexVel = AddNiagaraModule(EmitterData, ENiagaraScriptUsage::ParticleUpdateScript, TEXT("/Niagara/Modules/Update/Velocity/VortexVelocity.VortexVelocity")))
+					{
+						// VortexVelocity adds (tangent * VelocityAmount * DeltaTime) to Particles.Initial.Velocity; set Delta Time = 1.0 so Velocity Amount is directly cm/s.
+						SetRapidFloat(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleUpdateScript, VortexVel, TEXT("Velocity Amount"), TanAmt);
+						SetRapidFloat(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleUpdateScript, VortexVel, TEXT("Delta Time"), 1.0f);
+						SetRapidVec3(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleUpdateScript, VortexVel, TEXT("Vortex Axis"), FVector3f(0.0f, 0.0f, 1.0f));
+						SetRapidVec3(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleUpdateScript, VortexVel, TEXT("Vortex Origin"), B.Center);
+						bVelOk = true;
+						bNeedsSolver = true;
+					}
+					else if (UNiagaraNodeFunctionCall* VortexMod = AddNiagaraModule(EmitterData, ENiagaraScriptUsage::ParticleUpdateScript, TEXT("/Niagara/Modules/Update/Forces/VortexForce.VortexForce")))
+					{
+						SetRapidFloat(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleUpdateScript, VortexMod, TEXT("Vortex Force Amount"), TanAmt * 2.0f);
+						SetRapidVec3(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleUpdateScript, VortexMod, TEXT("Vortex Axis"), FVector3f(0.0f, 0.0f, 1.0f));
+						SetRapidVec3(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleUpdateScript, VortexMod, TEXT("Vortex Origin"), B.Center);
+						bVelOk = true;
+						bNeedsSolver = true;
+					}
+					ApplyFittedForces();
+				}
+				else if (Mode.Equals(TEXT("Radial"), ESearchCase::IgnoreCase))
+				{
+					if (UNiagaraNodeFunctionCall* RadMod = AddNiagaraModule(EmitterData, ENiagaraScriptUsage::ParticleSpawnScript, TEXT("/Niagara/Modules/Spawn/Velocity/AddVelocityFromPoint.AddVelocityFromPoint")))
+					{
+						SetRapidFloat(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleSpawnScript, RadMod, TEXT("Velocity Strength"), B.RadialSpeed);
+						SetRapidVec3(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleSpawnScript, RadMod, TEXT("Origin Offset"), B.SpawnCenter);
+						bVelOk = true;
+						bNeedsSolver = true;
+					}
+					const FVector3f BulkSeed = B.RadialMode.Equals(TEXT("XY"), ESearchCase::IgnoreCase)
+						? B.InitialVelMean
+						: FVector3f::ZeroVector;
+					if (BulkSeed.Size() > 10.0f)
+					{
+						if (UNiagaraNodeFunctionCall* VelMod = AddNiagaraModule(EmitterData, ENiagaraScriptUsage::ParticleSpawnScript, TEXT("/Niagara/Modules/Spawn/Velocity/AddVelocity.AddVelocity")))
+							SetRapidVec3(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleSpawnScript, VelMod, TEXT("Velocity"), BulkSeed);
+						bNeedsSolver = true;
+					}
+					ApplyFittedForces();
+				}
+				else if (Mode.Equals(TEXT("Ballistic"), ESearchCase::IgnoreCase))
+				{
+					if (UNiagaraNodeFunctionCall* VelMod = AddNiagaraModule(EmitterData, ENiagaraScriptUsage::ParticleSpawnScript, TEXT("/Niagara/Modules/Spawn/Velocity/AddVelocity.AddVelocity")))
+					{
+						if (B.InitialVelSpread.SizeSquared() > 100.0f &&
+							SetUniformRangedVec3(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleSpawnScript, VelMod, TEXT("Velocity"),
+								B.InitialVelMean - B.InitialVelSpread, B.InitialVelMean + B.InitialVelSpread))
+						{
+							bVelOk = true;
+						}
+						else
+						{
+							SetRapidVec3(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleSpawnScript, VelMod, TEXT("Velocity"), B.InitialVelMean);
+							bVelOk = true;
+						}
+						bNeedsSolver = true;
+					}
+					ApplyFittedForces();
+				}
+				else // BulkPath
+				{
+					TArray<FNiagaraVariable> Vars;
+					Vars.Add(FNiagaraVariable(FNiagaraTypeDefinition::GetVec3Def(), FName(TEXT("Particles.Velocity"))));
+					TArray<FString> Defaults;
+					Defaults.Add(FString());
+					UNiagaraNodeAssignment* Assign = FNiagaraStackGraphUtilities::AddParameterModuleToStack(Vars, *UpdateOut, INDEX_NONE, Defaults);
+					bVelOk = Assign && SetVectorCurveXYZ(Assign, FName(TEXT("Particles.Velocity")), B.VelocityKeys);
+					bNeedsSolver = true;
+				}
+
+				if (bNeedsSolver)
+					AddNiagaraModule(EmitterData, ENiagaraScriptUsage::ParticleUpdateScript, TEXT("/Niagara/Modules/Solvers/SolveForcesAndVelocity.SolveForcesAndVelocity"));
+
+				// 3) Color / size / scale over age
 				if (B.ColorKeys.Num() > 0)
 				{
 					if (UNiagaraNodeFunctionCall* ColorMod = AddNiagaraModule(EmitterData, ENiagaraScriptUsage::ParticleUpdateScript, TEXT("/Niagara/Modules/Update/Color/Color.Color")))
@@ -2569,14 +3794,32 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 					if (UNiagaraNodeFunctionCall* ScaleMeshMod = AddNiagaraModule(EmitterData, ENiagaraScriptUsage::ParticleUpdateScript, TEXT("/Niagara/Modules/Update/Size/ScaleMeshSize.ScaleMeshSize")))
 						SetVectorCurveXYZ(ScaleMeshMod, FName(TEXT("Scale Factor")), B.ScaleKeys);
 				}
-				if (!bIsMesh && B.SizeKeys.Num() > 0)
+				if (!bIsMesh && (B.SizeKeysXY.Num() > 0 || B.SizeKeys.Num() > 0))
 				{
 					if (UNiagaraNodeFunctionCall* ScaleSizeMod = AddNiagaraModule(EmitterData, ENiagaraScriptUsage::ParticleUpdateScript, TEXT("/Niagara/Modules/Update/Size/ScaleSpriteSize.ScaleSpriteSize")))
 					{
-						SetStaticSwitchEnum(ScaleSizeMod, TEXT("Scale Sprite Size Mode"), TEXT("Uniform"));
-						SetFloatCurveInput(ScaleSizeMod, TEXT("Uniform Scale Factor"), B.SizeKeys);
+						bool bAspectVaries = false;
+						for (const FVector3f& K : B.SizeKeysXY)
+							if (FMath::Abs(K.Y - K.Z) > 0.05f) { bAspectVaries = true; break; }
+						if (bAspectVaries && B.SizeKeysXY.Num() > 0 && Vector2CurveDI)
+						{
+							// Non-Uniform (NewEnumerator2) binds Vector2D dynamic input to "Scale Factor" (not "Non-Uniform Curve Sprite Scale").
+							SetStaticSwitchEnum(ScaleSizeMod, TEXT("Scale Sprite Size Mode"), TEXT("Non-Uniform"));
+							if (!SetVector2CurveInput(ScaleSizeMod, TEXT("Scale Factor"), B.SizeKeysXY) && B.SizeKeys.Num() > 0)
+							{
+								SetStaticSwitchEnum(ScaleSizeMod, TEXT("Scale Sprite Size Mode"), TEXT("Uniform"));
+								SetFloatCurveInput(ScaleSizeMod, TEXT("Uniform Scale Factor"), B.SizeKeys);
+							}
+						}
+						else if (B.SizeKeys.Num() > 0)
+						{
+							SetStaticSwitchEnum(ScaleSizeMod, TEXT("Scale Sprite Size Mode"), TEXT("Uniform"));
+							SetFloatCurveInput(ScaleSizeMod, TEXT("Uniform Scale Factor"), B.SizeKeys);
+						}
 					}
 				}
+
+				// 4) Orientation & spin
 				if (bIsMesh && B.bHasOrientation)
 				{
 					if (UNiagaraNodeFunctionCall* InitOrient = AddNiagaraModule(EmitterData, ENiagaraScriptUsage::ParticleSpawnScript, TEXT("/Niagara/Modules/Spawn/Orientation/V3/InitialMeshOrientation.InitialMeshOrientation")))
@@ -2585,11 +3828,438 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 						SetRapidQuat(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleSpawnScript, InitOrient, TEXT("Orientation Quaternion"), B.Orientation);
 					}
 				}
-				UE_LOG(LogUExplorerImporter, Log, TEXT("[UExplorerBridge] Baked motion '%s' model=%s spawn=%s life=%.3f rate=%.3f velocityCurve=%d"),
-					*UniqueName, *B.Model, *B.SpawnShape, B.Lifetime, B.SpawnRate, bVelOk ? 1 : 0);
+				if (bIsMesh && B.AngularVelocityDeg.SizeSquared() > 1.0f)
+				{
+					if (UNiagaraNodeFunctionCall* UpdOrient = AddNiagaraModule(EmitterData, ENiagaraScriptUsage::ParticleUpdateScript, TEXT("/Niagara/Modules/Update/Orientation/V3/UpdateMeshOrientation.UpdateMeshOrientation")))
+					{
+						// UpdateMeshOrientation's ApplyRotationVector multiplies RotationVector * RotationRate * DeltaTime * TWO_PI (rev/s).
+						// Rotation Rate is a float multiplier (default 1.0) and Rotation Vector is the Vector3f axis/speed in rotations/sec.
+						SetStaticSwitchEnum(UpdOrient, TEXT("Orientation Method"), TEXT("Rotation Rate"));
+						SetRapidFloat(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleUpdateScript, UpdOrient, TEXT("Rotation Rate"), 1.0f);
+						SetRapidVec3(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleUpdateScript, UpdOrient, TEXT("Rotation Vector"), B.AngularVelocityDeg / 360.0f);
+					}
+				}
+				if (!bIsMesh && FMath::Abs(B.SpriteRotationRateDeg) > 1.0f)
+				{
+					if (UNiagaraNodeFunctionCall* SprRot = AddNiagaraModule(EmitterData, ENiagaraScriptUsage::ParticleUpdateScript, TEXT("/Niagara/Modules/Update/Orientation/SpriteRotationRate.SpriteRotationRate")))
+						SetRapidFloat(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleUpdateScript, SprRot, TEXT("Rotation Rate"), B.SpriteRotationRateDeg);
+				}
+
+				UE_LOG(LogUExplorerImporter, Log, TEXT("[UExplorerBridge] Baked motion '%s' mode=%s radMode=%s radV=%.1f tanV=%.1f drag=%.2f gZ=%.1f burst=%d(%d) life=%.3f velOk=%d"),
+					*UniqueName, *Mode, *B.RadialMode, B.RadialSpeed, B.TangentialSpeed, B.Drag, B.GravityZ, B.bIsBurst ? 1 : 0, B.BurstCount, B.Lifetime, bVelOk ? 1 : 0);
 				return true;
 			};
 
+			const bool bUseVmHlslMode = CVarUExplorerNiagaraMode.GetValueOnAnyThread().Equals(TEXT("vmhlsl"), ESearchCase::IgnoreCase);
+
+			auto ApplyVmHlslStage = [&](FVersionedNiagaraEmitterData* EmitterData, ENiagaraScriptUsage StageUsage, const FVmHlslScript& S, bool bAfterParticleState) -> bool
+			{
+				if (!EmitterData || !S.bValid || S.Hlsl.IsEmpty() || S.Outputs.Num() == 0) return false;
+				UNiagaraScriptSource* Source = Cast<UNiagaraScriptSource>(EmitterData->GraphSource);
+				if (!Source || !Source->NodeGraph) return false;
+				UNiagaraNodeOutput* StageOut = Source->NodeGraph->FindEquivalentOutputNode(StageUsage, FGuid());
+				if (!StageOut) return false;
+
+				auto SplitAttrComp = [](const FString& AttrName, FString& OutBase, FString& OutComp)
+				{
+					int32 DotIdx = INDEX_NONE;
+					if (AttrName.FindLastChar(TEXT('.'), DotIdx) && DotIdx + 2 == AttrName.Len())
+					{
+						const TCHAR C = AttrName[DotIdx + 1];
+						if (C == TEXT('x') || C == TEXT('y') || C == TEXT('z') || C == TEXT('w'))
+						{
+							OutBase = AttrName.Left(DotIdx);
+							OutComp = AttrName.Mid(DotIdx + 1);
+							return;
+						}
+					}
+					OutBase = AttrName;
+					OutComp.Reset();
+				};
+
+				auto ResolveVarType = [](const FString& BaseAttr, int32 MaxCompIdx, bool bHasComp, bool bIsInt) -> FNiagaraTypeDefinition
+				{
+					FString Inner = BaseAttr;
+					if (Inner.StartsWith(TEXT("Initial."), ESearchCase::IgnoreCase))
+						Inner = Inner.Mid(8);
+					if (Inner.Equals(TEXT("Position"), ESearchCase::IgnoreCase)) return FNiagaraTypeDefinition::GetPositionDef();
+					if (Inner.Equals(TEXT("Color"), ESearchCase::IgnoreCase)) return FNiagaraTypeDefinition::GetColorDef();
+					if (Inner.Equals(TEXT("MeshOrientation"), ESearchCase::IgnoreCase)) return FNiagaraTypeDefinition::GetQuatDef();
+					if (Inner.Equals(TEXT("DynamicMaterialParameter"), ESearchCase::IgnoreCase)) return FNiagaraTypeDefinition::GetVec4Def();
+					if (Inner.Equals(TEXT("Velocity"), ESearchCase::IgnoreCase) || Inner.Equals(TEXT("Scale"), ESearchCase::IgnoreCase)) return FNiagaraTypeDefinition::GetVec3Def();
+					if (Inner.Equals(TEXT("SpriteSize"), ESearchCase::IgnoreCase)) return FNiagaraTypeDefinition::GetVec2Def();
+					if (Inner.Equals(TEXT("ID"), ESearchCase::IgnoreCase)) return FNiagaraTypeDefinition::GetIDDef();
+					if (Inner.Equals(TEXT("UniqueID"), ESearchCase::IgnoreCase) || Inner.Equals(TEXT("MeshIndex"), ESearchCase::IgnoreCase)) return FNiagaraTypeDefinition::GetIntDef();
+					if (Inner.Equals(TEXT("Age"), ESearchCase::IgnoreCase) || Inner.Equals(TEXT("Lifetime"), ESearchCase::IgnoreCase) ||
+						Inner.Equals(TEXT("NormalizedAge"), ESearchCase::IgnoreCase) || Inner.Equals(TEXT("Mass"), ESearchCase::IgnoreCase) ||
+						Inner.Equals(TEXT("MaterialRandom"), ESearchCase::IgnoreCase) || Inner.Equals(TEXT("DistanceTraveled"), ESearchCase::IgnoreCase) ||
+						Inner.Equals(TEXT("RibbonUVDistance"), ESearchCase::IgnoreCase) || Inner.Equals(TEXT("SpriteRotation"), ESearchCase::IgnoreCase) ||
+						Inner.Equals(TEXT("RibbonWidth"), ESearchCase::IgnoreCase))
+						return FNiagaraTypeDefinition::GetFloatDef();
+					if (bIsInt) return bHasComp && MaxCompIdx >= 1 ? FNiagaraTypeDefinition::GetIDDef() : FNiagaraTypeDefinition::GetIntDef();
+					if (!bHasComp) return FNiagaraTypeDefinition::GetFloatDef();
+					if (MaxCompIdx <= 1) return FNiagaraTypeDefinition::GetVec2Def();
+					if (MaxCompIdx == 2) return FNiagaraTypeDefinition::GetVec3Def();
+					return FNiagaraTypeDefinition::GetVec4Def();
+				};
+
+				auto CompToIdx = [](const FString& Comp) -> int32
+				{
+					if (Comp == TEXT("x")) return 0;
+					if (Comp == TEXT("y")) return 1;
+					if (Comp == TEXT("z")) return 2;
+					if (Comp == TEXT("w")) return 3;
+					return 0;
+				};
+
+				auto CompAccessor = [](const FNiagaraTypeDefinition& TypeDef, const FString& Comp) -> FString
+				{
+					if (Comp.IsEmpty()) return FString();
+					if (TypeDef == FNiagaraTypeDefinition::GetIDDef())
+						return Comp == TEXT("y") ? TEXT(".AcquireTag") : TEXT(".Index");
+					return TEXT(".") + Comp;
+				};
+
+				auto ShouldSkipAttr = [](const FString& BaseAttr, bool bIsWrite) -> bool
+				{
+					if (BaseAttr.StartsWith(TEXT("Presolve."), ESearchCase::IgnoreCase) || BaseAttr.StartsWith(TEXT("Previous."), ESearchCase::IgnoreCase))
+						return true;
+					if (bIsWrite && (BaseAttr.Equals(TEXT("UniqueID"), ESearchCase::IgnoreCase) || BaseAttr.Equals(TEXT("ID"), ESearchCase::IgnoreCase)))
+						return true;
+					if (BaseAttr.Len() >= 2 && (BaseAttr[0] == TEXT('f') || BaseAttr[0] == TEXT('i')) && BaseAttr.Mid(1).IsNumeric())
+						return true;
+					return false;
+				};
+
+				auto MakeSafeIdent = [](const FString& Prefix, const FString& BaseAttr) -> FName
+				{
+					FString Safe = BaseAttr;
+					Safe.ReplaceInline(TEXT("."), TEXT("_"));
+					Safe.ReplaceInline(TEXT(" "), TEXT("_"));
+					return FName(*(Prefix + Safe));
+				};
+
+				struct FAttrGroup
+				{
+					FString BaseAttr;
+					FNiagaraTypeDefinition TypeDef;
+					bool bHasComp = false;
+					int32 MaxCompIdx = 0;
+					bool bIsInt = false;
+					TArray<FVmHlslPin> Pins;
+				};
+
+				auto BuildGroups = [&](const TArray<FVmHlslPin>& Pins, bool bIsWrite, TMap<FString, FAttrGroup>& OutGroups, TArray<FString>& OutOrder)
+				{
+					for (const FVmHlslPin& P : Pins)
+					{
+						FString Base, Comp;
+						SplitAttrComp(P.AttrName, Base, Comp);
+						if (ShouldSkipAttr(Base, bIsWrite)) continue;
+						const bool bIsInt = P.NiagaraType.Equals(TEXT("int"), ESearchCase::IgnoreCase);
+						FAttrGroup* G = OutGroups.Find(Base);
+						if (!G)
+						{
+							G = &OutGroups.Add(Base);
+							G->BaseAttr = Base;
+							G->bIsInt = bIsInt;
+							OutOrder.Add(Base);
+						}
+						if (!Comp.IsEmpty())
+						{
+							G->bHasComp = true;
+							G->MaxCompIdx = FMath::Max(G->MaxCompIdx, CompToIdx(Comp));
+						}
+						G->Pins.Add(P);
+					}
+					for (auto& Pair : OutGroups)
+						Pair.Value.TypeDef = ResolveVarType(Pair.Value.BaseAttr, Pair.Value.MaxCompIdx, Pair.Value.bHasComp, Pair.Value.bIsInt);
+				};
+
+				TMap<FString, FAttrGroup> InGroups, OutGroups;
+				TArray<FString> InOrder, OutOrder;
+				BuildGroups(S.Inputs, false, InGroups, InOrder);
+				BuildGroups(S.Outputs, true, OutGroups, OutOrder);
+				if (OutOrder.Num() == 0) return false;
+				if (InGroups.Contains(TEXT("ID")))
+					EmitterData->bRequiresPersistentIDs = true;
+
+				// Ensure partially written vectors/colors/quats are also read so untouched lanes are preserved.
+				for (const FString& Key : OutOrder)
+				{
+					const FAttrGroup& OG = OutGroups[Key];
+					int32 ExpectedCount = 1;
+					if (OG.TypeDef == FNiagaraTypeDefinition::GetVec2Def() || OG.TypeDef == FNiagaraTypeDefinition::GetIDDef()) ExpectedCount = 2;
+					else if (OG.TypeDef == FNiagaraTypeDefinition::GetVec3Def() || OG.TypeDef == FNiagaraTypeDefinition::GetPositionDef()) ExpectedCount = 3;
+					else if (OG.TypeDef == FNiagaraTypeDefinition::GetVec4Def() || OG.TypeDef == FNiagaraTypeDefinition::GetColorDef() || OG.TypeDef == FNiagaraTypeDefinition::GetQuatDef()) ExpectedCount = 4;
+					if (OG.Pins.Num() < ExpectedCount && !InGroups.Contains(Key))
+					{
+						FAttrGroup ReadG;
+						ReadG.BaseAttr = OG.BaseAttr;
+						ReadG.TypeDef = OG.TypeDef;
+						ReadG.bHasComp = OG.bHasComp;
+						ReadG.MaxCompIdx = OG.MaxCompIdx;
+						ReadG.bIsInt = OG.bIsInt;
+						InGroups.Add(Key, MoveTemp(ReadG));
+						InOrder.Add(Key);
+					}
+				}
+
+				FString BodyHlsl = S.Hlsl;
+				const bool bUsesExecIndex = BodyHlsl.Contains(TEXT("ExecIndex()"));
+				if (bUsesExecIndex)
+					BodyHlsl.ReplaceInline(TEXT("ExecIndex()"), TEXT("VM_ExecIndex"), ESearchCase::CaseSensitive);
+
+				// Build wrapped HLSL function body matching ProcessCustomHlsl's In_/Out_ renaming rules.
+				FString Wrapped;
+				Wrapped += TEXT("float In_DeltaTime = VM_DeltaTime;\n");
+				Wrapped += TEXT("float In_Time = VM_Time;\n");
+				Wrapped += TEXT("int in_uid = VM_UID;\n");
+
+				for (const FVmHlslPin& P : S.Inputs)
+					Wrapped += FString::Printf(TEXT("%s %s = %s;\n"), P.NiagaraType.Equals(TEXT("int"), ESearchCase::IgnoreCase) ? TEXT("int") : TEXT("float"), *P.Name, P.NiagaraType.Equals(TEXT("int"), ESearchCase::IgnoreCase) ? TEXT("0") : TEXT("0.0f"));
+				for (const FVmHlslPin& P : S.Outputs)
+					Wrapped += FString::Printf(TEXT("%s %s = %s;\n"), P.NiagaraType.Equals(TEXT("int"), ESearchCase::IgnoreCase) ? TEXT("int") : TEXT("float"), *P.Name, P.NiagaraType.Equals(TEXT("int"), ESearchCase::IgnoreCase) ? TEXT("0") : TEXT("0.0f"));
+
+				for (const FString& Key : InOrder)
+				{
+					const FAttrGroup& G = InGroups[Key];
+					const FString PinStr = MakeSafeIdent(TEXT("VM_In_"), G.BaseAttr).ToString();
+					for (const FVmHlslPin& P : G.Pins)
+					{
+						FString Base, Comp;
+						SplitAttrComp(P.AttrName, Base, Comp);
+						if (bAfterParticleState && G.BaseAttr.Equals(TEXT("Age"), ESearchCase::IgnoreCase) && Comp.IsEmpty())
+							Wrapped += FString::Printf(TEXT("%s = max(0.0f, %s - VM_DeltaTime);\n"), *P.Name, *PinStr);
+						else
+							Wrapped += FString::Printf(TEXT("%s = %s%s;\n"), *P.Name, *PinStr, *CompAccessor(G.TypeDef, Comp));
+					}
+				}
+
+				Wrapped += BodyHlsl;
+				Wrapped += TEXT("\n");
+
+				for (const FString& Key : OutOrder)
+				{
+					const FAttrGroup& G = OutGroups[Key];
+					const FString OutPinStr = MakeSafeIdent(TEXT("VM_Out_"), G.BaseAttr).ToString();
+					if (InGroups.Contains(Key))
+						Wrapped += FString::Printf(TEXT("%s = %s;\n"), *OutPinStr, *MakeSafeIdent(TEXT("VM_In_"), G.BaseAttr).ToString());
+					else if (G.TypeDef == FNiagaraTypeDefinition::GetVec2Def())
+						Wrapped += FString::Printf(TEXT("%s = float2(0.0f, 0.0f);\n"), *OutPinStr);
+					else if (G.TypeDef == FNiagaraTypeDefinition::GetVec3Def() || G.TypeDef == FNiagaraTypeDefinition::GetPositionDef())
+						Wrapped += FString::Printf(TEXT("%s = float3(0.0f, 0.0f, 0.0f);\n"), *OutPinStr);
+					else if (G.TypeDef == FNiagaraTypeDefinition::GetVec4Def() || G.TypeDef == FNiagaraTypeDefinition::GetColorDef() || G.TypeDef == FNiagaraTypeDefinition::GetQuatDef())
+						Wrapped += FString::Printf(TEXT("%s = float4(0.0f, 0.0f, 0.0f, 1.0f);\n"), *OutPinStr);
+					else if (G.TypeDef == FNiagaraTypeDefinition::GetIntDef())
+						Wrapped += FString::Printf(TEXT("%s = 0;\n"), *OutPinStr);
+					else
+						Wrapped += FString::Printf(TEXT("%s = 0.0f;\n"), *OutPinStr);
+
+					for (const FVmHlslPin& P : G.Pins)
+					{
+						FString Base, Comp;
+						SplitAttrComp(P.AttrName, Base, Comp);
+						Wrapped += FString::Printf(TEXT("%s%s = %s;\n"), *OutPinStr, *CompAccessor(G.TypeDef, Comp), *P.Name);
+					}
+				}
+
+				TArray<FNiagaraVariable> OutVars;
+				TArray<FString> Defaults;
+				OutVars.Reserve(OutOrder.Num());
+				Defaults.Reserve(OutOrder.Num());
+				for (const FString& Key : OutOrder)
+				{
+					const FAttrGroup& G = OutGroups[Key];
+					OutVars.Add(FNiagaraVariable(G.TypeDef, FName(*(TEXT("Particles.") + G.BaseAttr))));
+					Defaults.Add(FString());
+				}
+
+				UNiagaraNodeAssignment* Assign = FNiagaraStackGraphUtilities::AddParameterModuleToStack(OutVars, *StageOut, INDEX_NONE, Defaults);
+				if (!Assign) return false;
+				UNiagaraGraph* FuncGraph = Assign->GetCalledGraph();
+				if (!FuncGraph) return false;
+
+				UNiagaraNode* GetNode = nullptr;
+				UNiagaraNode* SetNode = nullptr;
+				for (UEdGraphNode* N : FuncGraph->Nodes)
+				{
+					if (!N) continue;
+					const FString ClsName = N->GetClass()->GetName();
+					if (!GetNode && ClsName == TEXT("NiagaraNodeParameterMapGet")) GetNode = Cast<UNiagaraNode>(N);
+					else if (!SetNode && ClsName == TEXT("NiagaraNodeParameterMapSet")) SetNode = Cast<UNiagaraNode>(N);
+				}
+				FStrProperty* CustomHlslProp = FindFProperty<FStrProperty>(UNiagaraNodeCustomHlsl::StaticClass(), TEXT("CustomHlsl"));
+				if (!GetNode || !SetNode || !CustomHlslProp) return false;
+
+				FGraphNodeCreator<UNiagaraNodeCustomHlsl> Creator(*FuncGraph);
+				UNiagaraNodeCustomHlsl* CustomNode = Creator.CreateNode();
+				Creator.Finalize();
+				if (!CustomNode) return false;
+
+				CustomNode->ScriptUsage = ENiagaraScriptUsage::Function;
+				CustomNode->Signature.Name = FName(*(TEXT("UExVmHlsl_") + S.Stage));
+				CustomNode->Signature.Inputs.Empty();
+				CustomNode->Signature.Outputs.Empty();
+				CustomNode->Signature.bSupportsCPU = true;
+				CustomNode->Signature.bSupportsGPU = true;
+				CustomNode->Signature.bRequiresContext = false;
+				CustomNode->Signature.bMemberFunction = false;
+				CustomHlslProp->SetPropertyValue_InContainer(CustomNode, Wrapped);
+
+				// Remove default Add pins allocated by AllocateDefaultPins() so typed pins occupy indices 0..N-1 matching Signature.Inputs/Outputs.
+				TArray<UEdGraphPin*> InitialPins = CustomNode->Pins;
+				for (UEdGraphPin* OldPin : InitialPins)
+				{
+					CustomNode->RemovePin(OldPin);
+				}
+
+				const UEdGraphSchema_Niagara* Schema = GetDefault<UEdGraphSchema_Niagara>();
+
+				auto IsDynamicAddPin = [](const UEdGraphPin* P) -> bool
+				{
+					return P && P->PinType.PinCategory == UEdGraphSchema_Niagara::PinCategoryMisc && P->PinType.PinSubCategory == FName(TEXT("DynamicAddPin"));
+				};
+
+				auto ConnectGetInput = [&](const FNiagaraVariable& ParamVar, const FName& PinName) -> bool
+				{
+					UEdGraphPin* InPin = CustomNode->CreatePin(EGPD_Input, Schema->TypeDefinitionToPinType(ParamVar.GetType()), PinName);
+					if (!InPin) return false;
+					if (!InPin->PersistentGuid.IsValid()) InPin->PersistentGuid = FGuid::NewGuid();
+					CustomNode->Signature.Inputs.Add(FNiagaraVariable(ParamVar.GetType(), PinName));
+
+					UEdGraphPin* ExistingOut = nullptr;
+					for (UEdGraphPin* P : GetNode->Pins)
+					{
+						if (P && P->Direction == EGPD_Output && !IsDynamicAddPin(P) && P->PinName == ParamVar.GetName())
+						{
+							ExistingOut = P;
+							break;
+						}
+					}
+					if (ExistingOut)
+					{
+						ExistingOut->MakeLinkTo(InPin);
+						return true;
+					}
+
+					UEdGraphPin* AddPin = nullptr;
+					for (UEdGraphPin* P : GetNode->Pins)
+					{
+						if (P && P->Direction == EGPD_Output && IsDynamicAddPin(P))
+						{
+							AddPin = P;
+							break;
+						}
+					}
+					if (!AddPin) return false;
+					AddPin->MakeLinkTo(InPin);
+					GetNode->PinConnectionListChanged(AddPin);
+					AddPin->PinName = ParamVar.GetName();
+					AddPin->PinFriendlyName = FText::FromName(ParamVar.GetName());
+					return true;
+				};
+
+				if (!ConnectGetInput(FNiagaraVariable(FNiagaraTypeDefinition::GetFloatDef(), FName(TEXT("Engine.DeltaTime"))), FName(TEXT("VM_DeltaTime")))) return false;
+				if (!ConnectGetInput(FNiagaraVariable(FNiagaraTypeDefinition::GetFloatDef(), FName(TEXT("Engine.Time"))), FName(TEXT("VM_Time")))) return false;
+				if (!ConnectGetInput(FNiagaraVariable(FNiagaraTypeDefinition::GetIntDef(), FName(TEXT("Particles.UniqueID"))), FName(TEXT("VM_UID")))) return false;
+				if (bUsesExecIndex && !ConnectGetInput(FNiagaraVariable(FNiagaraTypeDefinition::GetIntDef(), FName(TEXT("Engine.ExecIndex"))), FName(TEXT("VM_ExecIndex")))) return false;
+
+				for (const FString& Key : InOrder)
+				{
+					const FAttrGroup& G = InGroups[Key];
+					const FNiagaraVariable ParamVar(G.TypeDef, FName(*(TEXT("Particles.") + G.BaseAttr)));
+					if (!ConnectGetInput(ParamVar, MakeSafeIdent(TEXT("VM_In_"), G.BaseAttr)))
+						return false;
+				}
+
+				for (int32 i = 0; i < OutOrder.Num(); ++i)
+				{
+					const FAttrGroup& G = OutGroups[OutOrder[i]];
+					const FName OutPinName = MakeSafeIdent(TEXT("VM_Out_"), G.BaseAttr);
+					UEdGraphPin* OutPin = CustomNode->CreatePin(EGPD_Output, Schema->TypeDefinitionToPinType(G.TypeDef), OutPinName);
+					if (!OutPin) return false;
+					if (!OutPin->PersistentGuid.IsValid()) OutPin->PersistentGuid = FGuid::NewGuid();
+					CustomNode->Signature.Outputs.Add(FNiagaraVariable(G.TypeDef, OutPinName));
+
+					UEdGraphPin* SetPin = nullptr;
+					const FName TargetName = OutVars[i].GetName();
+					for (UEdGraphPin* P : SetNode->Pins)
+					{
+						if (P && P->Direction == EGPD_Input && P->PinName == TargetName)
+						{
+							SetPin = P;
+							break;
+						}
+					}
+					if (!SetPin) return false;
+					SetPin->BreakAllPinLinks();
+					OutPin->MakeLinkTo(SetPin);
+				}
+
+				// Re-append DynamicAddPin entries at the end so editor UI and index checks both match Signature.Inputs/Outputs.
+				const FEdGraphPinType AddPinType(UEdGraphSchema_Niagara::PinCategoryMisc, FName(TEXT("DynamicAddPin")), nullptr, EPinContainerType::None, false, FEdGraphTerminalType());
+				CustomNode->CreatePin(EGPD_Input, AddPinType, FName(TEXT("Add")));
+				CustomNode->CreatePin(EGPD_Output, AddPinType, FName(TEXT("Add")));
+
+				FuncGraph->NotifyGraphChanged();
+				Assign->MarkNodeRequiresSynchronization(TEXT("UExplorerVmHlsl"), true);
+				UE_LOG(LogUExplorerImporter, Display, TEXT("  [VmHlslStage] %s: inSig=%d outSig=%d customPins=%d getPins=%d setPins=%d"),
+					*S.Stage, CustomNode->Signature.Inputs.Num(), CustomNode->Signature.Outputs.Num(), CustomNode->Pins.Num(), GetNode->Pins.Num(), SetNode->Pins.Num());
+				return true;
+			};
+
+			auto TryApplyVmHlslEmitter = [&](FVersionedNiagaraEmitterData* EmitterData, const FString& UniqueName, const FVmHlslEmitter& Vm) -> bool
+			{
+				if (!bUseVmHlslMode || !EmitterData) return false;
+				if (!Vm.Spawn.bValid && !Vm.Update.bValid)
+				{
+					UE_LOG(LogUExplorerImporter, Log, TEXT("[UExplorerBridge] VmHlsl '%s' skipped (%s) -> baked fallback"), *UniqueName, *Vm.SkipReason);
+					return false;
+				}
+				const bool bNeedSpawn = Vm.Spawn.bValid;
+				const bool bNeedUpdate = Vm.Update.bValid;
+				const bool bSpawnOk = !bNeedSpawn || ApplyVmHlslStage(EmitterData, ENiagaraScriptUsage::ParticleSpawnScript, Vm.Spawn, false);
+				const bool bUpdateOk = !bNeedUpdate || ApplyVmHlslStage(EmitterData, ENiagaraScriptUsage::ParticleUpdateScript, Vm.Update, true);
+				UE_LOG(LogUExplorerImporter, Display, TEXT("[UExplorerBridge] VmHlsl '%s': spawn=%d(%d) upd=%d(%d) skip='%s'"),
+					*UniqueName, bNeedSpawn ? 1 : 0, bSpawnOk ? 1 : 0, bNeedUpdate ? 1 : 0, bUpdateOk ? 1 : 0, *Vm.SkipReason);
+				return bSpawnOk && bUpdateOk;
+			};
+
+			auto ApplyBakedDynParams = [&](FVersionedNiagaraEmitterData* EmitterData, const FString& UniqueName, const FBakedMotion& B, UMaterialInterface* Mat)
+			{
+				if (!EmitterData || !B.bValid || B.DynParamVals.Num() == 0 || !MaterialHasDynamicParameter(Mat)) return;
+				TArray<FFloatCurveKey> Ch[4];
+				bool bWrite[4] = { false, false, false, false };
+				for (int32 k = 0; k < B.DynParamVals.Num(); ++k)
+				{
+					const float T = B.DynParamAges[k];
+					const FVector4f& V = B.DynParamVals[k];
+					const float Comp[4] = { V.X, V.Y, V.Z, V.W };
+					for (int32 c = 0; c < 4; ++c)
+					{
+						FFloatCurveKey Key; Key.Time = T; Key.Value = Comp[c];
+						Ch[c].Add(Key);
+						if (!FMath::IsNearlyEqual(Comp[c], 1.0f, 0.01f)) bWrite[c] = true;
+					}
+				}
+				if (!bWrite[0] && !bWrite[1] && !bWrite[2] && !bWrite[3]) return;
+				if (UNiagaraNodeFunctionCall* DynMatMod = AddNiagaraModule(EmitterData, ENiagaraScriptUsage::ParticleUpdateScript, TEXT("/Niagara/Modules/Update/Material/DynamicMaterialParameters.DynamicMaterialParameters")))
+				{
+					SetStaticSwitchEnum(DynMatMod, TEXT("Write Parameter Index 0"), TEXT("NewEnumerator1"));
+					const TCHAR* WriteFlags[4] = { TEXT("Index0Float0Write"), TEXT("Index0Float1Write"), TEXT("Index0Float2Write"), TEXT("Index0Float3Write") };
+					const TCHAR* ParamNames[4] = { TEXT("Index 0 Param 1"), TEXT("Index 0 Param 2"), TEXT("Index 0 Param 3"), TEXT("Index 0 Param 4") };
+					for (int32 c = 0; c < 4; ++c)
+					{
+						if (!bWrite[c]) continue;
+						SetRapidBool(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleUpdateScript, DynMatMod, WriteFlags[c], true);
+						SetFloatCurveInput(DynMatMod, ParamNames[c], Ch[c]);
+					}
+				}
+			};
+
+			TSet<UMaterial*> ModifiedSpriteMats;
+			TSet<UMaterial*> ModifiedMeshMats;
 			for (const FImportedSpriteEmitter& SpriteInfo : ImportedSprites)
 			{
 				FGuid HandleId = FNiagaraEditorUtilities::AddEmitterToSystem(*System, *TemplateEmitter, TemplateVersion);
@@ -2609,10 +4279,29 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 						{
 							SetStaticSwitchEnum(StateMod, TEXT("Life Cycle Mode"), TEXT("Self"));
 							SetStaticSwitchEnum(StateMod, TEXT("Loop Behavior"), TEXT("Infinite"));
+							if (SpriteInfo.Baked.bValid && SpriteInfo.Baked.bIsBurst && SpriteInfo.Baked.BurstCount > 0)
+								SetRapidFloat(EmitterData, UniqueName, ENiagaraScriptUsage::EmitterUpdateScript, StateMod, TEXT("Loop Duration"), SpriteInfo.Baked.LoopDuration);
 						}
 
-						if (UNiagaraNodeFunctionCall* SpawnMod = AddNiagaraModule(EmitterData, ENiagaraScriptUsage::EmitterUpdateScript, TEXT("/Niagara/Modules/Emitter/SpawnRate.SpawnRate")))
-							SetRapidFloat(EmitterData, UniqueName, ENiagaraScriptUsage::EmitterUpdateScript, SpawnMod, TEXT("SpawnRate"), SpriteInfo.SpawnRate);
+						if (SpriteInfo.Baked.bValid && SpriteInfo.Baked.bIsBurst && SpriteInfo.Baked.BurstCount > 0)
+						{
+							if (UNiagaraNodeFunctionCall* BurstMod = AddNiagaraModule(EmitterData, ENiagaraScriptUsage::EmitterUpdateScript, TEXT("/Niagara/Modules/Emitter/SpawnBurst_Instantaneous.SpawnBurst_Instantaneous")))
+							{
+								SetRapidFloat(EmitterData, UniqueName, ENiagaraScriptUsage::EmitterUpdateScript, BurstMod, TEXT("Spawn Time"), 0.0f);
+								SetPinDefaultFromVar(BurstMod, TEXT("Spawn Count"), FNiagaraTypeDefinition::GetIntDef(), [&](){ FNiagaraVariable V(FNiagaraTypeDefinition::GetIntDef(), NAME_None); V.SetValue<int32>(SpriteInfo.Baked.BurstCount); return V; }());
+								if (UNiagaraScript* Script = EmitterData->GetScript(ENiagaraScriptUsage::EmitterUpdateScript, FGuid()))
+								{
+									const FName Aliased(*FString::Printf(TEXT("%s.Spawn Count"), *BurstMod->GetFunctionName()));
+									FNiagaraVariable Var = MakeRapidVar(UniqueName, ENiagaraScriptUsage::EmitterUpdateScript, Aliased, FNiagaraTypeDefinition::GetIntDef());
+									Script->RapidIterationParameters.SetParameterValue(SpriteInfo.Baked.BurstCount, Var, true);
+								}
+							}
+						}
+						else
+						{
+							if (UNiagaraNodeFunctionCall* SpawnMod = AddNiagaraModule(EmitterData, ENiagaraScriptUsage::EmitterUpdateScript, TEXT("/Niagara/Modules/Emitter/SpawnRate.SpawnRate")))
+								SetRapidFloat(EmitterData, UniqueName, ENiagaraScriptUsage::EmitterUpdateScript, SpawnMod, TEXT("SpawnRate"), SpriteInfo.Baked.bValid ? SpriteInfo.Baked.SpawnRate : SpriteInfo.SpawnRate);
+						}
 
 						UNiagaraNodeFunctionCall* InitMod = FindExistingModule(EmitterData, TEXT("InitializeParticle"));
 						if (!InitMod)
@@ -2623,13 +4312,17 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 							SetStaticSwitchEnum(InitMod, TEXT("Color Mode"), TEXT("Direct"));
 							SetStaticSwitchEnum(InitMod, TEXT("Sprite Size Mode"), TEXT("Non"));
 							SetStaticSwitchEnum(InitMod, TEXT("Sprite Rotation Mode"), TEXT("Direct Angle"));
-							SetRapidFloat(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleSpawnScript, InitMod, TEXT("Lifetime"), SpriteInfo.Lifetime);
-							SetRapidVec2(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleSpawnScript, InitMod, TEXT("Sprite Size"), SpriteInfo.SpriteSize);
+							SetRapidFloat(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleSpawnScript, InitMod, TEXT("Lifetime"), SpriteInfo.Baked.bValid ? SpriteInfo.Baked.Lifetime : SpriteInfo.Lifetime);
+							const FVector2f InitSprSz = (SpriteInfo.Baked.bValid && SpriteInfo.Baked.InitialSize.X > 1e-4f && SpriteInfo.Baked.InitialSize.Y > 1e-4f)
+								? FVector2f(SpriteInfo.Baked.InitialSize.X, SpriteInfo.Baked.InitialSize.Y)
+								: SpriteInfo.SpriteSize;
+							SetRapidVec2(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleSpawnScript, InitMod, TEXT("Sprite Size"), InitSprSz);
 							SetRapidFloat(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleSpawnScript, InitMod, TEXT("Sprite Rotation Angle"), SpriteInfo.SpriteRotation);
 							SetRapidColor(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleSpawnScript, InitMod, TEXT("Color"), SpriteInfo.Color);
 						}
 
-						const bool bSpriteBaked = ApplyBakedMotion(EmitterData, UniqueName, SpriteInfo.Baked, false);
+						const bool bSpriteVmHlsl = TryApplyVmHlslEmitter(EmitterData, UniqueName, SpriteInfo.VmHlsl);
+						const bool bSpriteBaked = bSpriteVmHlsl || ApplyBakedMotion(EmitterData, UniqueName, SpriteInfo.Baked, false);
 						if (!bSpriteBaked)
 						{
 							if (SpriteInfo.SpawnRadius > 1.0f)
@@ -2736,6 +4429,7 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 							{
 								if (UNiagaraNodeFunctionCall* ScaleColorMod = AddNiagaraModule(EmitterData, ENiagaraScriptUsage::ParticleUpdateScript, TEXT("/Niagara/Modules/Update/Color/ScaleColor.ScaleColor")))
 								{
+									SetStaticSwitchEnum(ScaleColorMod, TEXT("Scale Mode"), TEXT("RGB and Alpha Separately"));
 									if (SpriteInfo.ScaleRgbCurve.Num() > 0)
 										SetVectorCurveInput(ScaleColorMod, TEXT("Scale RGB"), SpriteInfo.ScaleRgbCurve);
 									if (SpriteInfo.AlphaCurve.Num() > 0)
@@ -2751,7 +4445,11 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 								}
 							}
 						}
-						if (MaterialHasDynamicParameter(SpriteInfo.Material) &&
+						if (!bSpriteVmHlsl && SpriteInfo.Baked.bValid && SpriteInfo.Baked.DynParamVals.Num() > 0)
+						{
+							ApplyBakedDynParams(EmitterData, UniqueName, SpriteInfo.Baked, SpriteInfo.Material);
+						}
+						else if (!bSpriteVmHlsl && MaterialHasDynamicParameter(SpriteInfo.Material) &&
 							(SpriteInfo.DynamicParam1Curve.Num() > 0 || SpriteInfo.DynamicParam2Curve.Num() > 0 || !FMath::IsNearlyZero(SpriteInfo.DynamicParam3)))
 						{
 							if (UNiagaraNodeFunctionCall* DynMatMod = AddNiagaraModule(EmitterData, ENiagaraScriptUsage::ParticleUpdateScript, TEXT("/Niagara/Modules/Update/Material/DynamicMaterialParameters.DynamicMaterialParameters")))
@@ -2777,16 +4475,22 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 
 						for (UNiagaraRendererProperties* Renderer : EmitterData->GetRenderers())
 						{
+							if (SpriteInfo.bIsRibbon)
+							{
+								Renderer->SetIsEnabled(false);
+								continue;
+							}
 							if (UNiagaraSpriteRendererProperties* SpriteRenderer = Cast<UNiagaraSpriteRendererProperties>(Renderer))
 							{
 								if (SpriteInfo.Material)
 								{
 									if (UMaterial* BaseMat = SpriteInfo.Material->GetMaterial())
 									{
-										if (!BaseMat->bUsedWithNiagaraSprites)
+										if (BaseMat->MaterialDomain != MD_Volume && !BaseMat->bUsedWithNiagaraSprites && !ModifiedSpriteMats.Contains(BaseMat))
 										{
 											BaseMat->bUsedWithNiagaraSprites = true;
 											BaseMat->PostEditChange();
+											ModifiedSpriteMats.Add(BaseMat);
 										}
 									}
 									SpriteRenderer->Material = SpriteInfo.Material;
@@ -2796,10 +4500,32 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 								SpriteRenderer->SubImageSize = SpriteInfo.SubImageSize;
 								SpriteRenderer->PivotInUVSpace = SpriteInfo.PivotInUVSpace;
 								SpriteRenderer->bSubImageBlend = SpriteInfo.bSubImageBlend;
-								if (ImportedMeshes.Num() > 0 && SpriteInfo.Name.Contains(TEXT("Mover")))
-									SpriteRenderer->SetIsEnabled(false);
 								SpriteRenderer->PostEditChange();
 							}
+						}
+						if (SpriteInfo.bIsRibbon)
+						{
+							// Initialize Particle can compile out its ribbon inputs. Write the bound attribute explicitly.
+							auto* Source = Cast<UNiagaraScriptSource>(EmitterData->GraphSource);
+							auto* SpawnOut = Source && Source->NodeGraph ? Source->NodeGraph->FindEquivalentOutputNode(ENiagaraScriptUsage::ParticleSpawnScript, FGuid()) : nullptr;
+							const FName WidthName(TEXT("Particles.RibbonWidth"));
+							TArray<FNiagaraVariable> Vars{FNiagaraVariable(FNiagaraTypeDefinition::GetFloatDef(), WidthName)};
+							TArray<FString> Defaults{FString::SanitizeFloat(SpriteInfo.RibbonWidth)};
+							if (!SpawnOut || !FNiagaraStackGraphUtilities::AddParameterModuleToStack(Vars, *SpawnOut, INDEX_NONE, Defaults))
+							{
+								UE_LOG(LogUExplorerImporter, Warning, TEXT("[UExplorerBridge] Failed to add Particles.RibbonWidth for emitter '%s'"), *UniqueName);
+								continue;
+							}
+							UNiagaraRibbonRendererProperties* RibbonRenderer = NewObject<UNiagaraRibbonRendererProperties>(Handle.GetInstance().Emitter, NAME_None, RF_Transactional);
+							if (SpriteInfo.Material)
+							{
+								SpriteInfo.Material->CheckMaterialUsage(MATUSAGE_NiagaraRibbons);
+								RibbonRenderer->Material = SpriteInfo.Material;
+							}
+							RibbonRenderer->ColorBinding.SetValue(FName(TEXT("Particles.Color")), Handle.GetInstance(), ENiagaraRendererSourceDataMode::Particles);
+							RibbonRenderer->DynamicMaterialBinding.SetValue(FName(TEXT("Particles.DynamicMaterialParameter")), Handle.GetInstance(), ENiagaraRendererSourceDataMode::Particles);
+							RibbonRenderer->RibbonWidthBinding.SetValue(WidthName, Handle.GetInstance(), ENiagaraRendererSourceDataMode::Particles);
+							Handle.GetInstance().Emitter->AddRenderer(RibbonRenderer, Handle.GetInstance().Version);
 						}
 
 						// Attach LightRenderer if this emitter also drives a Niagara light (e.g. GlowLight)
@@ -2836,10 +4562,29 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 						{
 							SetStaticSwitchEnum(StateMod, TEXT("Life Cycle Mode"), TEXT("Self"));
 							SetStaticSwitchEnum(StateMod, TEXT("Loop Behavior"), TEXT("Infinite"));
+							if (MeshInfo.Baked.bValid && MeshInfo.Baked.bIsBurst && MeshInfo.Baked.BurstCount > 0)
+								SetRapidFloat(EmitterData, UniqueName, ENiagaraScriptUsage::EmitterUpdateScript, StateMod, TEXT("Loop Duration"), MeshInfo.Baked.LoopDuration);
 						}
 
-						if (UNiagaraNodeFunctionCall* SpawnMod = AddNiagaraModule(EmitterData, ENiagaraScriptUsage::EmitterUpdateScript, TEXT("/Niagara/Modules/Emitter/SpawnRate.SpawnRate")))
-							SetRapidFloat(EmitterData, UniqueName, ENiagaraScriptUsage::EmitterUpdateScript, SpawnMod, TEXT("SpawnRate"), MeshInfo.SpawnRate);
+						if (MeshInfo.Baked.bValid && MeshInfo.Baked.bIsBurst && MeshInfo.Baked.BurstCount > 0)
+						{
+							if (UNiagaraNodeFunctionCall* BurstMod = AddNiagaraModule(EmitterData, ENiagaraScriptUsage::EmitterUpdateScript, TEXT("/Niagara/Modules/Emitter/SpawnBurst_Instantaneous.SpawnBurst_Instantaneous")))
+							{
+								SetRapidFloat(EmitterData, UniqueName, ENiagaraScriptUsage::EmitterUpdateScript, BurstMod, TEXT("Spawn Time"), 0.0f);
+								SetPinDefaultFromVar(BurstMod, TEXT("Spawn Count"), FNiagaraTypeDefinition::GetIntDef(), [&](){ FNiagaraVariable V(FNiagaraTypeDefinition::GetIntDef(), NAME_None); V.SetValue<int32>(MeshInfo.Baked.BurstCount); return V; }());
+								if (UNiagaraScript* Script = EmitterData->GetScript(ENiagaraScriptUsage::EmitterUpdateScript, FGuid()))
+								{
+									const FName Aliased(*FString::Printf(TEXT("%s.Spawn Count"), *BurstMod->GetFunctionName()));
+									FNiagaraVariable Var = MakeRapidVar(UniqueName, ENiagaraScriptUsage::EmitterUpdateScript, Aliased, FNiagaraTypeDefinition::GetIntDef());
+									Script->RapidIterationParameters.SetParameterValue(MeshInfo.Baked.BurstCount, Var, true);
+								}
+							}
+						}
+						else
+						{
+							if (UNiagaraNodeFunctionCall* SpawnMod = AddNiagaraModule(EmitterData, ENiagaraScriptUsage::EmitterUpdateScript, TEXT("/Niagara/Modules/Emitter/SpawnRate.SpawnRate")))
+								SetRapidFloat(EmitterData, UniqueName, ENiagaraScriptUsage::EmitterUpdateScript, SpawnMod, TEXT("SpawnRate"), MeshInfo.Baked.bValid ? MeshInfo.Baked.SpawnRate : MeshInfo.SpawnRate);
+						}
 
 						UNiagaraNodeFunctionCall* InitMod = FindExistingModule(EmitterData, TEXT("InitializeParticle"));
 						if (!InitMod)
@@ -2849,12 +4594,16 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 							SetStaticSwitchEnum(InitMod, TEXT("Lifetime Mode"), TEXT("Direct"));
 							SetStaticSwitchEnum(InitMod, TEXT("Color Mode"), TEXT("Direct"));
 							SetStaticSwitchEnum(InitMod, TEXT("Mesh Scale Mode"), TEXT("Non"));
-							SetRapidFloat(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleSpawnScript, InitMod, TEXT("Lifetime"), MeshInfo.Lifetime);
-							SetRapidVec3(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleSpawnScript, InitMod, TEXT("Mesh Scale"), MeshInfo.Scale);
+							SetRapidFloat(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleSpawnScript, InitMod, TEXT("Lifetime"), MeshInfo.Baked.bValid ? MeshInfo.Baked.Lifetime : MeshInfo.Lifetime);
+							const FVector3f InitMeshScale = (MeshInfo.Baked.bValid && MeshInfo.Baked.InitialSize.GetAbsMax() > 1e-4f)
+								? MeshInfo.Baked.InitialSize
+								: MeshInfo.Scale;
+							SetRapidVec3(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleSpawnScript, InitMod, TEXT("Mesh Scale"), InitMeshScale);
 							SetRapidColor(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleSpawnScript, InitMod, TEXT("Color"), MeshInfo.Color);
 						}
 
-						const bool bMeshBaked = ApplyBakedMotion(EmitterData, UniqueName, MeshInfo.Baked, true);
+						const bool bMeshVmHlsl = TryApplyVmHlslEmitter(EmitterData, UniqueName, MeshInfo.VmHlsl);
+						const bool bMeshBaked = bMeshVmHlsl || ApplyBakedMotion(EmitterData, UniqueName, MeshInfo.Baked, true);
 						if (!bMeshBaked)
 						{
 							const float ZSpan = MeshInfo.PosZRange.Y - MeshInfo.PosZRange.X;
@@ -2922,22 +4671,6 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 							}
 							if (!MeshVel.IsNearlyZero() || !FMath::IsNearlyZero(MeshInfo.GravityZ))
 							{
-								// Orbiting swimming fish: add VortexForce centered on BoxCenter + Drag so they swim in a circular school inside the tank
-								if (MeshInfo.Name.Contains(TEXT("Fish")))
-								{
-									if (UNiagaraNodeFunctionCall* VortexMod = AddNiagaraModule(EmitterData, ENiagaraScriptUsage::ParticleUpdateScript, TEXT("/Niagara/Modules/Update/Forces/VortexForce.VortexForce")))
-									{
-										SetRapidFloat(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleUpdateScript, VortexMod, TEXT("Vortex Force Amount"), 65.0f);
-										SetRapidFloat(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleUpdateScript, VortexMod, TEXT("Origin Pull Amount"), 35.0f);
-										SetRapidVec3(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleUpdateScript, VortexMod, TEXT("Vortex Axis"), FVector3f(0.0f, 0.0f, 1.0f));
-										if (!MeshInfo.BoxCenter.IsNearlyZero())
-											SetRapidVec3(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleUpdateScript, VortexMod, TEXT("Vortex Origin"), MeshInfo.BoxCenter);
-									}
-									if (UNiagaraNodeFunctionCall* DragMod = AddNiagaraModule(EmitterData, ENiagaraScriptUsage::ParticleUpdateScript, TEXT("/Niagara/Modules/Update/Forces/Drag.Drag")))
-									{
-										SetRapidFloat(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleUpdateScript, DragMod, TEXT("Drag"), 1.2f);
-									}
-								}
 								AddNiagaraModule(EmitterData, ENiagaraScriptUsage::ParticleUpdateScript, TEXT("/Niagara/Modules/Solvers/SolveForcesAndVelocity.SolveForcesAndVelocity"));
 							}
 
@@ -2945,8 +4678,9 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 							{
 								if (UNiagaraNodeFunctionCall* UpdOrient = AddNiagaraModule(EmitterData, ENiagaraScriptUsage::ParticleUpdateScript, TEXT("/Niagara/Modules/Update/Orientation/V3/UpdateMeshOrientation.UpdateMeshOrientation")))
 								{
-									SetStaticSwitchEnum(UpdOrient, TEXT("Orientation"), TEXT("Rotation Rate"));
-									SetRapidVec3(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleUpdateScript, UpdOrient, TEXT("Rotation Rate"), MeshInfo.SpinSpeedEuler);
+									SetStaticSwitchEnum(UpdOrient, TEXT("Orientation Method"), TEXT("Rotation Rate"));
+									SetRapidFloat(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleUpdateScript, UpdOrient, TEXT("Rotation Rate"), 1.0f);
+									SetRapidVec3(EmitterData, UniqueName, ENiagaraScriptUsage::ParticleUpdateScript, UpdOrient, TEXT("Rotation Vector"), MeshInfo.SpinSpeedEuler / 360.0f);
 								}
 							}
 
@@ -2965,6 +4699,7 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 							{
 								if (UNiagaraNodeFunctionCall* ScaleColorMod = AddNiagaraModule(EmitterData, ENiagaraScriptUsage::ParticleUpdateScript, TEXT("/Niagara/Modules/Update/Color/ScaleColor.ScaleColor")))
 								{
+									SetStaticSwitchEnum(ScaleColorMod, TEXT("Scale Mode"), TEXT("RGB and Alpha Separately"));
 									if (MeshInfo.ScaleRgbCurve.Num() > 0)
 										SetVectorCurveInput(ScaleColorMod, TEXT("Scale RGB"), MeshInfo.ScaleRgbCurve);
 									if (MeshInfo.AlphaCurve.Num() > 0)
@@ -2977,7 +4712,11 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 									SetVectorCurveInput(ScaleMeshMod, TEXT("Scale Factor"), MeshInfo.ScaleCurve);
 							}
 						}
-						if (MaterialHasDynamicParameter(MeshInfo.Material) &&
+						if (!bMeshVmHlsl && MeshInfo.Baked.bValid && MeshInfo.Baked.DynParamVals.Num() > 0)
+						{
+							ApplyBakedDynParams(EmitterData, UniqueName, MeshInfo.Baked, MeshInfo.Material);
+						}
+						else if (!bMeshVmHlsl && MaterialHasDynamicParameter(MeshInfo.Material) &&
 							(MeshInfo.DynamicParam1Curve.Num() > 0 || MeshInfo.DynamicParam2Curve.Num() > 0 || !FMath::IsNearlyZero(MeshInfo.DynamicParam3)))
 						{
 							if (UNiagaraNodeFunctionCall* DynMatMod = AddNiagaraModule(EmitterData, ENiagaraScriptUsage::ParticleUpdateScript, TEXT("/Niagara/Modules/Update/Material/DynamicMaterialParameters.DynamicMaterialParameters")))
@@ -3012,13 +4751,6 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 						MeshRenderer->bLockedAxisEnable = MeshInfo.bLockedAxisEnable;
 						MeshRenderer->LockedAxis = FVector(MeshInfo.LockedAxis);
 						MeshRenderer->LockedAxisSpace = static_cast<ENiagaraMeshLockedAxisSpace>(FMath::Clamp(MeshInfo.LockedAxisSpace, 0, 2));
-						// Keep velocity-facing meshes (like swimming Fish) upright and facing forward instead of flipping upside down
-						if (MeshRenderer->FacingMode == ENiagaraMeshFacingMode::Velocity && !MeshRenderer->bLockedAxisEnable)
-						{
-							MeshRenderer->bLockedAxisEnable = true;
-							MeshRenderer->LockedAxis = FVector(0.0, 0.0, 1.0);
-							MeshRenderer->LockedAxisSpace = ENiagaraMeshLockedAxisSpace::Simulation;
-						}
 						if (MeshInfo.Mesh)
 						{
 							FNiagaraMeshRendererMeshProperties MeshProp;
@@ -3030,10 +4762,11 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 						{
 							if (UMaterial* BaseMat = MeshInfo.Material->GetMaterial())
 							{
-								if (!BaseMat->bUsedWithNiagaraMeshParticles)
+								if (BaseMat->MaterialDomain != MD_Volume && !BaseMat->bUsedWithNiagaraMeshParticles && !ModifiedMeshMats.Contains(BaseMat))
 								{
 									BaseMat->bUsedWithNiagaraMeshParticles = true;
 									BaseMat->PostEditChange();
+									ModifiedMeshMats.Add(BaseMat);
 								}
 							}
 							MeshRenderer->bOverrideMaterials = true;
@@ -3050,13 +4783,48 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 			}
 		}
 
+		if (System->GetNumEmitters() == 0 || System->GetNumEmitters() != ImportedSprites.Num() + ImportedMeshes.Num()) return false;
 		System->RequestCompile(false);
+		if (IsRunningCommandlet())
+		{
+			System->WaitForCompilationComplete(true, true);
+			bool bAllEmittersReady = true;
+			for (const FNiagaraEmitterHandle& H : System->GetEmitterHandles())
+			{
+				const FVersionedNiagaraEmitterData* ED = H.GetEmitterData();
+				if (!ED || !ED->IsValid() || !ED->IsReadyToRun())
+				{
+					bAllEmittersReady = false;
+					UE_LOG(LogUExplorerImporter, Error, TEXT("  Emitter '%s' not ready: valid=%d ready=%d simTarget=%d"),
+						*H.GetName().ToString(),
+						(ED && ED->IsValid()) ? 1 : 0,
+						(ED && ED->IsReadyToRun()) ? 1 : 0,
+						ED ? static_cast<int32>(ED->SimTarget) : -1);
+				}
+			}
+			const bool bHeadlessCompiled =
+				!FApp::CanEverRender() &&
+				System->IsValid() &&
+				!System->HasOutstandingCompilationRequests() &&
+				System->GetEmitterHandles().Num() == System->GetEmitterCompiledData().Num() &&
+				System->GetSystemSpawnScript() && !System->GetSystemSpawnScript()->IsScriptCompilationPending(false) &&
+				System->GetSystemUpdateScript() && !System->GetSystemUpdateScript()->IsScriptCompilationPending(false) &&
+				System->GetSystemSpawnScript()->GetVMExecutableData().Attributes == System->GetSystemUpdateScript()->GetVMExecutableData().Attributes &&
+				bAllEmittersReady;
+			if (!System->IsValid() || (!System->IsReadyToRun() && !bHeadlessCompiled))
+			{
+				UE_LOG(LogUExplorerImporter, Error, TEXT("Niagara system '%s' failed compilation or is not ready to run (valid=%d ready=%d canRender=%d emittersReady=%d)"),
+					*AssetName, System->IsValid() ? 1 : 0, System->IsReadyToRun() ? 1 : 0, FApp::CanEverRender() ? 1 : 0, bAllEmittersReady ? 1 : 0);
+				return false;
+			}
+			UE_LOG(LogUExplorerImporter, Display, TEXT("Niagara '%s' ready: %d emitters (headless=%d)"), *AssetName, System->GetNumEmitters(), bHeadlessCompiled ? 1 : 0);
+		}
 		System->MarkPackageDirty();
 		UE_LOG(LogUExplorerImporter, Log, TEXT("Populated UNiagaraSystem '%s' (%d sprite, %d mesh emitters)"),
 			*AssetName, ImportedSprites.Num(), ImportedMeshes.Num());
 	}
 
-	return true;
+	return System != nullptr;
 }
 
 bool FUExplorerAssetImporter::ImportWorldFromJson(const FString& WorldJsonPath)
@@ -3146,9 +4914,33 @@ bool FUExplorerAssetImporter::ImportWorldFromJson(const FString& WorldJsonPath)
 		if (Obj->TryGetNumberField(TEXT("DisabledBrightness"), Num)) LightComp->SetLightFunctionDisabledBrightness(static_cast<float>(Num));
 	};
 
+	auto ApplyWorldPartitionMeta = [](AActor* Actor, const TSharedPtr<FJsonObject>& Obj)
+	{
+		if (!Actor || !Obj.IsValid()) return;
+		FString GridName;
+		if (Obj->TryGetStringField(TEXT("RuntimeGrid"), GridName) && !GridName.IsEmpty())
+		{
+			Actor->SetRuntimeGrid(FName(*GridName));
+		}
+		bool bSpatial = true;
+		if (Obj->TryGetBoolField(TEXT("IsSpatiallyLoaded"), bSpatial) && Actor->CanChangeIsSpatiallyLoadedFlag())
+		{
+			Actor->SetIsSpatiallyLoaded(bSpatial);
+		}
+	};
+
 	TSet<FString> RebuiltBpsThisImport;
+	FScopedMaterialImportCache WorldMatCache;
+	FScopedSlowTask WorldSlowTask(static_cast<float>(Actors->Num()), FText::FromString(FString::Printf(TEXT("UExplorer: Importing %s (%d actors)..."), *SafeWorldName, Actors->Num())));
+	WorldSlowTask.MakeDialogDelayed(0.5f, true);
 	for (const TSharedPtr<FJsonValue>& Val : *Actors)
 	{
+		WorldSlowTask.EnterProgressFrame(1.0f);
+		if (WorldSlowTask.ShouldCancel())
+		{
+			UE_LOG(LogUExplorerImporter, Warning, TEXT("World import '%s' cancelled by user."), *SafeWorldName);
+			break;
+		}
 		const TSharedPtr<FJsonObject> AObj = Val->AsObject();
 		if (!AObj.IsValid()) continue;
 
@@ -3247,7 +5039,7 @@ bool FUExplorerAssetImporter::ImportWorldFromJson(const FString& WorldJsonPath)
 										if ((*CompMats)[MIdx].IsValid() && (*CompMats)[MIdx]->TryGetString(MJson) && !MJson.IsEmpty())
 										{
 											if (UMaterialInterface* OverrideMat = ImportMaterialFromJson(MJson))
-												TemplateSMC->SetMaterial(MIdx, OverrideMat);
+												TemplateSMC->SetMaterial(ResolveStaticMeshSlotIndex(CompSM, MIdx), OverrideMat);
 										}
 									}
 								}
@@ -3267,6 +5059,7 @@ bool FUExplorerAssetImporter::ImportWorldFromJson(const FString& WorldJsonPath)
 					SpawnedBp->SetActorLabel(Name);
 					SpawnedBp->SetActorTransform(SpawnTransform, false, nullptr, ETeleportType::TeleportPhysics);
 					SpawnedBp->SetActorScale3D(Scale);
+					ApplyWorldPartitionMeta(SpawnedBp, AObj);
 				}
 			}
 		}
@@ -3304,9 +5097,10 @@ bool FUExplorerAssetImporter::ImportWorldFromJson(const FString& WorldJsonPath)
 							{
 								if (ResolvedOverrides[MatIdx])
 								{
-									SMC->SetMaterial(MatIdx, ResolvedOverrides[MatIdx]);
+									SMC->SetMaterial(ResolveStaticMeshSlotIndex(SM, MatIdx), ResolvedOverrides[MatIdx]);
 								}
 							}
+							ApplyWorldPartitionMeta(Actor, AObj);
 						}
 					};
 
@@ -3448,8 +5242,197 @@ bool FUExplorerAssetImporter::ImportWorldFromJson(const FString& WorldJsonPath)
 		}
 	}
 
+	// Import Landscapes ("LND1" heightmap + weightmaps + layer info assets + material)
+	int32 ImportedLandscapeCount = 0;
+	const TArray<TSharedPtr<FJsonValue>>* LandscapesArr = nullptr;
+	if (WObj->TryGetArrayField(TEXT("Landscapes"), LandscapesArr) && LandscapesArr)
+	{
+		for (const TSharedPtr<FJsonValue>& LVal : *LandscapesArr)
+		{
+			const TSharedPtr<FJsonObject> LObj = LVal->AsObject();
+			if (!LObj.IsValid()) continue;
+
+			FString BinPath;
+			if (!LObj->TryGetStringField(TEXT("LandscapeBin"), BinPath) || BinPath.IsEmpty() || !FPaths::FileExists(BinPath))
+				continue;
+
+			TArray<uint8> Raw;
+			if (!FFileHelper::LoadFileToArray(Raw, *BinPath) || Raw.Num() < 40)
+				continue;
+
+			const uint8* Ptr = Raw.GetData();
+			int32 Cursor = 0;
+			auto ReadI32 = [&]() -> int32
+			{
+				int32 V = 0;
+				if (Cursor + 4 <= Raw.Num()) { FMemory::Memcpy(&V, Ptr + Cursor, 4); Cursor += 4; }
+				return V;
+			};
+			auto ReadU32 = [&]() -> uint32
+			{
+				uint32 V = 0;
+				if (Cursor + 4 <= Raw.Num()) { FMemory::Memcpy(&V, Ptr + Cursor, 4); Cursor += 4; }
+				return V;
+			};
+			auto ReadF32 = [&]() -> float
+			{
+				float V = 0.f;
+				if (Cursor + 4 <= Raw.Num()) { FMemory::Memcpy(&V, Ptr + Cursor, 4); Cursor += 4; }
+				return V;
+			};
+
+			const uint32 Magic = ReadU32();
+			if (Magic != 0x31444E4Cu) // "LND1"
+			{
+				UE_LOG(LogUExplorerImporter, Warning, TEXT("Invalid landscape magic in '%s'"), *BinPath);
+				continue;
+			}
+
+			const int32 MinX = ReadI32();
+			const int32 MinY = ReadI32();
+			const int32 MaxX = ReadI32();
+			const int32 MaxY = ReadI32();
+			const int32 NumSubsections = ReadI32();
+			const int32 SubsectionSizeQuads = ReadI32();
+			const int32 Width = ReadI32();
+			const int32 Height = ReadI32();
+			const int32 LayerCount = ReadI32();
+
+			const int64 SampleCount = static_cast<int64>(Width) * static_cast<int64>(Height);
+			if (Width <= 1 || Height <= 1 || NumSubsections <= 0 || SubsectionSizeQuads <= 0 ||
+				SampleCount <= 0 || Cursor + SampleCount * 2 > Raw.Num())
+			{
+				UE_LOG(LogUExplorerImporter, Warning, TEXT("Invalid landscape dimensions %dx%d in '%s'"), Width, Height, *BinPath);
+				continue;
+			}
+
+			TArray<uint16> HeightData;
+			HeightData.SetNumUninitialized(static_cast<int32>(SampleCount));
+			FMemory::Memcpy(HeightData.GetData(), Ptr + Cursor, static_cast<size_t>(SampleCount * 2));
+			Cursor += static_cast<int32>(SampleCount * 2);
+
+			FString LandName = SanitizeAssetName(LObj->GetStringField(TEXT("Name")));
+			if (LandName.IsEmpty()) LandName = TEXT("ImportedLandscape");
+			FString LandPkgPath;
+			LObj->TryGetStringField(TEXT("PackagePath"), LandPkgPath);
+			const FString LayerDestFolder = PackagePathToDestFolder(LandPkgPath, MapDestFolder) + TEXT("/LandscapeLayers");
+
+			TArray<FLandscapeImportLayerInfo> ImportLayers;
+			ImportLayers.Reserve(FMath::Max(0, LayerCount));
+			for (int32 li = 0; li < LayerCount; ++li)
+			{
+				const int32 NameLen = ReadI32();
+				if (NameLen < 0 || Cursor + NameLen + 16 + SampleCount > Raw.Num())
+					break;
+				FUTF8ToTCHAR Conv(reinterpret_cast<const ANSICHAR*>(Ptr + Cursor), NameLen);
+				const FString LayerName(Conv.Length(), Conv.Get());
+				Cursor += NameLen;
+
+				const float DR = ReadF32(), DG = ReadF32(), DB = ReadF32(), DA = ReadF32();
+				const FString SafeLayerName = SanitizeAssetName(LayerName);
+				const FString LayerAssetPkg = FString::Printf(TEXT("%s/LI_%s_%s"), *LayerDestFolder, *LandName, *SafeLayerName);
+				const FString LayerObjName = FString::Printf(TEXT("LI_%s_%s"), *LandName, *SafeLayerName);
+
+				ULandscapeLayerInfoObject* LayerInfo = LoadObject<ULandscapeLayerInfoObject>(nullptr, *(LayerAssetPkg + TEXT(".") + LayerObjName));
+				if (!LayerInfo)
+				{
+					UPackage* LayerPkg = CreatePackage(*LayerAssetPkg);
+					if (LayerPkg)
+					{
+						LayerInfo = NewObject<ULandscapeLayerInfoObject>(LayerPkg, FName(*LayerObjName), RF_Public | RF_Standalone | RF_Transactional);
+#if UE_VERSION_OLDER_THAN(5, 7, 0)
+						LayerInfo->LayerName = FName(*LayerName);
+						LayerInfo->LayerUsageDebugColor = FLinearColor(DR, DG, DB, DA);
+#else
+						LayerInfo->SetLayerName(FName(*LayerName), false);
+						LayerInfo->SetLayerUsageDebugColor(FLinearColor(DR, DG, DB, DA), false, EPropertyChangeType::ValueSet);
+#endif
+						LayerInfo->MarkPackageDirty();
+						FAssetRegistryModule::AssetCreated(LayerInfo);
+						UEditorLoadingAndSavingUtils::SavePackages({ LayerPkg }, false);
+					}
+				}
+
+				FLandscapeImportLayerInfo Entry{ FName(*LayerName) };
+				Entry.LayerInfo = LayerInfo;
+				Entry.LayerData.SetNumUninitialized(static_cast<int32>(SampleCount));
+				FMemory::Memcpy(Entry.LayerData.GetData(), Ptr + Cursor, static_cast<size_t>(SampleCount));
+				Cursor += static_cast<int32>(SampleCount);
+				ImportLayers.Add(MoveTemp(Entry));
+			}
+
+			FVector Loc = FVector::ZeroVector;
+			FRotator Rot = FRotator::ZeroRotator;
+			FVector Scale(100.0, 100.0, 100.0);
+			ParseTransformFromJson(LObj, Loc, Rot, Scale);
+			FActorSpawnParameters LSpawn;
+			LSpawn.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+
+			ALandscape* Landscape = EditorWorld->SpawnActor<ALandscape>(ALandscape::StaticClass(), FTransform(Rot, Loc, Scale), LSpawn);
+			if (!Landscape) continue;
+
+			Landscape->SetActorLabel(LandName);
+			FString LandMatJson;
+			if (LObj->TryGetStringField(TEXT("LandscapeMaterialJson"), LandMatJson) && !LandMatJson.IsEmpty())
+			{
+				if (UMaterialInterface* LandMat = ImportMaterialFromJson(LandMatJson))
+				{
+					Landscape->LandscapeMaterial = LandMat;
+				}
+			}
+
+			const FGuid LandGuid = FGuid::NewGuid();
+			TMap<FGuid, TArray<uint16>> HeightMapByLayer;
+			HeightMapByLayer.Add(FGuid(), MoveTemp(HeightData));
+			TMap<FGuid, TArray<FLandscapeImportLayerInfo>> MaterialLayersByLayer;
+			MaterialLayersByLayer.Add(FGuid(), MoveTemp(ImportLayers));
+
+			Landscape->Import(
+				LandGuid,
+				MinX, MinY, MaxX, MaxY,
+				NumSubsections, SubsectionSizeQuads,
+				HeightMapByLayer,
+				nullptr,
+				MaterialLayersByLayer,
+				ELandscapeImportAlphamapType::Additive,
+				TArrayView<const FLandscapeLayer>());
+
+			if (ULandscapeInfo* LandInfo = Landscape->CreateLandscapeInfo())
+			{
+				LandInfo->UpdateLayerInfoMap(Landscape);
+			}
+			Landscape->RecreateComponentsState();
+			++ImportedLandscapeCount;
+			UE_LOG(LogUExplorerImporter, Display, TEXT("Imported Landscape '%s' (%dx%d, %d layers)"), *LandName, Width, Height, LayerCount);
+		}
+	}
+
 	UEditorLoadingAndSavingUtils::SaveMap(EditorWorld, MapAssetPath);
-	UE_LOG(LogUExplorerImporter, Display, TEXT("Saved imported world to new map '%s' (%d actors)"), *MapAssetPath, Actors->Num());
+
+	// Convert to UE 5.9 World Partition (OFPA) if the source world used World Partition
+	bool bConvertedWp = false;
+	const TSharedPtr<FJsonObject>* WpObj = nullptr;
+	if (WObj->TryGetObjectField(TEXT("WorldPartition"), WpObj) && WpObj && WpObj->IsValid())
+	{
+		bool bIsPartitioned = false;
+		(*WpObj)->TryGetBoolField(TEXT("IsPartitioned"), bIsPartitioned);
+		if (bIsPartitioned && !EditorWorld->GetWorldPartition())
+		{
+			FWorldPartitionConverter::FParameters WpParams;
+			WpParams.bConvertSubLevels = true;
+			WpParams.bEnableStreaming = true;
+			WpParams.bEnableLoadingInEditor = true;
+			WpParams.bUseActorFolders = true;
+			bConvertedWp = FWorldPartitionConverter::Convert(EditorWorld, WpParams);
+			if (bConvertedWp)
+			{
+				UEditorLoadingAndSavingUtils::SaveMap(EditorWorld, MapAssetPath);
+				UE_LOG(LogUExplorerImporter, Display, TEXT("Converted map '%s' to World Partition"), *MapAssetPath);
+			}
+		}
+	}
+
+	UE_LOG(LogUExplorerImporter, Display, TEXT("Saved imported world to new map '%s' (%d actors, %d landscapes, WP=%d)"), *MapAssetPath, Actors->Num(), ImportedLandscapeCount, bConvertedWp ? 1 : 0);
 	return true;
 }
 

@@ -646,6 +646,7 @@ public static class WorldLoader
         Collect("NiagaraComponent");
         Collect("LightComponent");
         Collect("StaticMeshComponent");
+        Collect("LandscapeComponents");
 
         var seen = new HashSet<UObject>(ReferenceEqualityComparer.Instance);
         var compObjects = new List<UObject>();

@@ -30,14 +30,15 @@ public struct FFrozenMemoryImagePtr
             return;
         }
 
-        if (Ar.Game >= GAME_UE5_0)
+        if (Ar.Game >= GAME_UE5_0 && !Ar.UseLegacyFrozenPtrs)
         {
             OffsetFromThis = (long) _packed >> 24;
             TypeIndex = (int) ((_packed & TypeIndexMask) >> 1) - 1;
         }
         else
         {
-            OffsetFromThis = (long) _packed >> 1;
+            OffsetFromThis = (long) (int) (uint) _packed >> 1;
+            TypeIndex = (int) (_packed >> 32) - 1;
         }
 
         if (startPos + OffsetFromThis < 0 || startPos + OffsetFromThis >= Ar.Length)
@@ -76,6 +77,7 @@ public class FMemoryImageArchive : FArchive
     public readonly FArchive InnerArchive;
     public IReadOnlyDictionary<int, (FName, bool)>? Names;
     public FPointerTableBase? PointerTable;
+    public bool UseLegacyFrozenPtrs { get; init; }
     private readonly int ArrayAlign = 4;
 
     public FMemoryImageArchive(FArchive Ar) : base(Ar.Versions)
@@ -448,12 +450,14 @@ public class FMemoryImageArchive : FArchive
 
     public FMaterialUniformPreshaderHeader ReadMaterialUniformPreshaderHeader()
     {
-        return Game switch
-        {
-            >= GAME_UE5_8 => new FMaterialUniformPreshaderHeader_5_8(this),
-            >= GAME_UE5_1 => new FMaterialUniformPreshaderHeader_5_1(this),
-            >= GAME_UE5_0 => new FMaterialUniformPreshaderHeader_5_0(this),
-            _ => new FMaterialUniformPreshaderHeader(this),
-        };
+        if (Game >= GAME_UE5_8)
+            return new FMaterialUniformPreshaderHeader_5_8(this);
+        if (Game >= GAME_UE5_1)
+            return ShaderMapLayout.Branch(this, "UES.Header58", 0, 1) == 1
+                ? new FMaterialUniformPreshaderHeader_5_8(this)
+                : new FMaterialUniformPreshaderHeader_5_1(this);
+        if (Game >= GAME_UE5_0)
+            return new FMaterialUniformPreshaderHeader_5_0(this);
+        return new FMaterialUniformPreshaderHeader(this);
     }
 }

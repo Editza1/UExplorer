@@ -415,6 +415,8 @@ class DxbcVM:
                     vec = [0.0, 0.0, 0.0, 0.0]
                     vec[ax] = 1.0 / env["obj_scale"][ax]
                     return _to_u32_vec(vec)
+                if slot == 9:
+                    return _to_u32_vec([-env["obj_pos"][i] / env["obj_scale"][i] for i in range(3)] + [1.0])
                 if slot == 20:
                     return _to_u32_vec([0.0, 1.0, 0.0, 0.0])
                 if slot == 26:
@@ -423,12 +425,14 @@ class DxbcVM:
                     return _to_u32_vec([0.25, 0.25, 0.25, 0.25])
                 if slot == 34:
                     return _to_u32_vec([0.0, 0.0, 0.0, 0.0])
+                if slot == 114:
+                    return [0, 0, 0, 0]
                 return _to_u32_vec([1.0, 1.0, 1.0, 1.0])
             if base.startswith("cb2[") and self.mat_cb != "cb2":
                 return _to_u32_vec([1.0, 1.0, 1.0, 1.0])
             if base.startswith("cb3[") and self.mat_cb != "cb3":
                 slot = _eval_cb_slot(base[4:-1])
-                if slot in (4, 5) and "Niagara" in str(self.mat.get("PsVertexFactory", "")):
+                if slot in (4, 5, 11) and "Niagara" in str(self.mat.get("PsVertexFactory", "")):
                     return _to_u32_vec([RawU32(0xFFFFFFFF)] * 4)
                 return _to_u32_vec([0.25, 0.25, 0.25, 0.25] if slot == 24 else [1.0, 1.0, 1.0, 1.0])
             if base.startswith("cb4[") and self.mat_cb != "cb4":
@@ -757,10 +761,10 @@ class DxbcVM:
                 a = get_op_f(args[1])
                 set_op_u(args[0], [max(0, int(x)) & 0xFFFFFFFF for x in a])
             elif op == "itof":
-                a = get_op_u(args[1])
+                a = get_op_u(args[1], int_neg=True)
                 set_op_f(args[0], [float(_u2i(x)) for x in a], sat)
             elif op == "utof":
-                a = get_op_u(args[1])
+                a = get_op_u(args[1], int_neg=True)
                 set_op_f(args[0], [float(x) for x in a], sat)
             elif op == "iadd":
                 a, b = get_op_u(args[1], int_neg=True), get_op_u(args[2], int_neg=True)
@@ -931,7 +935,8 @@ class DxbcVM:
                             vec[ax] = 1.0 / env["obj_scale"][ax]
                         elif off_val == 9:
                             vec = [-env["obj_pos"][i] / env["obj_scale"][i] for i in range(3)] + [1.0]
-                        elif off_val == 20:
+                        elif off_val in (20, 21):
+                            # UE4 primitive orientation (36-row layout); match UE5 row 22.
                             vec = [0.0, 1.0, 0.0, 0.0]
                         else:
                             vec = [0.0, 0.0, 0.0, 0.0]
@@ -1151,7 +1156,10 @@ def make_test_envs(mat: dict, input_sig: dict = None):
                 elif sem == "TEXCOORD":
                     inputs[reg] = [u, v, 0.0, 0.0]
                 elif sem.upper() == "SV_POSITION":
-                    inputs[reg] = [twpos[0], twpos[1], twpos[2], 1.0]
+                    if 'MD_PostProcess' in str(mat.get('MaterialDomain', '')):
+                        inputs[reg] = [math.floor(u * 1920) + 0.5, math.floor(v * 1080) + 0.5, 0.0, 1.0]
+                    else:
+                        inputs[reg] = [twpos[0], twpos[1], twpos[2], 1.0]
                 else:
                     inputs[reg] = [0.0, 0.0, 0.0, 1.0]
         else:
@@ -1190,6 +1198,9 @@ def make_test_envs(mat: dict, input_sig: dict = None):
                 70: pre_view + [0.0],
                 129: [0.0, 0.0, 0.0, 0.0],
                 130: [1920.0, 1080.0, 1.0 / 1920.0, 1.0 / 1080.0],
+                # BufferSizeAndInvSize: the fixture uses a full-buffer viewport.
+                132: [1920.0, 1080.0, 1.0 / 1920.0, 1.0 / 1080.0],
+                133: [0.0, 0.0, 1.0, 1.0],  # BufferBilinearUVMinMax
                 135: [1.0, 1.0, 1.0, 1.0],
                 136: [0.0, 0.0, 0.0, 1.0],
                 137: [0.0, 0.0, 0.0, 1.0],
@@ -2162,11 +2173,33 @@ def eval_vs_wpo(mat: dict, env: dict) -> Optional[List[float]]:
             sv_reg = s.split()[1].split(".")[0].split(",")[0]
             break
     vs_env = dict(env)
+    # Skip non-mesh particle GPU-sprite VS lacking ATTRIBUTE0 position (cannot compare against LocalVF without particle buffers)
+    has_attr0 = any(sem == "ATTRIBUTE" and idx == 0 for sem, idx in vs_sig.values())
+    if not has_attr0 or (vs_sig.get("v0", ("", -1))[0] == "SV_VertexID" and vs_sig.get("v1", ("", -1))[0] == "SV_InstanceID"):
+        return None
     vs_inputs = dict(env["inputs"])
     local_pos = [(env["wpos"][i] - env["obj_pos"][i]) / env["obj_scale"][i] for i in range(3)] + [1.0]
-    vs_inputs["v0"] = local_pos
-    vs_inputs["v1"] = [0.0, 0.0, 0.0, 0.0]
-    vs_inputs["v2"] = [0.0, 0.0, 0.0, 0.0]
+    has_ism_xform = all(any(sem == "ATTRIBUTE" and idx == k for sem, idx in vs_sig.values()) for k in (8, 9, 10))
+    if has_ism_xform:
+        # Build InstancedStaticMeshVF inputs from vs_sig instead of leaking PS signature registers
+        vs_inputs = {}
+        op = env["obj_pos"]
+        os_ = env["obj_scale"]
+        for reg, (sem, idx) in vs_sig.items():
+            if sem == "ATTRIBUTE" and idx == 0: vs_inputs[reg] = local_pos
+            elif sem == "ATTRIBUTE" and idx == 1: vs_inputs[reg] = [1.0, 0.0, 0.0, 0.0]
+            elif sem == "ATTRIBUTE" and idx == 2: vs_inputs[reg] = [0.0, 0.0, 1.0, 1.0]
+            elif sem == "ATTRIBUTE" and idx == 3: vs_inputs[reg] = list(env["vcol"])
+            elif sem == "ATTRIBUTE" and idx == 4: vs_inputs[reg] = [env["uv0"][0], env["uv0"][1], 0.0, 0.0]
+            elif sem == "ATTRIBUTE" and idx == 8: vs_inputs[reg] = [os_[0], 0.0, 0.0, op[0]]
+            elif sem == "ATTRIBUTE" and idx == 9: vs_inputs[reg] = [0.0, os_[1], 0.0, op[1]]
+            elif sem == "ATTRIBUTE" and idx == 10: vs_inputs[reg] = [0.0, 0.0, os_[2], op[2]]
+            elif sem == "ATTRIBUTE" and idx == 13: vs_inputs[reg] = [0.0, 1.0, 0.0, 0.0]
+            else: vs_inputs[reg] = [0.0, 0.0, 0.0, 0.0]
+    else:
+        vs_inputs["v0"] = local_pos
+        vs_inputs["v1"] = [0.0, 0.0, 0.0, 0.0]
+        vs_inputs["v2"] = [0.0, 0.0, 0.0, 0.0]
     vs_env["inputs"] = vs_inputs
     vs_vcb = dict(env["view_cb"])
     vs_vcb[0] = [1, 0, 0, 0]

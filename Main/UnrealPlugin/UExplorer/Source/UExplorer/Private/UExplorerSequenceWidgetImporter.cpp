@@ -11,7 +11,15 @@
 #include "Components/ActorComponent.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/Texture2D.h"
+#include "Engine/Font.h"
+#include "Engine/FontFace.h"
+#include "Fonts/CompositeFont.h"
+#include "Curves/CurveBase.h"
+#include "Curves/CurveLinearColorAtlas.h"
+#include "FileHelpers.h"
 #include "Materials/MaterialInterface.h"
+#include "Misc/EngineVersionComparison.h"
+#include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
 #include "UObject/Package.h"
 #include "UObject/UObjectIterator.h"
@@ -30,9 +38,11 @@
 #include "Channels/MovieSceneByteChannel.h"
 #include "Channels/MovieSceneIntegerChannel.h"
 #include "Tracks/MovieScenePropertyTrack.h"
+#include "Tracks/MovieSceneByteTrack.h"
 #include "Tracks/MovieSceneCameraCutTrack.h"
 #include "Sections/MovieSceneCameraCutSection.h"
 #include "Sections/MovieSceneParameterSection.h"
+#include "Animation/MovieSceneWidgetMaterialTrack.h"
 
 #include "WidgetBlueprint.h"
 #include "Blueprint/WidgetTree.h"
@@ -42,9 +52,22 @@
 #include "Components/PanelWidget.h"
 #include "Components/PanelSlot.h"
 #include "Components/Overlay.h"
+#include "Components/Image.h"
+#include "Components/TextBlock.h"
+#include "Components/RichTextBlock.h"
+#include "Components/Border.h"
+#include "Components/Button.h"
+#include "Components/WidgetSwitcher.h"
+#include "Components/SafeZone.h"
+#include "Components/ScaleBox.h"
+#include "Components/ScrollBox.h"
+#include "Components/SizeBox.h"
+#include "Components/VerticalBox.h"
+#include "Components/HorizontalBox.h"
 #include "Components/Visual.h"
 #include "Animation/WidgetAnimation.h"
 #include "Kismet2/KismetEditorUtilities.h"
+#include "UObject/StrongObjectPtr.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogUExplorerSeqWidget, Log, All);
 
@@ -59,7 +82,11 @@ namespace UExplorerSeqWidget
 		TMap<FString, FString> Meshes;          // pak path -> mesh json
 		TMap<FString, FString> Materials;       // pak path -> material json
 		TMap<FString, FString> Textures;        // pak path -> png
+		TMap<FString, FString> TextureJsons;    // pak path -> texture.json
 		TMap<FString, FString> TexturePackages; // pak path -> texture package path
+		TMap<FString, FString> Curves;          // pak path -> curve.json / curve_atlas.json
+		TMap<FString, FString> Fonts;           // pak path -> font.json
+		TMap<FString, FString> FontFaces;       // pak path -> font_face.json
 		TMap<FString, FString> SubSequences;    // pak path -> sequence json
 		TMap<FString, FString> Widgets;         // pak path -> widget json
 		TMap<FString, FString> Resolved;        // pak path -> UE object path (cache)
@@ -398,6 +425,141 @@ namespace UExplorerSeqWidget
 		Ch->AutoSetTangents();
 	}
 
+	static void FillParameterSection(UMovieSceneParameterSection* Param, const FJsonObjPtr& SP)
+	{
+		if (!Param || !SP.IsValid()) return;
+
+		auto GetSubChannel = [](const FJsonObjPtr& Obj, const TCHAR* Field, FExportedChannel& Out) -> bool
+		{
+			const TSharedPtr<FJsonObject>* C = nullptr;
+			return Obj->TryGetObjectField(Field, C) && C && (*C).IsValid() && ParseChannel(*C, Out);
+		};
+		auto ClearAndFillFloat = [](FMovieSceneFloatChannel& Dst, const FExportedChannel& Src)
+		{
+			auto Data = Dst.GetData();
+			while (Data.GetTimes().Num() > 0) Data.RemoveKey(0);
+			FillCurveChannel<FMovieSceneFloatChannel, FMovieSceneFloatValue>(&Dst, Src);
+		};
+
+		const TArray<TSharedPtr<FJsonValue>>* Scalars = nullptr;
+		if (SP->TryGetArrayField(TEXT("ScalarParameterNamesAndCurves"), Scalars) && Scalars)
+		{
+			for (const TSharedPtr<FJsonValue>& E : *Scalars)
+			{
+				const FJsonObjPtr EO = E->AsObject();
+				if (!EO.IsValid()) continue;
+				const FName PName(*EO->GetStringField(TEXT("ParameterName")));
+				FExportedChannel Ch;
+				if (!GetSubChannel(EO, TEXT("ParameterCurve"), Ch)) continue;
+				Param->AddScalarParameterKey(PName, FFrameNumber(0), 0.f);
+				for (FScalarParameterNameAndCurve& Entry : Param->GetScalarParameterNamesAndCurves())
+				{
+					if (Entry.ParameterName == PName)
+					{
+						ClearAndFillFloat(Entry.ParameterCurve, Ch);
+						break;
+					}
+				}
+			}
+		}
+
+		const TArray<TSharedPtr<FJsonValue>>* Bools = nullptr;
+		if (SP->TryGetArrayField(TEXT("BoolParameterNamesAndCurves"), Bools) && Bools)
+		{
+			for (const TSharedPtr<FJsonValue>& E : *Bools)
+			{
+				const FJsonObjPtr EO = E->AsObject();
+				if (!EO.IsValid()) continue;
+				const FName PName(*EO->GetStringField(TEXT("ParameterName")));
+				FExportedChannel Ch;
+				if (!GetSubChannel(EO, TEXT("ParameterCurve"), Ch)) continue;
+				for (const FExportedKey& K : Ch.Keys)
+					Param->AddBoolParameterKey(PName, FFrameNumber(K.Frame), K.Value != 0.0);
+			}
+		}
+
+		const TArray<TSharedPtr<FJsonValue>>* Vec2s = nullptr;
+		if (SP->TryGetArrayField(TEXT("Vector2DParameterNamesAndCurves"), Vec2s) && Vec2s)
+		{
+			for (const TSharedPtr<FJsonValue>& E : *Vec2s)
+			{
+				const FJsonObjPtr EO = E->AsObject();
+				if (!EO.IsValid()) continue;
+				const FName PName(*EO->GetStringField(TEXT("ParameterName")));
+				FExportedChannel X, Y;
+				const bool bX = GetSubChannel(EO, TEXT("XCurve"), X);
+				const bool bY = GetSubChannel(EO, TEXT("YCurve"), Y);
+				if (!bX && !bY) continue;
+				Param->AddVector2DParameterKey(PName, FFrameNumber(0), FVector2D::ZeroVector);
+				for (FVector2DParameterNameAndCurves& Entry : Param->GetVector2DParameterNamesAndCurves())
+				{
+					if (Entry.ParameterName == PName)
+					{
+						if (bX) ClearAndFillFloat(Entry.XCurve, X);
+						if (bY) ClearAndFillFloat(Entry.YCurve, Y);
+						break;
+					}
+				}
+			}
+		}
+
+		const TArray<TSharedPtr<FJsonValue>>* Vecs = nullptr;
+		if (SP->TryGetArrayField(TEXT("VectorParameterNamesAndCurves"), Vecs) && Vecs)
+		{
+			for (const TSharedPtr<FJsonValue>& E : *Vecs)
+			{
+				const FJsonObjPtr EO = E->AsObject();
+				if (!EO.IsValid()) continue;
+				const FName PName(*EO->GetStringField(TEXT("ParameterName")));
+				FExportedChannel X, Y, Z;
+				const bool bX = GetSubChannel(EO, TEXT("XCurve"), X);
+				const bool bY = GetSubChannel(EO, TEXT("YCurve"), Y);
+				const bool bZ = GetSubChannel(EO, TEXT("ZCurve"), Z);
+				if (!bX && !bY && !bZ) continue;
+				Param->AddVectorParameterKey(PName, FFrameNumber(0), FVector::ZeroVector);
+				for (FVectorParameterNameAndCurves& Entry : Param->GetVectorParameterNamesAndCurves())
+				{
+					if (Entry.ParameterName == PName)
+					{
+						if (bX) ClearAndFillFloat(Entry.XCurve, X);
+						if (bY) ClearAndFillFloat(Entry.YCurve, Y);
+						if (bZ) ClearAndFillFloat(Entry.ZCurve, Z);
+						break;
+					}
+				}
+			}
+		}
+
+		const TArray<TSharedPtr<FJsonValue>>* Colors = nullptr;
+		if (SP->TryGetArrayField(TEXT("ColorParameterNamesAndCurves"), Colors) && Colors)
+		{
+			for (const TSharedPtr<FJsonValue>& E : *Colors)
+			{
+				const FJsonObjPtr EO = E->AsObject();
+				if (!EO.IsValid()) continue;
+				const FName PName(*EO->GetStringField(TEXT("ParameterName")));
+				FExportedChannel R, G, B, A;
+				const bool bR = GetSubChannel(EO, TEXT("RedCurve"), R);
+				const bool bG = GetSubChannel(EO, TEXT("GreenCurve"), G);
+				const bool bB = GetSubChannel(EO, TEXT("BlueCurve"), B);
+				const bool bA = GetSubChannel(EO, TEXT("AlphaCurve"), A);
+				if (!bR && !bG && !bB && !bA) continue;
+				Param->AddColorParameterKey(PName, FFrameNumber(0), FLinearColor::White);
+				for (FColorParameterNameAndCurves& Entry : Param->GetColorParameterNamesAndCurves())
+				{
+					if (Entry.ParameterName == PName)
+					{
+						if (bR) ClearAndFillFloat(Entry.RedCurve, R);
+						if (bG) ClearAndFillFloat(Entry.GreenCurve, G);
+						if (bB) ClearAndFillFloat(Entry.BlueCurve, B);
+						if (bA) ClearAndFillFloat(Entry.AlphaCurve, A);
+						break;
+					}
+				}
+			}
+		}
+	}
+
 	static void FillSectionChannels(UMovieSceneSection* Section, const TArray<FExportedChannel>& Channels)
 	{
 		FMovieSceneChannelProxy& Proxy = Section->GetChannelProxy();
@@ -523,6 +685,33 @@ namespace UExplorerSeqWidget
 		{
 			Result = PakPath;
 		}
+		else if (const FString* CurveJson = Ctx.Curves.Find(PakPath))
+		{
+			if (CurveJson->EndsWith(TEXT("curve_atlas.json"), ESearchCase::IgnoreCase))
+			{
+				if (UCurveLinearColorAtlas* A = FUExplorerAssetImporter::ImportCurveAtlasFromJson(*CurveJson))
+					Result = A->GetPathName();
+			}
+			else if (UCurveBase* C = FUExplorerAssetImporter::ImportCurveFromJson(*CurveJson))
+			{
+				Result = C->GetPathName();
+			}
+		}
+		else if (const FString* FontJson = Ctx.Fonts.Find(PakPath))
+		{
+			if (UFont* F = FUExplorerAssetImporter::ImportFontFromJson(*FontJson))
+				Result = F->GetPathName();
+		}
+		else if (const FString* FontFaceJson = Ctx.FontFaces.Find(PakPath))
+		{
+			if (UFontFace* FF = FUExplorerAssetImporter::ImportFontFaceFromJson(*FontFaceJson))
+				Result = FF->GetPathName();
+		}
+		else if (const FString* TexJson = Ctx.TextureJsons.Find(PakPath))
+		{
+			if (UTexture* T = FUExplorerAssetImporter::ImportTextureFromJson(*TexJson))
+				Result = T->GetPathName();
+		}
 		else if (const FString* Png = Ctx.Textures.Find(PakPath))
 		{
 			const FString* Pkg = Ctx.TexturePackages.Find(PakPath);
@@ -595,7 +784,11 @@ ULevelSequence* FUExplorerAssetImporter::ImportLevelSequenceFromJson(const FStri
 	ReadStringMap(Root, TEXT("Meshes"), Ctx.Meshes);
 	ReadStringMap(Root, TEXT("Materials"), Ctx.Materials);
 	ReadStringMap(Root, TEXT("Textures"), Ctx.Textures);
+	ReadStringMap(Root, TEXT("TextureJsons"), Ctx.TextureJsons);
 	ReadStringMap(Root, TEXT("TexturePackagePaths"), Ctx.TexturePackages);
+	ReadStringMap(Root, TEXT("Curves"), Ctx.Curves);
+	ReadStringMap(Root, TEXT("Fonts"), Ctx.Fonts);
+	ReadStringMap(Root, TEXT("FontFaces"), Ctx.FontFaces);
 	ReadStringMap(Root, TEXT("SubSequences"), Ctx.SubSequences);
 
 	const FString Name = Root->GetStringField(TEXT("Name"));
@@ -844,35 +1037,7 @@ ULevelSequence* FUExplorerAssetImporter::ImportLevelSequenceFromJson(const FStri
 			}
 			else if (UMovieSceneParameterSection* Param = Cast<UMovieSceneParameterSection>(Section))
 			{
-				const TArray<TSharedPtr<FJsonValue>>* Scalars = nullptr;
-				if (SP->TryGetArrayField(TEXT("ScalarParameterNamesAndCurves"), Scalars) && Scalars)
-					for (const TSharedPtr<FJsonValue>& E : *Scalars)
-					{
-						const FJsonObjPtr EO = E->AsObject();
-						FString PName = EO->GetStringField(TEXT("ParameterName"));
-						const TSharedPtr<FJsonObject>* Curve = nullptr;
-						FExportedChannel Ch;
-						if (EO->TryGetObjectField(TEXT("ParameterCurve"), Curve) && Curve && ParseChannel(*Curve, Ch))
-							for (const FExportedKey& K : Ch.Keys) Param->AddScalarParameterKey(FName(*PName), FFrameNumber(K.Frame), static_cast<float>(K.Value));
-					}
-				const TArray<TSharedPtr<FJsonValue>>* Colors = nullptr;
-				if (SP->TryGetArrayField(TEXT("ColorParameterNamesAndCurves"), Colors) && Colors)
-					for (const TSharedPtr<FJsonValue>& E : *Colors)
-					{
-						const FJsonObjPtr EO = E->AsObject();
-						FString PName = EO->GetStringField(TEXT("ParameterName"));
-						FExportedChannel R, G, B, A;
-						auto Get = [&](const TCHAR* F, FExportedChannel& Out) { const TSharedPtr<FJsonObject>* C = nullptr; if (EO->TryGetObjectField(F, C) && C) ParseChannel(*C, Out); };
-						Get(TEXT("RedCurve"), R); Get(TEXT("GreenCurve"), G); Get(TEXT("BlueCurve"), B); Get(TEXT("AlphaCurve"), A);
-						for (int32 k = 0; k < R.Keys.Num(); ++k)
-						{
-							const FLinearColor Col(static_cast<float>(R.Keys[k].Value),
-								static_cast<float>(G.Keys.IsValidIndex(k) ? G.Keys[k].Value : 0.0),
-								static_cast<float>(B.Keys.IsValidIndex(k) ? B.Keys[k].Value : 0.0),
-								static_cast<float>(A.Keys.IsValidIndex(k) ? A.Keys[k].Value : 1.0));
-							Param->AddColorParameterKey(FName(*PName), FFrameNumber(R.Keys[k].Frame), Col);
-						}
-					}
+				FillParameterSection(Param, SP);
 			}
 			else
 			{
@@ -916,6 +1081,7 @@ ULevelSequence* FUExplorerAssetImporter::ImportLevelSequenceFromJson(const FStri
 		ImportTrack(Cut, nullptr);
 
 	Sequence->MarkPackageDirty();
+	UEditorLoadingAndSavingUtils::SavePackages({ Sequence->GetOutermost() }, false);
 	InProgress.Remove(SequenceJsonPath);
 	UE_LOG(LogUExplorerSeqWidget, Log, TEXT("Imported Level Sequence '%s' (%d bindings, tick %d/%d)"), *Sequence->GetName(), GuidMap.Num(), Tick.Numerator, Tick.Denominator);
 	return Sequence;
@@ -925,7 +1091,86 @@ ULevelSequence* FUExplorerAssetImporter::ImportLevelSequenceFromJson(const FStri
 
 namespace UExplorerSeqWidget
 {
-	static const TSet<FString> WidgetPropSkip = { TEXT("Slot"), TEXT("Slots"), TEXT("WidgetTree"), TEXT("Font") };
+	static const TSet<FString> WidgetPropSkip = { TEXT("Slot"), TEXT("Slots"), TEXT("WidgetTree"), TEXT("Font"), TEXT("Style"), TEXT("ScrollStyle") };
+
+	static FJsonObjPtr SanitizeFontJson(const FJsonObjPtr& FontObj, FRefContext& Ctx)
+	{
+		if (!FontObj.IsValid()) return nullptr;
+		FJsonObjPtr Copy = MakeShared<FJsonObject>(*FontObj);
+		FString FontRef;
+		const TSharedPtr<FJsonObject>* FO = nullptr;
+		bool bHasResolvedFont = false;
+		if (Copy->TryGetObjectField(TEXT("FontObject"), FO) && FO && (*FO).IsValid() &&
+			(*FO)->TryGetStringField(TEXT("$ref"), FontRef) && !FontRef.IsEmpty() && FontRef != TEXT("None"))
+		{
+			bHasResolvedFont = FontRef.StartsWith(TEXT("/Engine/")) || !ResolveRef(FontRef, TEXT("Font"), Ctx).IsEmpty();
+		}
+		if (!bHasResolvedFont)
+		{
+			Copy->RemoveField(TEXT("FontObject"));
+			FString Typeface;
+			if (Copy->TryGetStringField(TEXT("TypefaceFontName"), Typeface))
+			{
+				if (Typeface.Contains(TEXT("Bold"), ESearchCase::IgnoreCase) ||
+					Typeface.Contains(TEXT("Black"), ESearchCase::IgnoreCase) ||
+					Typeface.Contains(TEXT("Heavy"), ESearchCase::IgnoreCase))
+					Copy->SetStringField(TEXT("TypefaceFontName"), TEXT("Bold"));
+				else if (Typeface.Contains(TEXT("Light"), ESearchCase::IgnoreCase) ||
+						 Typeface.Contains(TEXT("Thin"), ESearchCase::IgnoreCase))
+					Copy->SetStringField(TEXT("TypefaceFontName"), TEXT("Light"));
+				else if (Typeface.Contains(TEXT("Italic"), ESearchCase::IgnoreCase))
+					Copy->SetStringField(TEXT("TypefaceFontName"), TEXT("Italic"));
+				else
+					Copy->SetStringField(TEXT("TypefaceFontName"), TEXT("Regular"));
+			}
+		}
+		else
+		{
+			FString Typeface;
+			if (Copy->TryGetStringField(TEXT("TypefaceFontName"), Typeface) &&
+				(Typeface.IsEmpty() || Typeface.Equals(TEXT("None"), ESearchCase::IgnoreCase)))
+				Copy->RemoveField(TEXT("TypefaceFontName"));
+		}
+		double SizeVal = 0.0;
+		if (Copy->TryGetNumberField(TEXT("Size"), SizeVal) && SizeVal <= 0.0)
+			Copy->RemoveField(TEXT("Size"));
+		Copy->RemoveField(TEXT("FontMaterial"));
+		return Copy;
+	}
+
+	static bool ReadLinearColorFromJson(const FJsonObjPtr& Obj, FLinearColor& Out)
+	{
+		if (!Obj.IsValid()) return false;
+		const TSharedPtr<FJsonObject>* Spec = nullptr;
+		const FJsonObjPtr Src = (Obj->TryGetObjectField(TEXT("SpecifiedColor"), Spec) && Spec && (*Spec).IsValid()) ? *Spec : Obj;
+		double R = 0.0, G = 0.0, B = 0.0, A = 1.0;
+		const bool bHasAny = Src->TryGetNumberField(TEXT("R"), R) | Src->TryGetNumberField(TEXT("G"), G) |
+			Src->TryGetNumberField(TEXT("B"), B) | Src->TryGetNumberField(TEXT("A"), A);
+		if (!bHasAny) return false;
+		Out = FLinearColor(static_cast<float>(R), static_cast<float>(G), static_cast<float>(B), static_cast<float>(A));
+		return true;
+	}
+
+	static bool ReadMarginFromJson(const FJsonObjPtr& Obj, FMargin& Out)
+	{
+		if (!Obj.IsValid()) return false;
+		double L = 0.0, T = 0.0, R = 0.0, B = 0.0;
+		const bool bHasAny = Obj->TryGetNumberField(TEXT("Left"), L) | Obj->TryGetNumberField(TEXT("Top"), T) |
+			Obj->TryGetNumberField(TEXT("Right"), R) | Obj->TryGetNumberField(TEXT("Bottom"), B);
+		if (!bHasAny) return false;
+		Out = FMargin(static_cast<float>(L), static_cast<float>(T), static_cast<float>(R), static_cast<float>(B));
+		return true;
+	}
+
+	static FJsonObjPtr GetStyleProps(const FJsonObjPtr& Props)
+	{
+		if (!Props.IsValid()) return nullptr;
+		const TSharedPtr<FJsonObject>* StyleObj = nullptr;
+		if (!Props->TryGetObjectField(TEXT("Style"), StyleObj) || !StyleObj || !(*StyleObj).IsValid()) return nullptr;
+		const TSharedPtr<FJsonObject>* StyleProps = nullptr;
+		if (!(*StyleObj)->TryGetObjectField(TEXT("$styleProps"), StyleProps) || !StyleProps || !(*StyleProps).IsValid()) return nullptr;
+		return *StyleProps;
+	}
 
 	static void ApplyFont(UWidget* W, const FJsonObjPtr& Props, FRefContext& Ctx)
 	{
@@ -934,15 +1179,12 @@ namespace UExplorerSeqWidget
 		if (!Props->TryGetObjectField(TEXT("Font"), Font) || !Font) return;
 		FProperty* Prop = W->GetClass()->FindPropertyByName(TEXT("Font"));
 		if (!Prop) return;
-		TSharedPtr<FJsonObject> Copy = MakeShared<FJsonObject>(**Font);
-		FString FontRef;
-		const TSharedPtr<FJsonObject>* FO = nullptr;
-		if (Copy->TryGetObjectField(TEXT("FontObject"), FO) && FO && (*FO)->TryGetStringField(TEXT("$ref"), FontRef) && !FontRef.StartsWith(TEXT("/Engine/")))
-			Copy->RemoveField(TEXT("FontObject"));
-		Copy->RemoveField(TEXT("FontMaterial"));
+		FJsonObjPtr Copy = SanitizeFontJson(*Font, Ctx);
+		if (!Copy.IsValid() || Copy->Values.Num() == 0) return;
 		bool bOk = false;
 		const FString Text = ToImportText(MakeShared<FJsonValueObject>(Copy), Ctx, bOk);
-		if (bOk) Prop->ImportText_Direct(*Text, Prop->ContainerPtrToValuePtr<void>(W), W, PPF_None);
+		if (bOk && !Text.IsEmpty() && Text != TEXT("()"))
+			Prop->ImportText_Direct(*Text, Prop->ContainerPtrToValuePtr<void>(W), W, PPF_None);
 	}
 
 	static bool IsUsableWidgetClass(const UClass* Cls, const UWidgetTree* Tree)
@@ -964,6 +1206,227 @@ namespace UExplorerSeqWidget
 			}
 		}
 		return true;
+	}
+
+	static UClass* FindFallbackWidgetClass(const FString& ClassName)
+	{
+		if (ClassName.IsEmpty()) return UOverlay::StaticClass();
+		if (ClassName.Contains(TEXT("RichText"), ESearchCase::IgnoreCase)) return URichTextBlock::StaticClass();
+		if (ClassName.Contains(TEXT("TextBlock"), ESearchCase::IgnoreCase) || ClassName.Contains(TEXT("NumericText"), ESearchCase::IgnoreCase) || ClassName.EndsWith(TEXT("Text"), ESearchCase::IgnoreCase)) return UTextBlock::StaticClass();
+		if (ClassName.Contains(TEXT("LazyImage"), ESearchCase::IgnoreCase) || ClassName.EndsWith(TEXT("Image"), ESearchCase::IgnoreCase)) return UImage::StaticClass();
+		if (ClassName.Contains(TEXT("Switcher"), ESearchCase::IgnoreCase)) return UWidgetSwitcher::StaticClass();
+		if (ClassName.EndsWith(TEXT("Button"), ESearchCase::IgnoreCase) || ClassName.Contains(TEXT("ButtonBase"), ESearchCase::IgnoreCase) || ClassName.Contains(TEXT("ButtonLegacy"), ESearchCase::IgnoreCase)) return UButton::StaticClass();
+		if (ClassName.EndsWith(TEXT("Border"), ESearchCase::IgnoreCase)) return UBorder::StaticClass();
+		if (ClassName.Contains(TEXT("SafeZone"), ESearchCase::IgnoreCase)) return USafeZone::StaticClass();
+		if (ClassName.Contains(TEXT("ScaleBox"), ESearchCase::IgnoreCase)) return UScaleBox::StaticClass();
+		if (ClassName.Contains(TEXT("ScrollBox"), ESearchCase::IgnoreCase)) return UScrollBox::StaticClass();
+		if (ClassName.Contains(TEXT("SizeBox"), ESearchCase::IgnoreCase)) return USizeBox::StaticClass();
+		if (ClassName.Contains(TEXT("VerticalBox"), ESearchCase::IgnoreCase)) return UVerticalBox::StaticClass();
+		if (ClassName.Contains(TEXT("HorizontalBox"), ESearchCase::IgnoreCase)) return UHorizontalBox::StaticClass();
+		return UOverlay::StaticClass();
+	}
+
+	static void ApplyTextStyleFallback(UWidget* W, const FJsonObjPtr& Props, FRefContext& Ctx)
+	{
+		UTextBlock* TB = Cast<UTextBlock>(W);
+		if (!TB) return;
+		const FJsonObjPtr StyleProps = GetStyleProps(Props);
+		if (!StyleProps.IsValid()) return;
+
+		// Match UCommonTextBlock::UpdateFromStyle(): Style drives font / color / shadow / margin / line height / strike brush,
+		// replacing cooked designer sentinels such as ColorAndOpacity=(1,0,1,1).
+		const TSharedPtr<FJsonObject>* FontObj = nullptr;
+		if (StyleProps->TryGetObjectField(TEXT("Font"), FontObj) && FontObj && (*FontObj).IsValid())
+		{
+			FJsonObjPtr Copy = SanitizeFontJson(*FontObj, Ctx);
+			if (Copy.IsValid() && Copy->Values.Num() > 0)
+			{
+				if (FProperty* FontProp = TB->GetClass()->FindPropertyByName(TEXT("Font")))
+				{
+					bool bOk = false;
+					const FString Text = ToImportText(MakeShared<FJsonValueObject>(Copy), Ctx, bOk);
+					if (bOk && !Text.IsEmpty() && Text != TEXT("()"))
+						FontProp->ImportText_Direct(*Text, FontProp->ContainerPtrToValuePtr<void>(TB), TB, PPF_None);
+				}
+			}
+		}
+
+		bool bAppliedColor = false;
+		const TSharedPtr<FJsonObject>* ColorObj = nullptr;
+		if (StyleProps->TryGetObjectField(TEXT("Color"), ColorObj) && ColorObj && (*ColorObj).IsValid())
+		{
+			FLinearColor Col = FLinearColor::White;
+			if (ReadLinearColorFromJson(*ColorObj, Col))
+			{
+				TB->SetColorAndOpacity(FSlateColor(Col));
+				bAppliedColor = true;
+			}
+		}
+		if (!bAppliedColor)
+		{
+			const FLinearColor Cur = TB->GetColorAndOpacity().GetSpecifiedColor();
+			if (Cur.R >= 0.99f && Cur.G <= 0.01f && Cur.B >= 0.99f && Cur.A >= 0.99f)
+				TB->SetColorAndOpacity(FSlateColor(FLinearColor::White));
+		}
+
+		bool bUsesDropShadow = true;
+		const bool bHasShadowFlag = StyleProps->TryGetBoolField(TEXT("bUsesDropShadow"), bUsesDropShadow);
+		if (bHasShadowFlag && !bUsesDropShadow)
+		{
+			TB->SetShadowOffset(FVector2D::ZeroVector);
+			TB->SetShadowColorAndOpacity(FLinearColor::Transparent);
+		}
+		else
+		{
+			const TSharedPtr<FJsonObject>* ShOff = nullptr;
+			if (StyleProps->TryGetObjectField(TEXT("ShadowOffset"), ShOff) && ShOff && (*ShOff).IsValid())
+			{
+				double X = 0.0, Y = 0.0;
+				(*ShOff)->TryGetNumberField(TEXT("X"), X);
+				(*ShOff)->TryGetNumberField(TEXT("Y"), Y);
+				TB->SetShadowOffset(FVector2D(X, Y));
+			}
+			const TSharedPtr<FJsonObject>* ShCol = nullptr;
+			if ((StyleProps->TryGetObjectField(TEXT("ShadowColor"), ShCol) ||
+				 StyleProps->TryGetObjectField(TEXT("ShadowColorAndOpacity"), ShCol)) && ShCol && (*ShCol).IsValid())
+			{
+				FLinearColor Col = FLinearColor::Black;
+				if (ReadLinearColorFromJson(*ShCol, Col))
+					TB->SetShadowColorAndOpacity(Col);
+			}
+		}
+
+		const TSharedPtr<FJsonObject>* MarginObj = nullptr;
+		if (StyleProps->TryGetObjectField(TEXT("Margin"), MarginObj) && MarginObj && (*MarginObj).IsValid())
+		{
+			FMargin M;
+			if (ReadMarginFromJson(*MarginObj, M))
+				TB->SetMargin(M);
+		}
+
+		double LineHeight = 0.0;
+		if (StyleProps->TryGetNumberField(TEXT("LineHeightPercentage"), LineHeight) && LineHeight > 0.0)
+			TB->SetLineHeightPercentage(static_cast<float>(LineHeight));
+
+		bool bApplyBottom = true;
+		if (StyleProps->TryGetBoolField(TEXT("ApplyLineHeightToBottomLine"), bApplyBottom))
+			TB->SetApplyLineHeightToBottomLine(bApplyBottom);
+
+		const TSharedPtr<FJsonObject>* StrikeObj = nullptr;
+		if (StyleProps->TryGetObjectField(TEXT("StrikeBrush"), StrikeObj) && StrikeObj && (*StrikeObj).IsValid())
+		{
+			if (FProperty* StrikeProp = TB->GetClass()->FindPropertyByName(TEXT("StrikeBrush")))
+			{
+				bool bOk = false;
+				const FString Text = ToImportText(MakeShared<FJsonValueObject>(*StrikeObj), Ctx, bOk);
+				if (bOk && !Text.IsEmpty() && Text != TEXT("()"))
+					StrikeProp->ImportText_Direct(*Text, StrikeProp->ContainerPtrToValuePtr<void>(TB), TB, PPF_None);
+			}
+		}
+	}
+
+	static void ApplyBorderStyleFallback(UWidget* W, const FJsonObjPtr& Props, FRefContext& Ctx)
+	{
+		UBorder* Border = Cast<UBorder>(W);
+		if (!Border) return;
+		const FJsonObjPtr StyleProps = GetStyleProps(Props);
+		if (!StyleProps.IsValid()) return;
+
+		// Match UCommonBorder::SynchronizeProperties(): Style->Background overrides Background.
+		const TSharedPtr<FJsonObject>* BgObj = nullptr;
+		if (StyleProps->TryGetObjectField(TEXT("Background"), BgObj) && BgObj && (*BgObj).IsValid())
+		{
+			if (FProperty* BgProp = Border->GetClass()->FindPropertyByName(TEXT("Background")))
+			{
+				bool bOk = false;
+				const FString Text = ToImportText(MakeShared<FJsonValueObject>(*BgObj), Ctx, bOk);
+				if (bOk && !Text.IsEmpty() && Text != TEXT("()"))
+					BgProp->ImportText_Direct(*Text, BgProp->ContainerPtrToValuePtr<void>(Border), Border, PPF_None);
+			}
+			// UCommonBorder initializes Background.DrawAs = NoDrawType, while FSlateBrush defaults to Image;
+			// styles that omit DrawAs rely on Image when ResourceObject is assigned.
+			if (!(*BgObj)->HasField(TEXT("DrawAs")) && (*BgObj)->HasField(TEXT("ResourceObject")) &&
+				Border->Background.GetResourceObject() != nullptr &&
+				Border->Background.DrawAs == ESlateBrushDrawType::NoDrawType)
+			{
+				Border->Background.DrawAs = ESlateBrushDrawType::Image;
+			}
+		}
+
+		if (!Props->HasField(TEXT("Padding")))
+		{
+			const TSharedPtr<FJsonObject>* PadObj = nullptr;
+			if ((StyleProps->TryGetObjectField(TEXT("ContentPadding"), PadObj) ||
+				 StyleProps->TryGetObjectField(TEXT("Padding"), PadObj)) && PadObj && (*PadObj).IsValid())
+			{
+				FMargin M;
+				if (ReadMarginFromJson(*PadObj, M))
+					Border->SetPadding(M);
+			}
+		}
+		if (!Props->HasField(TEXT("BrushColor")))
+		{
+			const TSharedPtr<FJsonObject>* ColObj = nullptr;
+			if (StyleProps->TryGetObjectField(TEXT("BrushColor"), ColObj) && ColObj && (*ColObj).IsValid())
+			{
+				FLinearColor Col = FLinearColor::White;
+				if (ReadLinearColorFromJson(*ColObj, Col))
+					Border->SetBrushColor(Col);
+			}
+		}
+		static const TSet<FString> AlignProps = { TEXT("HorizontalAlignment"), TEXT("VerticalAlignment") };
+		for (const FString& AP : AlignProps)
+		{
+			if (!Props->HasField(AP) && StyleProps->HasField(AP))
+			{
+				const TSet<FString> Only = { AP };
+				ApplyProperties(Border, StyleProps, Ctx, {}, &Only);
+			}
+		}
+	}
+
+	static void ApplyButtonStyleFallback(UWidget* W, const FJsonObjPtr& Props, FRefContext& Ctx)
+	{
+		UButton* Button = Cast<UButton>(W);
+		if (!Button || Props->HasField(TEXT("WidgetStyle"))) return;
+		const FJsonObjPtr StyleProps = GetStyleProps(Props);
+		if (!StyleProps.IsValid()) return;
+
+		FJsonObjPtr Built = MakeShared<FJsonObject>();
+		auto CopyField = [&](const TCHAR* SrcKey, const TCHAR* DstKey)
+		{
+			if (TSharedPtr<FJsonValue> V = StyleProps->TryGetField(SrcKey); V.IsValid() && !V->IsNull())
+				Built->SetField(DstKey, V);
+		};
+
+		bool bSingleMat = false;
+		if (StyleProps->TryGetBoolField(TEXT("bSingleMaterial"), bSingleMat) && bSingleMat && StyleProps->HasField(TEXT("SingleMaterialBrush")))
+		{
+			CopyField(TEXT("SingleMaterialBrush"), TEXT("Normal"));
+			CopyField(TEXT("SingleMaterialBrush"), TEXT("Hovered"));
+			CopyField(TEXT("SingleMaterialBrush"), TEXT("Pressed"));
+			CopyField(TEXT("SingleMaterialBrush"), TEXT("Disabled"));
+		}
+		else
+		{
+			CopyField(TEXT("NormalBase"), TEXT("Normal"));
+			CopyField(TEXT("NormalHovered"), TEXT("Hovered"));
+			CopyField(TEXT("NormalPressed"), TEXT("Pressed"));
+			CopyField(TEXT("Disabled"), TEXT("Disabled"));
+		}
+		if (StyleProps->HasField(TEXT("ButtonPadding"))) CopyField(TEXT("ButtonPadding"), TEXT("NormalPadding"));
+		else CopyField(TEXT("NormalPadding"), TEXT("NormalPadding"));
+		if (StyleProps->HasField(TEXT("CustomPadding"))) CopyField(TEXT("CustomPadding"), TEXT("PressedPadding"));
+		else CopyField(TEXT("PressedPadding"), TEXT("PressedPadding"));
+
+		if (Built->Values.Num() == 0) return;
+		if (FProperty* StyleProp = Button->GetClass()->FindPropertyByName(TEXT("WidgetStyle")))
+		{
+			bool bOk = false;
+			const FString Text = ToImportText(MakeShared<FJsonValueObject>(Built), Ctx, bOk);
+			if (bOk && !Text.IsEmpty() && Text != TEXT("()"))
+				StyleProp->ImportText_Direct(*Text, StyleProp->ContainerPtrToValuePtr<void>(Button), Button, PPF_None);
+		}
 	}
 
 	static UWidget* BuildWidget(UWidgetTree* Tree, const FJsonObjPtr& Node, FRefContext& Ctx, int32 Depth = 0)
@@ -990,8 +1453,8 @@ namespace UExplorerSeqWidget
 		if (!IsUsableWidgetClass(Cls, Tree)) Cls = FindClassByName(ClassName);
 		if (!IsUsableWidgetClass(Cls, Tree))
 		{
-			UE_LOG(LogUExplorerSeqWidget, Warning, TEXT("Widget '%s': class '%s' not usable here, replaced by an Overlay"), *Name, *ClassName);
-			Cls = UOverlay::StaticClass();
+			Cls = FindFallbackWidgetClass(ClassName);
+			UE_LOG(LogUExplorerSeqWidget, Warning, TEXT("Widget '%s': class '%s' not usable here, mapped to '%s'"), *Name, *ClassName, *Cls->GetName());
 		}
 		// widget names must be unique inside the tree; reusing a live name would replace (and free) that widget
 		FName WidgetName = FName(*SanitizeObjectName(Name));
@@ -999,12 +1462,17 @@ namespace UExplorerSeqWidget
 			WidgetName = MakeUniqueObjectName(Tree, Cls, WidgetName.IsNone() ? FName(*Cls->GetName()) : WidgetName);
 		UWidget* W = Tree->ConstructWidget<UWidget>(Cls, WidgetName);
 		if (!IsValid(W)) return nullptr;
+		// Keep W rooted against GC triggered by nested WidgetBlueprint CompileBlueprint/SavePackages calls
+		TStrongObjectPtr<UWidget> GuardW(W);
 
 		const TSharedPtr<FJsonObject>* Props = nullptr;
 		if (Node->TryGetObjectField(TEXT("Properties"), Props) && Props)
 		{
 			ApplyProperties(W, *Props, Ctx, WidgetPropSkip);
 			ApplyFont(W, *Props, Ctx);
+			ApplyTextStyleFallback(W, *Props, Ctx);
+			ApplyBorderStyleFallback(W, *Props, Ctx);
+			ApplyButtonStyleFallback(W, *Props, Ctx);
 		}
 
 		const TArray<TSharedPtr<FJsonValue>>* Children = nullptr;
@@ -1016,13 +1484,14 @@ namespace UExplorerSeqWidget
 				{
 					const FJsonObjPtr CO = CV->AsObject();
 					if (!CO.IsValid()) continue;
-					if (!Panel->CanAddMoreChildren())
+					if (!IsValid(Panel) || !Panel->CanAddMoreChildren())
 					{
-						UE_LOG(LogUExplorerSeqWidget, Warning, TEXT("'%s' (%s) takes a single child; extra child skipped"), *Panel->GetName(), *Panel->GetClass()->GetName());
+						UE_LOG(LogUExplorerSeqWidget, Warning, TEXT("'%s' (%s) takes a single child; extra child skipped"), IsValid(Panel) ? *Panel->GetName() : TEXT("null"), IsValid(Panel) ? *Panel->GetClass()->GetName() : TEXT("null"));
 						break;
 					}
 					UWidget* Child = BuildWidget(Tree, CO, Ctx, Depth + 1);
-					if (!IsValid(Child) || Child == Panel) continue;
+					if (!IsValid(Child) || Child == Panel || !IsValid(Panel)) continue;
+					TStrongObjectPtr<UWidget> GuardChild(Child);
 					if (Child->Slot && !IsValid(Child->Slot)) Child->Slot = nullptr;
 					if (UPanelSlot* PanelSlot = Panel->AddChild(Child))
 					{
@@ -1052,7 +1521,11 @@ UWidgetBlueprint* FUExplorerAssetImporter::ImportWidgetFromJson(const FString& W
 	FRefContext Ctx;
 	ReadStringMap(Root, TEXT("Materials"), Ctx.Materials);
 	ReadStringMap(Root, TEXT("Textures"), Ctx.Textures);
+	ReadStringMap(Root, TEXT("TextureJsons"), Ctx.TextureJsons);
 	ReadStringMap(Root, TEXT("TexturePackagePaths"), Ctx.TexturePackages);
+	ReadStringMap(Root, TEXT("Curves"), Ctx.Curves);
+	ReadStringMap(Root, TEXT("Fonts"), Ctx.Fonts);
+	ReadStringMap(Root, TEXT("FontFaces"), Ctx.FontFaces);
 	ReadStringMap(Root, TEXT("Widgets"), Ctx.Widgets);
 
 	const FString Name = SanitizeAssetName(Root->GetStringField(TEXT("Name")));
@@ -1076,7 +1549,27 @@ UWidgetBlueprint* FUExplorerAssetImporter::ImportWidgetFromJson(const FString& W
 		FAssetRegistryModule::AssetCreated(WBP);
 	}
 	InProgress.Add(WidgetJsonPath, WBP);
+	TStrongObjectPtr<UWidgetBlueprint> GuardWBP(WBP);
+
+	// Import child Widget Blueprints first so their CompileBlueprint() calls never run while this WBP's WidgetTree is half-built.
+	for (const auto& Pair : Ctx.Widgets)
+	{
+		if (!Pair.Value.IsEmpty())
+			ResolveRef(Pair.Key, TEXT("WidgetBlueprintGeneratedClass"), Ctx);
+	}
+
 	WBP->Modify();
+
+	const TMap<FName, FGuid> SavedGuids = WBP->WidgetVariableNameToGuidMap;
+	WBP->WidgetVariableNameToGuidMap.Empty();
+	WBP->GeneratedVariables.Empty();
+
+	for (UWidgetAnimation* OldAnim : WBP->Animations)
+	{
+		if (OldAnim)
+			OldAnim->Rename(nullptr, GetTransientPackage(), REN_DontCreateRedirectors | REN_NonTransactional);
+	}
+	WBP->Animations.Empty();
 
 	UWidgetTree* Tree = WBP->WidgetTree;
 	TArray<UWidget*> Old;
@@ -1093,6 +1586,64 @@ UWidgetBlueprint* FUExplorerAssetImporter::ImportWidgetFromJson(const FString& W
 	if (Root->TryGetObjectField(TEXT("Root"), RootNode) && RootNode)
 		Tree->RootWidget = BuildWidget(Tree, *RootNode, Ctx);
 
+	auto EnsureWidgetGuids = [&SavedGuids](UWidgetBlueprint* BP)
+	{
+		if (!BP) return;
+		TSet<FName> ValidNames;
+		if (BP->WidgetTree)
+		{
+			TArray<UWidget*> AllW;
+			BP->WidgetTree->GetAllWidgets(AllW);
+			for (UWidget* WG : AllW)
+			{
+				if (WG)
+				{
+					ValidNames.Add(WG->GetFName());
+				}
+			}
+		}
+		for (UWidgetAnimation* A : BP->Animations)
+		{
+			if (A)
+			{
+				ValidNames.Add(A->GetFName());
+			}
+		}
+
+		TSet<FGuid> UsedGuids;
+		for (auto It = BP->WidgetVariableNameToGuidMap.CreateIterator(); It; ++It)
+		{
+			if (!ValidNames.Contains(It.Key()))
+			{
+				It.RemoveCurrent();
+				continue;
+			}
+			if (!It.Value().IsValid() || UsedGuids.Contains(It.Value()))
+			{
+				It.Value() = FGuid::NewGuid();
+			}
+			UsedGuids.Add(It.Value());
+		}
+
+		for (const FName& VName : ValidNames)
+		{
+			if (!BP->WidgetVariableNameToGuidMap.Contains(VName))
+			{
+				FGuid NewGuid;
+				if (const FGuid* Prev = SavedGuids.Find(VName); Prev && Prev->IsValid() && !UsedGuids.Contains(*Prev))
+					NewGuid = *Prev;
+				else
+					NewGuid = FGuid::NewGuid();
+				BP->WidgetVariableNameToGuidMap.Add(VName, NewGuid);
+				UsedGuids.Add(NewGuid);
+			}
+		}
+
+		// Clear generated variables so WidgetBlueprintCompiler regenerates them cleanly on re-import
+		BP->GeneratedVariables.Empty();
+	};
+
+	EnsureWidgetGuids(WBP);
 	FKismetEditorUtilities::CompileBlueprint(WBP);
 
 	// UserWidget defaults (ColorAndOpacity, Padding, ...) on the generated class default object
@@ -1108,10 +1659,455 @@ UWidgetBlueprint* FUExplorerAssetImporter::ImportWidgetFromJson(const FString& W
 
 	const TArray<TSharedPtr<FJsonValue>>* Anims = nullptr;
 	if (Root->TryGetArrayField(TEXT("Animations"), Anims) && Anims && Anims->Num() > 0)
-		UE_LOG(LogUExplorerSeqWidget, Warning, TEXT("Widget '%s' has %d animations: widget animation import is not implemented yet"), *Name, Anims->Num());
+	{
+		for (UWidgetAnimation* OldAnim : WBP->Animations)
+		{
+			if (OldAnim)
+			{
+				WBP->WidgetVariableNameToGuidMap.Remove(OldAnim->GetFName());
+				OldAnim->Rename(nullptr, GetTransientPackage(), REN_DontCreateRedirectors | REN_NonTransactional);
+			}
+		}
+		WBP->Animations.Empty();
+		for (const TSharedPtr<FJsonValue>& AV : *Anims)
+		{
+			const FJsonObjPtr AO = AV->AsObject();
+			if (!AO.IsValid()) continue;
+			const FString AnimName = SanitizeObjectName(AO->GetStringField(TEXT("Name")));
+			const TSharedPtr<FJsonObject>* MsObj = nullptr;
+			if (!AO->TryGetObjectField(TEXT("MovieScene"), MsObj) || !MsObj || !(*MsObj).IsValid()) continue;
+			const FJsonObjPtr MS = *MsObj;
+
+			UWidgetAnimation* Anim = NewObject<UWidgetAnimation>(WBP, FName(*AnimName), RF_Transactional);
+			Anim->MovieScene = NewObject<UMovieScene>(Anim, FName(TEXT("MovieScene")), RF_Transactional);
+			UMovieScene* MovieScene = Anim->MovieScene;
+			const FFrameRate Tick = ParseRate(MS, TEXT("TickResolution"), FFrameRate(24000, 1));
+			const FFrameRate Display = ParseRate(MS, TEXT("DisplayRate"), FFrameRate(30, 1));
+			MovieScene->SetTickResolutionDirectly(Tick);
+			MovieScene->SetDisplayRate(Display);
+			TRange<FFrameNumber> Playback;
+			if (ParseFrameRange(MS, TEXT("PlaybackRange"), Playback) && Playback.HasLowerBound() && Playback.HasUpperBound())
+				MovieScene->SetPlaybackRange(Playback.GetLowerBoundValue(), (Playback.GetUpperBoundValue() - Playback.GetLowerBoundValue()).Value);
+
+			TMap<FGuid, FJsonObjPtr> ExportedBindings;
+			const TSharedPtr<FJsonObject>* AnimProps = nullptr;
+			if (AO->TryGetObjectField(TEXT("Properties"), AnimProps) && AnimProps && (*AnimProps).IsValid())
+			{
+				const TArray<TSharedPtr<FJsonValue>>* ABs = nullptr;
+				if ((*AnimProps)->TryGetArrayField(TEXT("AnimationBindings"), ABs) && ABs)
+				{
+					for (const TSharedPtr<FJsonValue>& ABV : *ABs)
+					{
+						const FJsonObjPtr ABO = ABV->AsObject();
+						if (!ABO.IsValid()) continue;
+						FString GuidStr;
+						if (ABO->TryGetStringField(TEXT("AnimationGuid"), GuidStr))
+						{
+							const FGuid G = ParseGuid(GuidStr);
+							if (G.IsValid()) ExportedBindings.Add(G, ABO);
+						}
+					}
+				}
+			}
+
+			TMap<FGuid, FGuid> GuidMap;
+			const TArray<TSharedPtr<FJsonValue>>* Possessables = nullptr;
+			if (MS->TryGetArrayField(TEXT("Possessables"), Possessables) && Possessables)
+			{
+				for (const TSharedPtr<FJsonValue>& PV : *Possessables)
+				{
+					const FJsonObjPtr P = PV->AsObject();
+					if (!P.IsValid()) continue;
+					const FGuid OldGuid = ParseGuid(P->GetStringField(TEXT("Guid")));
+					const FString PossName = P->GetStringField(TEXT("Name"));
+
+					FString WidgetNameStr = PossName;
+					FString SlotWidgetNameStr;
+					bool bIsRootWidget = false;
+					if (const FJsonObjPtr* ABO = ExportedBindings.Find(OldGuid); ABO && (*ABO).IsValid())
+					{
+						FString WName;
+						if ((*ABO)->TryGetStringField(TEXT("WidgetName"), WName) && !WName.IsEmpty() && !WName.Equals(TEXT("None"), ESearchCase::IgnoreCase))
+							WidgetNameStr = WName;
+						FString SName;
+						if ((*ABO)->TryGetStringField(TEXT("SlotWidgetName"), SName) && !SName.IsEmpty() && !SName.Equals(TEXT("None"), ESearchCase::IgnoreCase))
+							SlotWidgetNameStr = SName;
+						(*ABO)->TryGetBoolField(TEXT("bIsRootWidget"), bIsRootWidget);
+					}
+
+					const FName CleanWidgetName(*SanitizeObjectName(WidgetNameStr));
+					const FName CleanSlotName = SlotWidgetNameStr.IsEmpty() ? NAME_None : FName(*SanitizeObjectName(SlotWidgetNameStr));
+					UWidget* TargetWidget = bIsRootWidget ? Tree->RootWidget.Get() : Tree->FindWidget(CleanWidgetName);
+					if (!TargetWidget && !CleanWidgetName.IsNone())
+						TargetWidget = Tree->FindWidget(FName(*SanitizeObjectName(PossName)));
+
+					FString PossClassName;
+					if (const TSharedPtr<FJsonValue> ClassV = P->TryGetField(TEXT("PossessedObjectClass")); ClassV.IsValid())
+					{
+						if (ClassV->Type == EJson::Object) ClassV->AsObject()->TryGetStringField(TEXT("$name"), PossClassName);
+						else PossClassName = ClassV->AsString();
+					}
+					UClass* Cls = nullptr;
+					if (CleanSlotName != NAME_None) Cls = FindClassByName(PossClassName);
+					if (!Cls && TargetWidget) Cls = TargetWidget->GetClass();
+					if (!Cls) Cls = FindClassByName(PossClassName);
+					if (!Cls) Cls = UWidget::StaticClass();
+
+					const FGuid NewGuid = MovieScene->AddPossessable(PossName, Cls);
+					GuidMap.Add(OldGuid, NewGuid);
+					FWidgetAnimationBinding Binding;
+					Binding.WidgetName = CleanWidgetName;
+					Binding.SlotWidgetName = CleanSlotName;
+					Binding.bIsRootWidget = bIsRootWidget;
+					Binding.AnimationGuid = NewGuid;
+					Anim->AnimationBindings.Add(Binding);
+				}
+			}
+
+			const TArray<TSharedPtr<FJsonValue>>* Bindings = nullptr;
+			if (MS->TryGetArrayField(TEXT("ObjectBindings"), Bindings) && Bindings)
+			{
+				for (const TSharedPtr<FJsonValue>& BV : *Bindings)
+				{
+					const FJsonObjPtr B = BV->AsObject();
+					if (!B.IsValid()) continue;
+					const FGuid* NewGuid = GuidMap.Find(ParseGuid(B->GetStringField(TEXT("ObjectGuid"))));
+					if (!NewGuid) continue;
+					const TArray<TSharedPtr<FJsonValue>>* Tracks = nullptr;
+					if (!B->TryGetArrayField(TEXT("Tracks"), Tracks) || !Tracks) continue;
+					for (const TSharedPtr<FJsonValue>& TV : *Tracks)
+					{
+						FString TrackClass;
+						const FJsonObjPtr TP = PropsOfRef(TV, &TrackClass);
+						if (!TP.IsValid()) continue;
+						UClass* Cls = FindClassByName(TrackClass);
+						if (!Cls || !Cls->IsChildOf(UMovieSceneTrack::StaticClass())) continue;
+						UMovieSceneTrack* Track = MovieScene->AddTrack(Cls, *NewGuid);
+						if (!Track) continue;
+						if (UMovieScenePropertyTrack* PT = Cast<UMovieScenePropertyTrack>(Track))
+						{
+							FString PropName, PropPath;
+							const TSharedPtr<FJsonObject>* PB = nullptr;
+							if (TP->TryGetObjectField(TEXT("PropertyBinding"), PB) && PB)
+							{
+								(*PB)->TryGetStringField(TEXT("PropertyName"), PropName);
+								(*PB)->TryGetStringField(TEXT("PropertyPath"), PropPath);
+							}
+							if (PropName.IsEmpty()) TP->TryGetStringField(TEXT("PropertyName"), PropName);
+							if (PropPath.IsEmpty()) TP->TryGetStringField(TEXT("PropertyPath"), PropPath);
+							if (!PropName.IsEmpty()) PT->SetPropertyNameAndPath(FName(*PropName), PropPath.IsEmpty() ? PropName : PropPath);
+						}
+						if (UMovieSceneWidgetMaterialTrack* WMT = Cast<UMovieSceneWidgetMaterialTrack>(Track))
+						{
+							const TArray<TSharedPtr<FJsonValue>>* PathArr = nullptr;
+							if (TP->TryGetArrayField(TEXT("BrushPropertyNamePath"), PathArr) && PathArr && PathArr->Num() > 0)
+							{
+								TArray<FName> NamePath;
+								for (const TSharedPtr<FJsonValue>& PV : *PathArr)
+								{
+									if (PV.IsValid() && PV->Type == EJson::String)
+										NamePath.Add(FName(*PV->AsString()));
+								}
+								if (NamePath.Num() > 0) WMT->SetBrushPropertyNamePath(MoveTemp(NamePath));
+							}
+						}
+						if (UMovieSceneByteTrack* BT = Cast<UMovieSceneByteTrack>(Track))
+						{
+							const TSharedPtr<FJsonObject>* EnumObj = nullptr;
+							FString EnumName;
+							if (TP->TryGetObjectField(TEXT("Enum"), EnumObj) && EnumObj && (*EnumObj)->TryGetStringField(TEXT("$name"), EnumName) && !EnumName.IsEmpty())
+							{
+								if (UEnum* EnumAsset = FindFirstObject<UEnum>(*EnumName, EFindFirstObjectOptions::None))
+									BT->SetEnum(EnumAsset);
+							}
+						}
+						static const TSet<FString> WidgetTrackProps = { TEXT("MaterialIndex"), TEXT("bEvalNearestSection"), TEXT("DisplayName") };
+						ApplyProperties(Track, TP, Ctx, {}, &WidgetTrackProps);
+
+						const TArray<TSharedPtr<FJsonValue>>* Sections = nullptr;
+						if (!TP->TryGetArrayField(TEXT("Sections"), Sections) || !Sections) continue;
+						for (const TSharedPtr<FJsonValue>& SV : *Sections)
+						{
+							FString SectionClass;
+							const FJsonObjPtr SP = PropsOfRef(SV, &SectionClass);
+							if (!SP.IsValid()) continue;
+							UMovieSceneSection* Section = Track->CreateNewSection();
+							if (!Section) continue;
+							TRange<FFrameNumber> Range;
+							if (ParseFrameRange(SP, TEXT("SectionRange"), Range)) Section->SetRange(Range);
+							double Row = 0;
+							if (SP->TryGetNumberField(TEXT("RowIndex"), Row)) Section->SetRowIndex(static_cast<int32>(Row));
+							bool bActive = true;
+							if (SP->TryGetBoolField(TEXT("bIsActive"), bActive)) Section->SetIsActive(bActive);
+
+							if (UMovieSceneParameterSection* Param = Cast<UMovieSceneParameterSection>(Section))
+							{
+								FillParameterSection(Param, SP);
+							}
+							else
+							{
+								TArray<FExportedChannel> Channels;
+								for (const auto& Pair : SP->Values)
+								{
+									const FString Key(Pair.Key);
+									if (Key == TEXT("SectionRange") || Key == TEXT("Easing") || Key == TEXT("EvalOptions")) continue;
+									CollectChannels(Pair.Value, Channels);
+								}
+								FillSectionChannels(Section, Channels);
+							}
+							Track->AddSection(*Section);
+						}
+					}
+				}
+			}
+			WBP->Animations.Add(Anim);
+		}
+		EnsureWidgetGuids(WBP);
+		FKismetEditorUtilities::CompileBlueprint(WBP);
+	}
 
 	WBP->MarkPackageDirty();
+	UEditorLoadingAndSavingUtils::SavePackages({ WBP->GetOutermost() }, false);
 	InProgress.Remove(WidgetJsonPath);
-	UE_LOG(LogUExplorerSeqWidget, Log, TEXT("Imported Widget Blueprint '%s'"), *WBP->GetPathName());
+	UE_LOG(LogUExplorerSeqWidget, Log, TEXT("Imported Widget Blueprint '%s' (%d animations)"), *WBP->GetPathName(), WBP->Animations.Num());
 	return WBP;
+}
+
+// ====================================================================== Fonts & FontFaces
+
+namespace UExplorerSeqWidget
+{
+	static EFontHinting ParseFontHinting(const FString& S)
+	{
+		if (S.Contains(TEXT("AutoLight"))) return EFontHinting::AutoLight;
+		if (S.Contains(TEXT("Auto"))) return EFontHinting::Auto;
+		if (S.Contains(TEXT("Monochrome"))) return EFontHinting::Monochrome;
+		if (S.Contains(TEXT("None"))) return EFontHinting::None;
+		return EFontHinting::Default;
+	}
+
+	static EFontLoadingPolicy ParseFontLoadingPolicy(const FString& S)
+	{
+		if (S.Contains(TEXT("Inline"))) return EFontLoadingPolicy::Inline;
+		// Avoid streaming from a non-existent cooked .ufont path inside editor assets.
+		return EFontLoadingPolicy::LazyLoad;
+	}
+
+	static EFontLayoutMethod ParseFontLayoutMethod(const FString& S)
+	{
+		if (S.Contains(TEXT("BoundingBox"))) return EFontLayoutMethod::BoundingBox;
+		return EFontLayoutMethod::Metrics;
+	}
+
+	static TRangeBound<int32> ParseInt32Bound(const TSharedPtr<FJsonObject>* B)
+	{
+		if (!B || !B->IsValid()) return TRangeBound<int32>::Open();
+		FString Type;
+		(*B)->TryGetStringField(TEXT("Type"), Type);
+		double Val = 0.0;
+		(*B)->TryGetNumberField(TEXT("Value"), Val);
+		const int32 IntVal = static_cast<int32>(FMath::RoundToDouble(Val));
+		if (Type.Contains(TEXT("Open"))) return TRangeBound<int32>::Open();
+		if (Type.Contains(TEXT("Exclusive"))) return TRangeBound<int32>::Exclusive(IntVal);
+		return TRangeBound<int32>::Inclusive(IntVal);
+	}
+}
+
+UFontFace* FUExplorerAssetImporter::ImportFontFaceFromJson(const FString& FontFaceJsonPath)
+{
+	const FJsonObjPtr Root = LoadJsonObjectFromFile(FontFaceJsonPath);
+	if (!Root.IsValid()) return nullptr;
+
+	const FString Name = Root->GetStringField(TEXT("Name"));
+	FString PkgPath, FontFilePath;
+	Root->TryGetStringField(TEXT("PackagePath"), PkgPath);
+	Root->TryGetStringField(TEXT("FontFile"), FontFilePath);
+
+	TArray<uint8> FontBytes;
+	if (FontFilePath.IsEmpty() || !FFileHelper::LoadFileToArray(FontBytes, *FontFilePath) || FontBytes.Num() == 0)
+	{
+		UE_LOG(LogUExplorerSeqWidget, Warning, TEXT("FontFace '%s': could not load font file '%s'"), *Name, *FontFilePath);
+		return nullptr;
+	}
+
+	UFontFace* Face = Cast<UFontFace>(CreateAssetObject(UFontFace::StaticClass(), PkgPath, Name, TEXT("/Game/UExplorer/Fonts")));
+	if (!Face)
+	{
+		UE_LOG(LogUExplorerSeqWidget, Error, TEXT("Could not create FontFace '%s'"), *Name);
+		return nullptr;
+	}
+
+	FString HintStr, PolicyStr, LayoutStr;
+	Root->TryGetStringField(TEXT("Hinting"), HintStr);
+	Root->TryGetStringField(TEXT("LoadingPolicy"), PolicyStr);
+	Root->TryGetStringField(TEXT("LayoutMethod"), LayoutStr);
+
+	Face->Modify();
+	if (Face->FontFaceData->HasData())
+		Face->FontFaceData = FFontFaceData::MakeFontFaceData();
+	Face->InitializeFromBulkData(FontFilePath, ParseFontHinting(HintStr), FontBytes.GetData(), FontBytes.Num());
+	Face->LoadingPolicy = ParseFontLoadingPolicy(PolicyStr);
+	Face->LayoutMethod = ParseFontLayoutMethod(LayoutStr);
+
+	bool bAsc = false, bDesc = false;
+	double AscVal = 0.0, DescVal = 0.0, StrikePct = 60.0;
+	if (Root->TryGetBoolField(TEXT("bIsAscendOverridden"), bAsc)) Face->bIsAscendOverridden = bAsc;
+	if (Root->TryGetNumberField(TEXT("AscendOverriddenValue"), AscVal)) Face->AscendOverriddenValue = static_cast<int32>(AscVal);
+	if (Root->TryGetBoolField(TEXT("bIsDescendOverridden"), bDesc)) Face->bIsDescendOverridden = bDesc;
+	if (Root->TryGetNumberField(TEXT("DescendOverriddenValue"), DescVal)) Face->DescendOverriddenValue = static_cast<int32>(DescVal);
+	if (Root->TryGetNumberField(TEXT("StrikeBrushHeightPercentage"), StrikePct)) Face->StrikeBrushHeightPercentage = static_cast<int32>(StrikePct);
+
+	Face->MarkPackageDirty();
+	UEditorLoadingAndSavingUtils::SavePackages({ Face->GetOutermost() }, false);
+	UE_LOG(LogUExplorerSeqWidget, Log, TEXT("Imported FontFace '%s' (%d bytes)"), *Face->GetPathName(), FontBytes.Num());
+	return Face;
+}
+
+UFont* FUExplorerAssetImporter::ImportFontFromJson(const FString& FontJsonPath)
+{
+	const FJsonObjPtr Root = LoadJsonObjectFromFile(FontJsonPath);
+	if (!Root.IsValid()) return nullptr;
+
+	static TMap<FString, UFont*> InProgress;
+	if (UFont** Existing = InProgress.Find(FontJsonPath)) return *Existing;
+
+	const FString Name = Root->GetStringField(TEXT("Name"));
+	FString PkgPath;
+	Root->TryGetStringField(TEXT("PackagePath"), PkgPath);
+
+	UFont* Font = Cast<UFont>(CreateAssetObject(UFont::StaticClass(), PkgPath, Name, TEXT("/Game/UExplorer/Fonts")));
+	if (!Font)
+	{
+		UE_LOG(LogUExplorerSeqWidget, Error, TEXT("Could not create Font '%s'"), *Name);
+		return nullptr;
+	}
+	InProgress.Add(FontJsonPath, Font);
+	TStrongObjectPtr<UFont> GuardFont(Font);
+
+	TMap<FString, UFontFace*> LoadedFaces;
+	const TSharedPtr<FJsonObject>* FaceMap = nullptr;
+	if (Root->TryGetObjectField(TEXT("FontFaces"), FaceMap) && FaceMap && (*FaceMap).IsValid())
+	{
+		for (const auto& Pair : (*FaceMap)->Values)
+		{
+			if (!Pair.Value.IsValid() || Pair.Value->Type != EJson::String) continue;
+			const FString FaceJson = Pair.Value->AsString();
+			if (UFontFace* FF = ImportFontFaceFromJson(FaceJson))
+				LoadedFaces.Add(FString(Pair.Key), FF);
+		}
+	}
+
+	auto FillTypeface = [&LoadedFaces](FTypeface& Dst, const TArray<TSharedPtr<FJsonValue>>* Entries)
+	{
+		if (!Entries) return;
+		for (const TSharedPtr<FJsonValue>& EV : *Entries)
+		{
+			if (!EV.IsValid() || EV->Type != EJson::Object) continue;
+			const FJsonObjPtr EO = EV->AsObject();
+			FString EntryName, FaceRef;
+			EO->TryGetStringField(TEXT("Name"), EntryName);
+			EO->TryGetStringField(TEXT("FontFace"), FaceRef);
+			double SubIdx = 0.0;
+			EO->TryGetNumberField(TEXT("SubFaceIndex"), SubIdx);
+
+			UFontFace* const* FoundFace = FaceRef.IsEmpty() ? nullptr : LoadedFaces.Find(FaceRef);
+			if (!FoundFace || !*FoundFace) continue;
+
+			FTypefaceEntry Entry{ FName(*EntryName) };
+			Entry.Font = FFontData(*FoundFace, static_cast<int32>(SubIdx));
+			Dst.Fonts.Add(MoveTemp(Entry));
+		}
+	};
+
+	Font->Modify();
+	Font->FontCacheType = EFontCacheType::Runtime;
+#if !UE_VERSION_OLDER_THAN(5, 7, 0)
+	Font->RuntimeFontSource = ERuntimeFontSource::Asset;
+#endif
+
+	double LegacySize = 16.0, Scale = 1.0;
+	if (Root->TryGetNumberField(TEXT("LegacyFontSize"), LegacySize) && LegacySize >= 1.0)
+		Font->LegacyFontSize = static_cast<int32>(LegacySize);
+	FString LegacyName;
+	if (Root->TryGetStringField(TEXT("LegacyFontName"), LegacyName) && !LegacyName.IsEmpty() && !LegacyName.Equals(TEXT("None"), ESearchCase::IgnoreCase))
+		Font->LegacyFontName = FName(*LegacyName);
+	if (Root->TryGetNumberField(TEXT("ScalingFactor"), Scale) && Scale > 0.0)
+		Font->ScalingFactor = static_cast<float>(Scale);
+
+#if UE_VERSION_OLDER_THAN(5, 7, 0)
+	FCompositeFont& CF = Font->CompositeFont;
+#else
+	FCompositeFont& CF = Font->GetMutableInternalCompositeFont();
+#endif
+	CF.DefaultTypeface.Fonts.Empty();
+	CF.FallbackTypeface.Typeface.Fonts.Empty();
+	CF.SubTypefaces.Empty();
+
+	bool bEnableAscDesc = true;
+	if (Root->TryGetBoolField(TEXT("bEnableAscentDescentOverride"), bEnableAscDesc))
+		CF.bEnableAscentDescentOverride = bEnableAscDesc;
+
+	const TArray<TSharedPtr<FJsonValue>>* DefaultArr = nullptr;
+	if (Root->TryGetArrayField(TEXT("DefaultTypeface"), DefaultArr) && DefaultArr)
+		FillTypeface(CF.DefaultTypeface, DefaultArr);
+
+	const TSharedPtr<FJsonObject>* FallbackObj = nullptr;
+	if (Root->TryGetObjectField(TEXT("FallbackTypeface"), FallbackObj) && FallbackObj && (*FallbackObj).IsValid())
+	{
+		double FbScale = 1.0;
+		if ((*FallbackObj)->TryGetNumberField(TEXT("ScalingFactor"), FbScale) && FbScale > 0.0)
+			CF.FallbackTypeface.ScalingFactor = static_cast<float>(FbScale);
+		const TArray<TSharedPtr<FJsonValue>>* FbFonts = nullptr;
+		if ((*FallbackObj)->TryGetArrayField(TEXT("Fonts"), FbFonts) && FbFonts)
+			FillTypeface(CF.FallbackTypeface.Typeface, FbFonts);
+	}
+
+	const TArray<TSharedPtr<FJsonValue>>* SubsArr = nullptr;
+	if (Root->TryGetArrayField(TEXT("SubTypefaces"), SubsArr) && SubsArr)
+	{
+		for (const TSharedPtr<FJsonValue>& SV : *SubsArr)
+		{
+			if (!SV.IsValid() || SV->Type != EJson::Object) continue;
+			const FJsonObjPtr SO = SV->AsObject();
+			FCompositeSubFont Sub;
+			double SubScale = 1.0;
+			if (SO->TryGetNumberField(TEXT("ScalingFactor"), SubScale) && SubScale > 0.0)
+				Sub.ScalingFactor = static_cast<float>(SubScale);
+			SO->TryGetStringField(TEXT("Cultures"), Sub.Cultures);
+#if WITH_EDITORONLY_DATA
+			FString EdName;
+			if (SO->TryGetStringField(TEXT("EditorName"), EdName) && !EdName.IsEmpty() && !EdName.Equals(TEXT("None"), ESearchCase::IgnoreCase))
+				Sub.EditorName = FName(*EdName);
+#endif
+			const TArray<TSharedPtr<FJsonValue>>* Ranges = nullptr;
+			if (SO->TryGetArrayField(TEXT("CharacterRanges"), Ranges) && Ranges)
+			{
+				for (const TSharedPtr<FJsonValue>& RV : *Ranges)
+				{
+					if (!RV.IsValid() || RV->Type != EJson::Object) continue;
+					const FJsonObjPtr RO = RV->AsObject();
+					const TSharedPtr<FJsonObject>* Lo = nullptr;
+					const TSharedPtr<FJsonObject>* Hi = nullptr;
+					RO->TryGetObjectField(TEXT("LowerBound"), Lo);
+					RO->TryGetObjectField(TEXT("UpperBound"), Hi);
+					Sub.CharacterRanges.Add(FInt32Range(ParseInt32Bound(Lo), ParseInt32Bound(Hi)));
+				}
+			}
+			const TArray<TSharedPtr<FJsonValue>>* SubFonts = nullptr;
+			if (SO->TryGetArrayField(TEXT("Fonts"), SubFonts) && SubFonts)
+				FillTypeface(Sub.Typeface, SubFonts);
+			if (Sub.Typeface.Fonts.Num() > 0)
+				CF.SubTypefaces.Add(MoveTemp(Sub));
+		}
+	}
+
+#if WITH_EDITORONLY_DATA
+	CF.MakeDirty();
+#endif
+	Font->MarkPackageDirty();
+	UEditorLoadingAndSavingUtils::SavePackages({ Font->GetOutermost() }, false);
+	InProgress.Remove(FontJsonPath);
+	UE_LOG(LogUExplorerSeqWidget, Log, TEXT("Imported Font '%s' (default=%d, fallback=%d, sub=%d, faces=%d)"),
+		*Font->GetPathName(), CF.DefaultTypeface.Fonts.Num(), CF.FallbackTypeface.Typeface.Fonts.Num(), CF.SubTypefaces.Num(), LoadedFaces.Num());
+	return Font;
 }

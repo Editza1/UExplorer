@@ -124,12 +124,29 @@ public abstract class FShaderMapBase
         }
     }
 
+    private static bool DetectLegacyFrozenPtrs(EGame game, byte[] frozen)
+    {
+        if (game < GAME_UE5_0)
+            return true;
+
+        ReadOnlySpan<int> offsets = [0, 8, 24, 40, 56];
+        foreach (var off in offsets)
+        {
+            if (off + 8 > frozen.Length) break;
+            var raw = BitConverter.ToUInt64(frozen, off);
+            if ((raw & 1) == 0) continue;
+            return (raw >> 32) == 0xFFFF_FFFF;
+        }
+        return false;
+    }
+
     private FMemoryImageArchive OpenFrozenArchive(FMaterialResourceProxyReader Ar)
     {
         return new FMemoryImageArchive(new FByteArchive("FShaderMapContent", FrozenArchive.FrozenObject, Ar.Versions))
         {
             Names = FrozenArchive.GetNames(FrozenArchive.FrozenObject.Length),
-            PointerTable = PointerTable
+            PointerTable = PointerTable,
+            UseLegacyFrozenPtrs = DetectLegacyFrozenPtrs(Ar.Game, FrozenArchive.FrozenObject)
         };
     }
 
@@ -984,13 +1001,14 @@ public class FUniformExpressionSet
             GAME_InfinityNikki => 8,
             >= GAME_UE5_3 => 7,
             >= GAME_UE5_0 => 6,
+            GAME_UE4_25 => 6,
             _ => 5,
         };
         var materialTextureParameterTypeCount = ShaderMapLayout.Branch(Ar, "UES.TexParamCount", defaultTexCount, 6, 5, 7);
 
         UniformTextureParameters = new FMaterialTextureParameterInfo[materialTextureParameterTypeCount][];
         var defaultIsUe5 = Ar.Game >= GAME_UE5_0 ? 1 : 0;
-        var isUe5Layout = ShaderMapLayout.Branch(Ar, "UES.IsUE5", defaultIsUe5, 1 - defaultIsUe5);
+        var isUe5Layout = Ar.Game >= GAME_UE5_0 ? 1 : ShaderMapLayout.Branch(Ar, "UES.IsUE5", defaultIsUe5, 1 - defaultIsUe5);
 
         if (isUe5Layout == 1)
         {
@@ -1014,7 +1032,8 @@ public class FUniformExpressionSet
             ShaderMapLayout.Gap(Ar, "UES.AfterTextureParameters");
             UniformExternalTextureParameters = Ar.ReadArray(() => new FMaterialExternalTextureParameterInfo(Ar));
             ShaderMapLayout.Gap(Ar, "UES.AfterExternalTextures");
-            if (Ar.Game >= GAME_UE5_5 && Ar.Game is not GAME_FateTrigger)
+            var defaultHasTexCol = Ar.Game >= GAME_UE5_5 && Ar.Game is not GAME_FateTrigger ? 1 : 0;
+            if (ShaderMapLayout.Branch(Ar, "UES.HasTexCollections", defaultHasTexCol, 1 - defaultHasTexCol) == 1)
                 UniformTextureCollectionParameters = Ar.ReadArray(() => new FMaterialTextureCollectionParameterInfo(Ar));
             if (Ar.Game is GAME_LordOfMysteries)
                 Ar.Position += 120;
@@ -1076,7 +1095,8 @@ public class FUniformExpressionSet
             Ar.Position += 168;
         UniformBufferLayoutInitializer = new FRHIUniformBufferLayoutInitializer(Ar);
         ShaderMapLayout.Gap(Ar, "UES.AfterLayout");
-        if (Ar.Game >= GAME_UE5_8)
+        var defaultHasCompactVS = Ar.Game >= GAME_UE5_8 ? 1 : 0;
+        if (ShaderMapLayout.Branch(Ar, "UES.HasCompactVS", defaultHasCompactVS, 1 - defaultHasCompactVS) == 1)
             CompactUniformsVSOptional = Ar.ReadArray(() => new FCompactUniformExpressionSet(Ar));
     }
 
@@ -1115,6 +1135,17 @@ public class FUniformExpressionSet
 
         if (UniformPreshaderData?.Data != null && UniformPreshaderData.Data.Length > (1 << 24))
             throw new LayoutMismatchException("Unreasonable preshader data size");
+
+        var pdataLen = (ulong) (UniformPreshaderData?.Data?.Length ?? 0);
+        foreach (var h in UniformVectorPreshaders)
+            if (h.OpcodeSize > 0 && (ulong) h.OpcodeOffset + h.OpcodeSize > pdataLen)
+                throw new LayoutMismatchException($"Vector preshader [{h.OpcodeOffset}+{h.OpcodeSize}] exceeds preshader data length {pdataLen}");
+        foreach (var h in UniformScalarPreshaders)
+            if (h.OpcodeSize > 0 && (ulong) h.OpcodeOffset + h.OpcodeSize > pdataLen)
+                throw new LayoutMismatchException($"Scalar preshader [{h.OpcodeOffset}+{h.OpcodeSize}] exceeds preshader data length {pdataLen}");
+        foreach (var h in UniformPreshaders)
+            if (h.OpcodeSize > 0 && (ulong) h.OpcodeOffset + h.OpcodeSize > pdataLen)
+                throw new LayoutMismatchException($"Preshader [{h.OpcodeOffset}+{h.OpcodeSize}] exceeds preshader data length {pdataLen}");
     }
 }
 
@@ -1420,7 +1451,8 @@ public class FMaterialPreshaderData
             Ar.Position += 56;
         ShaderMapLayout.Gap(Ar, "MPD.Start");
 
-        if (Ar.Game >= GAME_UE5_8)
+        var defaultHasP2 = Ar.Game >= GAME_UE5_8 ? 1 : 0;
+        if (ShaderMapLayout.Branch(Ar, "MPD.HasPreshader2", defaultHasP2, 1 - defaultHasP2) == 1)
         {
             bPreshader2 = Ar.ReadFlag();
             bPreFixup = Ar.ReadFlag();
@@ -1435,7 +1467,13 @@ public class FMaterialPreshaderData
         ShaderMapLayout.Gap(Ar, "MPD.AfterNames");
 
         var defaultMpdVer = Ar.Game >= GAME_UE5_8 || Ar.Game is GAME_GearsofWarEDay ? 3 : Ar.Game >= GAME_UE5_1 ? 2 : Ar.Game >= GAME_UE5_0 ? 1 : 0;
-        var mpdVer = ShaderMapLayout.Branch(Ar, "MPD.Version", defaultMpdVer, 0, 1, 2);
+        var mpdVer = defaultMpdVer switch
+        {
+            3 => ShaderMapLayout.Branch(Ar, "MPD.Version", 3, 2, 1, 0),
+            2 => ShaderMapLayout.Branch(Ar, "MPD.Version", 2, 3, 1, 0),
+            1 => ShaderMapLayout.Branch(Ar, "MPD.Version", 1, 2, 3, 0),
+            _ => ShaderMapLayout.Branch(Ar, "MPD.Version", 0, 1, 2, 3)
+        };
 
         if (mpdVer == 3)
         { }

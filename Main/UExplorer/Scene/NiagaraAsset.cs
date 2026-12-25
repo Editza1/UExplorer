@@ -7,6 +7,7 @@ using CUE4Parse.UE4.Assets.Exports.StaticMesh;
 using CUE4Parse.UE4.Assets.Exports.Texture;
 using CUE4Parse.UE4.Assets.Objects;
 using CUE4Parse.UE4.Objects.Core.Math;
+using CUE4Parse.UE4.Objects.Core.Misc;
 using CUE4Parse.UE4.Objects.UObject;
 
 using Serilog;
@@ -31,6 +32,11 @@ public struct NiagaraSimulatedParticle
     public float MaterialRandom;
     public float NormalizedAge;
     public Vector3 Velocity;
+    public int UniqueId;
+    public float Age;
+    public float Lifetime;
+    public float SpriteRotationRate;
+    public Vector3 AngularVelocity;
 }
 
 public readonly record struct NiagaraSpawnInfo(int Count, float InterpStartDt, float IntervalDt, int SpawnGroup);
@@ -496,7 +502,7 @@ public sealed class NiagaraSystemVmSimulation
         {
             PopulateInstanceParamsDataSet(_updateParamsDataSet!, _compiledData?.UpdateInstanceParamsLayout, isSpawn: false, dt: dt);
             var cb = NiagaraVmInterpreter.BuildConstantBuffer(
-                _systemUpdateScript, dt, _systemAge, _systemAge, _systemAge, 1, 0, _tick, Matrix4x4.Identity,
+                _systemUpdateScript, dt, _systemAge, _systemAge, _systemAge, 1, 0, 1, Matrix4x4.Identity,
                 isSystemScript: true, emitterCount: Math.Max(1, _slots.Count),
                 aliveEmitterCount: Math.Max(1, _slots.Count(s => s.ExecutionState == 0)), tickCount: _tick);
             NiagaraVmInterpreter.Execute(_systemUpdateScript, _mainDataSet!, cb, 0, 1, _tick * 2 + 1, _updateParamsDataSet);
@@ -629,6 +635,8 @@ public sealed class NiagaraEmitterVmSimulation
     private int _totalSpawned;
     private int _tick;
     private long _lastSyncedSystemStep = -1;
+    private bool _everSpawnedBySystem;
+    private bool _fallbackSpawnActive;
     private NiagaraSimulatedParticle[] _cached = [];
 
     internal NiagaraSystemVmSimulation? SystemSimulation { get; set; }
@@ -640,6 +648,10 @@ public sealed class NiagaraEmitterVmSimulation
     private const int MaxStepsPerFrame = 4;
 
     public bool HasVmPrograms => (_spawnProgram?.IsValid ?? false) || (_updateProgram?.IsValid ?? false);
+    public NiagaraVmProgram? SpawnProgram => _spawnProgram;
+    public NiagaraVmProgram? UpdateProgram => _updateProgram;
+    public NiagaraVmProgram? EmitterSpawnProgram => _emitterSpawnProgram;
+    public NiagaraVmProgram? EmitterUpdateProgram => _emitterUpdateProgram;
     public NiagaraDataSetCompiledLayout? DataSetLayout => _dataSetLayout;
     public int TargetParticles => _targetParticles;
     public float Lifetime => _lifetime;
@@ -746,6 +758,8 @@ public sealed class NiagaraEmitterVmSimulation
         _totalSpawned = 0;
         _tick = 0;
         _lastSyncedSystemStep = -1;
+        _everSpawnedBySystem = false;
+        _fallbackSpawnActive = false;
         _cached = [];
     }
 
@@ -819,19 +833,23 @@ public sealed class NiagaraEmitterVmSimulation
         if (_emitterUpdateProgram is { IsValid: true })
         {
             var eUpdCb = NiagaraVmInterpreter.BuildConstantBuffer(
-                _emitterUpdateProgram, dt, systemAge, systemAge, emitterAge, _live, totalSpawned, _tick, Matrix4x4.Identity);
+                _emitterUpdateProgram, dt, systemAge, systemAge, emitterAge, _live, totalSpawned, 1, Matrix4x4.Identity,
+                tickCount: _tick);
             NiagaraVmInterpreter.Execute(_emitterUpdateProgram, ds, eUpdCb, 0, 1, _tick * 2 + 1);
         }
 
         if (_live > 0 && _updateProgram is { IsValid: true })
         {
             var updCb = NiagaraVmInterpreter.BuildConstantBuffer(
-                _updateProgram, dt, systemAge, systemAge, emitterAge, _live, totalSpawned, _tick, Matrix4x4.Identity);
+                _updateProgram, dt, systemAge, systemAge, emitterAge, _live, totalSpawned, 1, Matrix4x4.Identity,
+                tickCount: _tick);
             _live = Math.Clamp(NiagaraVmInterpreter.Execute(_updateProgram, ds, updCb, 0, _live, _tick * 2 + 1), 0, _live);
         }
 
         if (spawnInfos is not null && spawnInfos.Count > 0)
         {
+            _everSpawnedBySystem = true;
+            _fallbackSpawnActive = false;
             foreach (var si in spawnInfos)
             {
                 var spawn = si.Count;
@@ -859,7 +877,8 @@ public sealed class NiagaraEmitterVmSimulation
                     }
 
                     var spawnCb = NiagaraVmInterpreter.BuildConstantBuffer(
-                        _spawnProgram, dt, systemAge, systemAge, emitterAge, _live, totalSpawned, _tick, Matrix4x4.Identity);
+                        _spawnProgram, dt, systemAge, systemAge, emitterAge, _live, totalSpawned, 1, Matrix4x4.Identity,
+                        tickCount: _tick);
                     var spawned = NiagaraVmInterpreter.Execute(_spawnProgram, ds, spawnCb, _live, spawn, _tick * 2 + 2);
                     _live += Math.Clamp(spawned, 0, spawn);
                 }
@@ -869,6 +888,62 @@ public sealed class NiagaraEmitterVmSimulation
                 }
                 totalSpawned += spawn;
                 _totalSpawned = totalSpawned;
+            }
+        }
+        else if (!_everSpawnedBySystem && (_fallbackSpawnActive || (_live == 0 && (emitterAge >= 0.25f || _tick >= 15))))
+        {
+            // SystemUpdateScript never emitted a SpawnInfo for this emitter (e.g. unimplemented VM op,
+            // gated User parameter, or legacy UE4/UE5.7 system script layout). Drive the emitter's own
+            // SpawnScript/UpdateScript using its extracted SpawnRate / BurstCount / TargetParticles.
+            _fallbackSpawnActive = true;
+            _loopAge += dt;
+            var spawn = 0;
+            if (_spawnRate is { } rate)
+            {
+                _spawnAccumulator += rate * dt;
+                spawn = (int) MathF.Floor(_spawnAccumulator);
+                _spawnAccumulator -= spawn;
+            }
+            else if (_burstCount is { } burst)
+            {
+                var loopDuration = MathF.Max(_lifetime, 0.5f);
+                if (totalSpawned == 0 || _loopAge >= loopDuration)
+                {
+                    _loopAge = 0f;
+                    spawn = burst;
+                }
+            }
+            else
+            {
+                _spawnAccumulator += _targetParticles / _lifetime * dt;
+                spawn = (int) MathF.Floor(_spawnAccumulator);
+                _spawnAccumulator -= spawn;
+            }
+
+            if (spawn > 0)
+            {
+                var overflow = _live + spawn - _capacity;
+                if (overflow > 0)
+                    RetireOldest(ds, Math.Min(overflow, _live));
+                spawn = Math.Min(spawn, _capacity - _live);
+                if (spawn > 0)
+                {
+                    if (_spawnProgram is { IsValid: true })
+                    {
+                        _spawnProgram.ParamStore.SetInt("Engine.ExecutionCount", spawn);
+                        var spawnCb = NiagaraVmInterpreter.BuildConstantBuffer(
+                            _spawnProgram, dt, systemAge, systemAge, emitterAge, _live, totalSpawned, 1, Matrix4x4.Identity,
+                            tickCount: _tick);
+                        var spawned = NiagaraVmInterpreter.Execute(_spawnProgram, ds, spawnCb, _live, spawn, _tick * 2 + 2);
+                        _live += Math.Clamp(spawned, 0, spawn);
+                    }
+                    else
+                    {
+                        _live += spawn;
+                    }
+                    totalSpawned += spawn;
+                    _totalSpawned = totalSpawned;
+                }
             }
         }
 
@@ -916,7 +991,8 @@ public sealed class NiagaraEmitterVmSimulation
         if (_live > 0 && _updateProgram is { IsValid: true })
         {
             var updCb = NiagaraVmInterpreter.BuildConstantBuffer(
-                _updateProgram, dt, _emitterAge, _emitterAge, _emitterAge, _live, _totalSpawned, _tick, Matrix4x4.Identity);
+                _updateProgram, dt, _emitterAge, _emitterAge, _emitterAge, _live, _totalSpawned, 1, Matrix4x4.Identity,
+                tickCount: _tick);
             _live = Math.Clamp(NiagaraVmInterpreter.Execute(_updateProgram, ds, updCb, 0, _live, _tick * 2 + 1), 0, _live);
         }
 
@@ -968,7 +1044,8 @@ public sealed class NiagaraEmitterVmSimulation
         {
             _spawnProgram.ParamStore.SetInt("Engine.ExecutionCount", spawn);
             var spawnCb = NiagaraVmInterpreter.BuildConstantBuffer(
-                _spawnProgram, dt, _emitterAge, _emitterAge, _emitterAge, _live, _totalSpawned, _tick, Matrix4x4.Identity);
+                _spawnProgram, dt, _emitterAge, _emitterAge, _emitterAge, _live, _totalSpawned, 1, Matrix4x4.Identity,
+                tickCount: _tick);
             var spawned = NiagaraVmInterpreter.Execute(_spawnProgram, ds, spawnCb, _live, spawn, _tick * 2 + 2);
             _live += Math.Clamp(spawned, 0, spawn);
         }
@@ -1085,6 +1162,13 @@ public sealed class NiagaraEmitterVmSimulation
             var rnd = ReadAttrFloat(dataSet, attrSource, _matRandomAttr, i, (i * 0.61803398875f) % 1f);
             var normAge = ReadAttrFloat(dataSet, attrSource, _normAgeAttr, i, 0.5f);
             var vel = ReadAttrVec3(dataSet, attrSource, _velAttr, i, Vector3.Zero);
+            var uid = ReadAttrInt(dataSet, "UniqueID", i, -1);
+            var pAge = ReadAttrFloat(dataSet, attrSource, "Age", i, normAge * _lifetime);
+            var pLife = ReadAttrFloat(dataSet, attrSource, "Lifetime", i, _lifetime);
+            var sprRotRate = ReadAttrFloat(dataSet, attrSource, "SpriteRotationRate", i, 0f);
+            var angVel = ReadAttrVec3(dataSet, attrSource, "RotationRate", i, Vector3.Zero);
+            if (angVel.LengthSquared() < 1e-8f)
+                angVel = ReadAttrVec3(dataSet, attrSource, "AngularVelocity", i, Vector3.Zero);
 
             result[i] = new NiagaraSimulatedParticle
             {
@@ -1099,6 +1183,11 @@ public sealed class NiagaraEmitterVmSimulation
                 MaterialRandom = rnd,
                 NormalizedAge = normAge,
                 Velocity = vel,
+                UniqueId = uid,
+                Age = pAge,
+                Lifetime = pLife,
+                SpriteRotationRate = sprRotRate,
+                AngularVelocity = angVel,
             };
         }
 
@@ -1140,6 +1229,17 @@ public sealed class NiagaraEmitterVmSimulation
         compCount = 4;
         startCol = FindAttrIndex(attrFallback, target);
         return startCol >= 0;
+    }
+
+    private int ReadAttrInt(NiagaraDataSetBuffer ds, string name, int p, int def)
+    {
+        if (_dataSetLayout is not null && _dataSetLayout.TryGetSlot(name, out var slot) && slot.IntCount > 0)
+        {
+            var idx = slot.IntStart;
+            if ((uint) idx < (uint) ds.IntColumns.Length && (uint) p < (uint) ds.IntColumns[idx].Length)
+                return ds.IntColumns[idx][p];
+        }
+        return def;
     }
 
     private float ReadAttrFloat(NiagaraDataSetBuffer ds, string[] attrs, string name, int p, float def)
@@ -1300,6 +1400,7 @@ public sealed class NiagaraMeshEmitterDesc
     public float ScaleRgbBoost { get; set; } = 3.0f;
     public float AlphaMultiplier { get; set; } = 1.0f;
     public int MaxParticles { get; set; } = 4;
+    public int MeshVariantCount { get; init; } = 1;
     public float Lifetime { get; set; } = 4.0f;
     public float TimeScale { get; set; } = 1.0f;
     public float PhaseSpread { get; set; } = 1.0f;
@@ -1820,6 +1921,12 @@ public class NiagaraAsset
                         ep.SizeScalar ??= f;
                     else if (name.Contains("OpacityScalar", StringComparison.OrdinalIgnoreCase) && f is >= 0f and <= 10f)
                         ep.OpacityScalar ??= f;
+                    else if ((name.Contains("VerticalOffset", StringComparison.OrdinalIgnoreCase) || name.Equals("OffsetZ", StringComparison.OrdinalIgnoreCase)) && MathF.Abs(f) < 1e5f)
+                        ep.VerticalOffsetZ ??= f;
+                    else if (name.Contains("ScaleRgbBoost", StringComparison.OrdinalIgnoreCase) && f is > 0f and < 1000f)
+                        ep.ScaleRgbBoost ??= f;
+                    else if (name.Contains("PositionDirection", StringComparison.OrdinalIgnoreCase) && MathF.Abs(f) <= 10f && f != 0f)
+                        ep.PositionDirection ??= f;
                 }
             }
             else if (typeName.Contains("Int32", StringComparison.OrdinalIgnoreCase) || typeName.Equals("int32", StringComparison.OrdinalIgnoreCase))
@@ -1871,17 +1978,77 @@ public class NiagaraAsset
             ReadParamStore(instStoreFb, globalData, "SystemCompiledData.InstanceParamStore");
         }
 
+        // UE 5.7+ (Fortnite 40.x+) stores cooked execution param stores & resolved DIs on UNiagaraSystem.ScriptRuntimeCookedDataMap
+        // instead of on each UNiagaraScript.
+        var cookedMap = new Dictionary<(string EmitterKey, string Usage), (FStructFallback? ExecStore, FStructFallback? RuntimeData)>();
+        var idToEmitterNames = new Dictionary<FGuid, List<string>>();
+        if (assetObj.TryGetValue(out FStructFallback[] emitterHandles, "EmitterHandles") && emitterHandles is not null)
+        {
+            foreach (var h in emitterHandles)
+            {
+                if (h is null || !h.TryGetValue(out FGuid eid, "Id")) continue;
+                var names = new List<string>(2);
+                var hName = SafeGetName(h, "Name", "");
+                if (!string.IsNullOrEmpty(hName)) names.Add(hName);
+                if (h.TryGetValue(out FStructFallback vi, "VersionedInstance") &&
+                    vi.TryGetValue(out FPackageIndex emIdx, "Emitter") &&
+                    emIdx is { IsNull: false } && emIdx.TryLoad(out var emObj) && emObj is not null)
+                {
+                    var uName = emObj.GetOrDefault("UniqueEmitterName", emObj.Name);
+                    if (!string.IsNullOrEmpty(uName) && !names.Contains(uName, StringComparer.OrdinalIgnoreCase))
+                        names.Add(uName);
+                }
+                idToEmitterNames[eid] = names;
+            }
+        }
+        var mapProp = assetObj.Properties.FirstOrDefault(p => p.Name.Text == "ScriptRuntimeCookedDataMap");
+        if (mapProp?.Tag is CUE4Parse.UE4.Assets.Objects.Properties.MapProperty mapTag && mapTag.Value?.Properties is not null)
+        {
+            foreach (var kv in mapTag.Value.Properties)
+            {
+                if (kv.Key?.GenericValue is not FScriptStruct kss || kss.StructType is not FStructFallback kf) continue;
+                if (kv.Value?.GenericValue is not FScriptStruct vss || vss.StructType is not FStructFallback vf) continue;
+                var eid = kf.GetOrDefault<FGuid>("EmitterHandleId");
+                var usageRaw = kf.Properties.FirstOrDefault(p => p.Name.Text == "ScriptUsage")?.Tag?.GenericValue?.ToString() ?? "";
+                var usage = usageRaw.Contains("::") ? usageRaw[(usageRaw.LastIndexOf("::") + 2)..] : usageRaw;
+                vf.TryGetValue(out FStructFallback? execStore, "CookedExecutionParameterStore");
+                vf.TryGetValue(out FStructFallback? runtimeData, "CookedScriptRuntimeCompiledData");
+                if (eid == default)
+                {
+                    cookedMap[("", usage)] = (execStore, runtimeData);
+                }
+                else if (idToEmitterNames.TryGetValue(eid, out var names))
+                {
+                    foreach (var n in names)
+                        cookedMap[(n.ToLowerInvariant(), usage)] = (execStore, runtimeData);
+                }
+            }
+        }
+
+        (FStructFallback? ExecStore, FStructFallback? RuntimeData) LookupCooked(UObject scriptObj, string emitterOwner)
+        {
+            var usageRaw = scriptObj.Properties.FirstOrDefault(p => p.Name.Text == "Usage")?.Tag?.GenericValue?.ToString() ?? "";
+            var usage = usageRaw.Contains("::") ? usageRaw[(usageRaw.LastIndexOf("::") + 2)..] : usageRaw;
+            if (string.IsNullOrEmpty(usage)) return default;
+            var key = emitterOwner.ToLowerInvariant();
+            if (cookedMap.TryGetValue((key, usage), out var hit)) return hit;
+            if (key.Length > 0 && cookedMap.TryGetValue(("", usage), out hit)) return hit;
+            return default;
+        }
+
         UObject? sysSpawnObj = null;
         UObject? sysUpdateObj = null;
         if (assetObj.TryGetValue(out FPackageIndex sysSpawnIdx, "SystemSpawnScript") && sysSpawnIdx is { IsNull: false } && sysSpawnIdx.TryLoad(out sysSpawnObj))
         {
-            systemSpawnProg = NiagaraVmProgram.FromScriptObject(sysSpawnObj);
+            var (ce, cr) = LookupCooked(sysSpawnObj, "");
+            systemSpawnProg = NiagaraVmProgram.FromScriptObject(sysSpawnObj, out _, ce, cr);
             if (systemSpawnProg is not null && exposedStore is not null)
                 systemSpawnProg.ParamStore.ApplyOverridesFrom(exposedStore);
         }
         if (assetObj.TryGetValue(out FPackageIndex sysUpdateIdx, "SystemUpdateScript") && sysUpdateIdx is { IsNull: false } && sysUpdateIdx.TryLoad(out sysUpdateObj))
         {
-            systemUpdateProg = NiagaraVmProgram.FromScriptObject(sysUpdateObj);
+            var (ce, cr) = LookupCooked(sysUpdateObj, "");
+            systemUpdateProg = NiagaraVmProgram.FromScriptObject(sysUpdateObj, out _, ce, cr);
             if (systemUpdateProg is not null && exposedStore is not null)
                 systemUpdateProg.ParamStore.ApplyOverridesFrom(exposedStore);
         }
@@ -1916,7 +2083,8 @@ public class NiagaraAsset
                 ep.SizeScalar ??= globalData.SizeScalar;
                 ep.OpacityScalar ??= globalData.OpacityScalar;
 
-                IngestNiagaraScript(exp, ep, exposedStore);
+                var (cookedExec, cookedRuntime) = LookupCooked(exp, scriptOwnerName);
+                IngestNiagaraScript(exp, ep, exposedStore, cookedExec, cookedRuntime);
             }
             catch (Exception ex)
             {
@@ -1942,7 +2110,8 @@ public class NiagaraAsset
         }
     }
 
-    private static void IngestNiagaraScript(UObject exp, ExtractedEmitterData ep, NiagaraParameterStoreData? exposedStore)
+    private static void IngestNiagaraScript(UObject exp, ExtractedEmitterData ep, NiagaraParameterStoreData? exposedStore,
+        FStructFallback? cookedExecStore = null, FStructFallback? cookedRuntimeData = null)
     {
         if (exp.TryGetValue(out FStructFallback rapidFb, "RapidIterationParameters") && rapidFb is not null)
         {
@@ -1951,8 +2120,10 @@ public class NiagaraAsset
         }
         if (exp.TryGetValue(out FStructFallback execFb, "ScriptExecutionParamStore") && execFb is not null)
             ReadParamStore(execFb, ep, $"{exp.Name}.ScriptExecutionParamStore");
+        else if (cookedExecStore is not null)
+            ReadParamStore(cookedExecStore, ep, $"{exp.Name}.CookedExecutionParameterStore");
 
-        var vmProg = NiagaraVmProgram.FromScriptObject(exp, out var vmFailReason);
+        var vmProg = NiagaraVmProgram.FromScriptObject(exp, out var vmFailReason, cookedExecStore, cookedRuntimeData);
         if (vmProg is not null)
         {
             if (exp.TryGetValue(out FStructFallback riFb, "RapidIterationParameters") && riFb is not null)
@@ -1990,12 +2161,34 @@ public class NiagaraAsset
                     continue;
 
                 var lut = diObj.GetOrDefault<float[]>("ShaderLUT", []);
-                if (lut.Length == 0)
-                    continue;
-
                 var minTime = diObj.GetOrDefault("LUTMinTime", 0f);
                 var maxTime = diObj.GetOrDefault("LUTMaxTime", 1f);
                 var invRange = diObj.GetOrDefault("LUTInvTimeRange", 1f);
+                if (lut.Length == 0 && diObj.ExportType.Contains("ColorCurve", StringComparison.OrdinalIgnoreCase))
+                {
+                    var rC = NiagaraRichCurveData.FromStruct(diObj.GetOrDefault<FStructFallback?>("RedCurve"));
+                    var gC = NiagaraRichCurveData.FromStruct(diObj.GetOrDefault<FStructFallback?>("GreenCurve"));
+                    var bC = NiagaraRichCurveData.FromStruct(diObj.GetOrDefault<FStructFallback?>("BlueCurve"));
+                    var aC = NiagaraRichCurveData.FromStruct(diObj.GetOrDefault<FStructFallback?>("AlphaCurve"));
+                    if (rC is { Keys.Length: > 0 } || gC is { Keys.Length: > 0 } || bC is { Keys.Length: > 0 } || aC is { Keys.Length: > 0 })
+                    {
+                        const int samples = 32;
+                        lut = new float[samples * 4];
+                        minTime = 0f; maxTime = 1f; invRange = 1f;
+                        for (var si = 0; si < samples; si++)
+                        {
+                            var st = si / (float)(samples - 1);
+                            lut[si * 4 + 0] = rC?.Eval(st) ?? 1f;
+                            lut[si * 4 + 1] = gC?.Eval(st) ?? 1f;
+                            lut[si * 4 + 2] = bC?.Eval(st) ?? 1f;
+                            lut[si * 4 + 3] = aC?.Eval(st) ?? 1f;
+                        }
+                    }
+                }
+                if (lut.Length == 0)
+                    continue;
+                if (!float.IsFinite(invRange) || MathF.Abs(invRange) < 1e-6f)
+                    invRange = maxTime > minTime ? 1f / (maxTime - minTime) : 1f;
 
                 if (diObj.ExportType.Contains("ColorCurve", StringComparison.OrdinalIgnoreCase) && lut.Length >= 4)
                 {
@@ -2078,13 +2271,20 @@ public class NiagaraAsset
             isGpuSim = simTargetByte == 1;
 
         var renderers = emitterObj.GetOrDefault<FPackageIndex[]>("RendererProperties", []) ?? [];
-        if (emitterObj.TryGetValue(out FStructFallback[] versionedData, "VersionedEmitterData") && versionedData is { Length: > 0 } && versionedData[0] is not null)
+        FStructFallback? activeVersionData = null;
+        if (emitterObj.TryGetValue(out FStructFallback[] vdArr, "VersionData") && vdArr is { Length: > 0 })
+            activeVersionData = vdArr[^1];
+        else if (emitterObj.TryGetValue(out FStructFallback[] vedArr, "VersionedEmitterData") && vedArr is { Length: > 0 })
+            activeVersionData = vedArr[0];
+        if (activeVersionData is not null)
         {
             if (renderers.Length == 0)
-                renderers = versionedData[0].GetOrDefault<FPackageIndex[]>("RendererProperties", []) ?? [];
-            bLocalSpace = versionedData[0].GetOrDefault("bLocalSpace", bLocalSpace);
-            if (!isGpuSim && versionedData[0].TryGetValue(out FName vSimName, "SimTarget") && !vSimName.IsNone)
+                renderers = activeVersionData.GetOrDefault<FPackageIndex[]>("RendererProperties", []) ?? [];
+            bLocalSpace = activeVersionData.GetOrDefault("bLocalSpace", bLocalSpace);
+            if (!isGpuSim && activeVersionData.TryGetValue(out FName vSimName, "SimTarget") && !vSimName.IsNone)
                 isGpuSim = vSimName.Text?.Contains("GPU", StringComparison.OrdinalIgnoreCase) ?? false;
+            if (!isGpuSim && activeVersionData.TryGetValue(out byte vSimByte, "SimTarget"))
+                isGpuSim = vSimByte == 1;
         }
 
         if (isGpuSim)
@@ -2121,12 +2321,12 @@ public class NiagaraAsset
             TryIngestFromObj(emitterObj, "UpdateScriptProps");
             TryIngestFromObj(emitterObj, "EmitterSpawnScriptProps");
             TryIngestFromObj(emitterObj, "EmitterUpdateScriptProps");
-            if (emitterObj.TryGetValue(out FStructFallback[] vData, "VersionedEmitterData") && vData is { Length: > 0 })
+            if (activeVersionData is not null)
             {
-                TryIngestScriptProp(vData[0], "SpawnScriptProps");
-                TryIngestScriptProp(vData[0], "UpdateScriptProps");
-                TryIngestScriptProp(vData[0], "EmitterSpawnScriptProps");
-                TryIngestScriptProp(vData[0], "EmitterUpdateScriptProps");
+                TryIngestScriptProp(activeVersionData, "SpawnScriptProps");
+                TryIngestScriptProp(activeVersionData, "UpdateScriptProps");
+                TryIngestScriptProp(activeVersionData, "EmitterSpawnScriptProps");
+                TryIngestScriptProp(activeVersionData, "EmitterUpdateScriptProps");
             }
             PropagateRapidStoresToVm(targetEp);
         }
@@ -2341,6 +2541,7 @@ public class NiagaraAsset
                 Color = rapidColor,
                 ScaleRgbBoost = ep?.ScaleRgbBoost ?? 3.0f,
                 MaxParticles = instanceCount,
+                MeshVariantCount = Math.Max(1, meshes.Count),
                 Lifetime = lifetime,
                 TravelVector = new Vector3(0f, 0f, lineLength),
                 PositionDirection = ep?.PositionDirection ?? -1f,

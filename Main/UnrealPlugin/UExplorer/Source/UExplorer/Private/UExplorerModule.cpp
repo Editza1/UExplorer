@@ -17,6 +17,7 @@
 #include "HttpServerRequest.h"
 #include "HttpServerResponse.h"
 #include "ToolMenus.h"
+#include "Misc/EngineVersionComparison.h"
 #include "Misc/Paths.h"
 #include "Misc/FileHelper.h"
 #include "HAL/FileManager.h"
@@ -230,7 +231,11 @@ void FUExplorerModule::StartHttpListener()
 			}
 			FString FullSource;
 			bool bGotSource = false;
+#if UE_VERSION_OLDER_THAN(5, 7, 0)
+			if (FMaterialResource* Res = MatIf->GetMaterialResource(GMaxRHIFeatureLevel))
+#else
 			if (FMaterialResource* Res = MatIf->GetMaterialResource(GMaxRHIShaderPlatform))
+#endif
 			{
 				bGotSource = Res->GetMaterialExpressionSource(FullSource);
 			}

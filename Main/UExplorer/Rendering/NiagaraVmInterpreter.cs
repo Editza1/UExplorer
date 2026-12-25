@@ -107,6 +107,45 @@ public sealed class NiagaraParameterStoreData
         return result;
     }
 
+    public static NiagaraParameterStoreData FromVariables(FNiagaraVariable[] vars, bool addPrevCopy)
+    {
+        var result = new NiagaraParameterStoreData();
+        var valid = vars.Where(v => v is not null && v.VarData is { Length: > 0 }).ToList();
+        if (valid.Count == 0)
+            return result;
+
+        var halfSize = 0;
+        foreach (var v in valid)
+        {
+            var sz = v.VarData!.Length;
+            var name = v.Name.IsNone ? "" : (v.Name.Text ?? "");
+            var typeName = ExtractTypeName(v.TypeDef);
+            if (!string.IsNullOrEmpty(name))
+                result._entries[name] = new Entry(name, typeName, halfSize);
+            halfSize += sz;
+        }
+
+        var totalSize = addPrevCopy ? halfSize * 2 : halfSize;
+        var data = new byte[totalSize];
+        var off = 0;
+        foreach (var v in valid)
+        {
+            var sz = v.VarData!.Length;
+            Buffer.BlockCopy(v.VarData, 0, data, off, sz);
+            if (addPrevCopy)
+            {
+                Buffer.BlockCopy(v.VarData, 0, data, halfSize + off, sz);
+                var name = v.Name.IsNone ? "" : (v.Name.Text ?? "");
+                var typeName = ExtractTypeName(v.TypeDef);
+                if (!string.IsNullOrEmpty(name))
+                    result._entries["PREV_" + name] = new Entry("PREV_" + name, typeName, halfSize + off);
+            }
+            off += sz;
+        }
+        result.ParameterData = data;
+        return result;
+    }
+
     internal static string SafeFName(IPropertyHolder? holder, string propName)
     {
         if (holder is null) return "";
@@ -468,6 +507,7 @@ public sealed class NiagaraDataInterfaceRuntime
     public string ClassName { get; }
     public string ExposedName { get; }
     public float[] ShaderLut { get; }
+    public float[] FloatArray { get; }
     public float LutMinTime { get; }
     public float LutMaxTime { get; }
     public int LutNumSamples { get; }
@@ -480,6 +520,7 @@ public sealed class NiagaraDataInterfaceRuntime
         string className,
         string exposedName,
         float[] shaderLut,
+        float[] floatArray,
         float lutMinTime,
         float lutMaxTime,
         int lutNumSamples,
@@ -491,6 +532,7 @@ public sealed class NiagaraDataInterfaceRuntime
         ClassName = className;
         ExposedName = exposedName;
         ShaderLut = shaderLut;
+        FloatArray = floatArray;
         LutMinTime = lutMinTime;
         LutMaxTime = lutMaxTime;
         LutNumSamples = lutNumSamples;
@@ -508,6 +550,9 @@ public sealed class NiagaraDataInterfaceRuntime
         var cls = obj.ExportType;
         var exposed = NiagaraParameterStoreData.SafeFName(obj, "ExposedName");
         var lut = obj.GetOrDefault<float[]>("ShaderLUT", []);
+        var floatArray = cls.Equals("NiagaraDataInterfaceArrayFloat", StringComparison.OrdinalIgnoreCase)
+            ? (obj.GetOrDefault<float[]>("FloatData", []) ?? [])
+            : [];
         var lutMin = obj.GetOrDefault("LUTMinTime", 0f);
         var lutMax = obj.GetOrDefault("LUTMaxTime", 1f);
         var lutSamples = obj.GetOrDefault("LUTNumSamples", 0);
@@ -559,7 +604,7 @@ public sealed class NiagaraDataInterfaceRuntime
 
         var seed = obj.GetOrDefault("Seed", 0);
         var freq = obj.GetOrDefault("Frequency", 1f);
-        return new NiagaraDataInterfaceRuntime(cls, exposed, lut, lutMin, lutMax, lutSamples, useLut, curves, seed, freq);
+        return new NiagaraDataInterfaceRuntime(cls, exposed, lut, floatArray, lutMin, lutMax, lutSamples, useLut, curves, seed, freq);
     }
 
     public float SampleCurve1(float t)
@@ -656,6 +701,8 @@ public sealed class NiagaraVmProgram
     public NiagaraDataInterfaceRuntime?[] DataInterfaces { get; init; } = [];
     public NiagaraDataInterfaceCompileInfo[] DataInterfaceInfos { get; init; } = [];
     public bool IsUe5 { get; init; }
+    public bool UsesHeader640 { get; init; }
+    public bool UsesU16ExtFuncIdx { get; init; }
     public bool HasInterpolationParameters => ParamStore.Entries.Keys.Any(k => k.StartsWith("PREV_", StringComparison.OrdinalIgnoreCase));
 
     public bool IsValid => ByteCode.Length > 0;
@@ -673,12 +720,15 @@ public sealed class NiagaraVmProgram
         DataInterfaces = DataInterfaces,
         DataInterfaceInfos = DataInterfaceInfos,
         IsUe5 = IsUe5,
+        UsesHeader640 = UsesHeader640,
+        UsesU16ExtFuncIdx = UsesU16ExtFuncIdx,
     };
 
     public static NiagaraVmProgram? FromScriptObject(UObject? scriptObj) =>
         FromScriptObject(scriptObj, out _);
 
-    public static NiagaraVmProgram? FromScriptObject(UObject? scriptObj, out string? failReason)
+    public static NiagaraVmProgram? FromScriptObject(UObject? scriptObj, out string? failReason,
+        FStructFallback? cookedExecParamStore = null, FStructFallback? cookedRuntimeData = null)
     {
         failReason = null;
         if (scriptObj is null)
@@ -763,6 +813,45 @@ public sealed class NiagaraVmProgram
         var store = NiagaraParameterStoreData.FromStruct(
             scriptObj.GetOrDefault<FStructFallback?>("ScriptExecutionParamStore"));
 
+        var usesHeader640 = false;
+        if (store.ParameterData.Length == 0 && cookedExecParamStore is not null)
+        {
+            store = NiagaraParameterStoreData.FromStruct(cookedExecParamStore);
+            usesHeader640 = true;
+        }
+        if (store.ParameterData.Length == 0 && vmStruct.TryGetValue(out FStructFallback vmParams, "Parameters") && vmParams is not null)
+        {
+            var parms = vmParams.GetOrDefault<FNiagaraVariable[]>("Parameters", []) ?? [];
+            if (parms.Length > 0)
+            {
+                var isSpawnInterp = scriptObj.Name.Contains("Spawn", StringComparison.OrdinalIgnoreCase);
+                store = NiagaraParameterStoreData.FromVariables(parms, addPrevCopy: isSpawnInterp);
+                usesHeader640 = true;
+            }
+        }
+        if ((literals is null || literals.Length == 0) && vmStruct.TryGetValue(out FStructFallback vmInternal, "InternalParameters") && vmInternal is not null)
+        {
+            var intVars = vmInternal.GetOrDefault<FNiagaraVariable[]>("Parameters", []) ?? [];
+            var intLen = intVars.Sum(v => v?.VarData?.Length ?? 0);
+            if (intLen > 0)
+            {
+                var buf = new byte[intLen];
+                var off = 0;
+                foreach (var v in intVars)
+                {
+                    if (v?.VarData is not { Length: > 0 } vd) continue;
+                    Buffer.BlockCopy(vd, 0, buf, off, vd.Length);
+                    off += vd.Length;
+                }
+                literals = buf;
+                usesHeader640 = true;
+            }
+        }
+
+        var usesU16ExtFuncIdx = scriptObj.Owner?.Provider?.Versions.Game >= EGame.GAME_UE5_7;
+        if (!usesHeader640 && scriptObj.Owner?.Provider?.Versions.Game >= EGame.GAME_UE5_6)
+            usesHeader640 = true;
+
         NiagaraDataInterfaceRuntime?[] diRuntimes;
         var diInfos = ExtractDataInterfaceInfos(scriptObj);
         if (store.DataInterfaces.Count > 0)
@@ -770,6 +859,25 @@ public sealed class NiagaraVmProgram
             diRuntimes = new NiagaraDataInterfaceRuntime?[store.DataInterfaces.Count];
             for (var i = 0; i < store.DataInterfaces.Count; i++)
                 diRuntimes[i] = NiagaraDataInterfaceRuntime.FromObject(store.DataInterfaces[i]);
+        }
+        else if (cookedRuntimeData is not null &&
+                 cookedRuntimeData.TryGetValue(out FStructFallback[] resolvedDis, "ResolvedDataInterfaces") &&
+                 resolvedDis is { Length: > 0 })
+        {
+            diRuntimes = new NiagaraDataInterfaceRuntime?[resolvedDis.Length];
+            var fallbackInfos = new List<NiagaraDataInterfaceCompileInfo>(resolvedDis.Length);
+            for (var i = 0; i < resolvedDis.Length; i++)
+            {
+                var rdi = resolvedDis[i];
+                if (rdi is null) continue;
+                var rdiName = NiagaraParameterStoreData.SafeFName(rdi, "Name");
+                var uPtr = rdi.GetOrDefault("UserPtrIdx", i);
+                fallbackInfos.Add(new NiagaraDataInterfaceCompileInfo(rdiName, uPtr));
+                if (rdi.GetOrDefault<FPackageIndex?>("DataInterface") is { IsNull: false } diIdx && diIdx.TryLoad(out var diObj))
+                    diRuntimes[i] = NiagaraDataInterfaceRuntime.FromObject(diObj);
+            }
+            if (diInfos.Length == 0 && fallbackInfos.Count > 0)
+                diInfos = [.. fallbackInfos];
         }
         else
         {
@@ -803,6 +911,8 @@ public sealed class NiagaraVmProgram
             DataInterfaces = diRuntimes,
             DataInterfaceInfos = diInfos,
             IsUe5 = isUe5,
+            UsesHeader640 = usesHeader640,
+            UsesU16ExtFuncIdx = usesU16ExtFuncIdx,
         };
     }
 
@@ -878,17 +988,13 @@ public sealed class NiagaraDataSetCompiledLayout
 
         var layout = new NiagaraDataSetCompiledLayout
         {
-            TotalFloatComponents = (int) compiledData.GetOrDefault<uint>("TotalFloatComponents", 0),
-            TotalInt32Components = (int) compiledData.GetOrDefault<uint>("TotalInt32Components", 0),
-            TotalHalfComponents = (int) compiledData.GetOrDefault<uint>("TotalHalfComponents", 0),
+            TotalFloatComponents = ReadIntOrUInt(compiledData, "TotalFloatComponents", 0),
+            TotalInt32Components = ReadIntOrUInt(compiledData, "TotalInt32Components", 0),
+            TotalHalfComponents = ReadIntOrUInt(compiledData, "TotalHalfComponents", 0),
         };
 
-        if (compiledData.TryGetValue(out FName simTargetName, "SimTarget") && !simTargetName.IsNone)
-            layout.SimTarget = simTargetName.Text ?? "CPUSim";
-        else if (compiledData.TryGetValue(out byte simTargetByte, "SimTarget"))
-            layout.SimTarget = simTargetByte == 1 ? "GPUComputeSim" : "CPUSim";
-        else if (compiledData.TryGetValue(out int simTargetInt, "SimTarget"))
-            layout.SimTarget = simTargetInt == 1 ? "GPUComputeSim" : "CPUSim";
+        if (compiledData.Properties.FirstOrDefault(p => p.Name.Text == "SimTarget")?.Tag?.GenericValue is { } stVal)
+            layout.SimTarget = stVal.ToString()?.Contains("GPU", StringComparison.OrdinalIgnoreCase) == true ? "GPUComputeSim" : "CPUSim";
 
         var varLayouts = compiledData.GetOrDefault<FStructFallback[]>("VariableLayouts", []) ?? [];
         FNiagaraVariableBase[]? varsNv = null;
@@ -960,10 +1066,16 @@ public sealed class NiagaraDataSetCompiledLayout
 
     private static int ReadIntOrUInt(FStructFallback fb, string prop, int def)
     {
-        if (fb.TryGetValue(out uint u, prop)) return u == uint.MaxValue ? -1 : (int) u;
-        if (fb.TryGetValue(out int iv, prop)) return iv;
-        if (fb.TryGetValue(out ushort us, prop)) return us == ushort.MaxValue ? -1 : us;
-        return def;
+        var raw = fb.Properties.FirstOrDefault(p => string.Equals(p.Name.Text, prop, StringComparison.Ordinal))?.Tag?.GenericValue;
+        return raw switch
+        {
+            ushort us => us == ushort.MaxValue ? -1 : us,
+            uint u => u == uint.MaxValue ? -1 : (int) u,
+            int iv => iv,
+            short s => s,
+            byte b => b,
+            _ => def
+        };
     }
 
     private static int ReadArrayLen(FStructFallback fb, string prop)
@@ -1125,10 +1237,11 @@ public static class NiagaraVmInterpreter
         Matrix4x4 worldToLocal,
         int emitterCount = 1,
         int aliveEmitterCount = 1,
-        int tickCount = 0)
+        int tickCount = 0,
+        bool usesHeader640 = false)
     {
         var globalSize = 32;
-        var systemSize = isUe5 ? 64 : 48;
+        var systemSize = usesHeader640 ? 64 : 48;
         var ownerSize = isUe5 ? 512 : 496;
         WriteGlobalHeaderOnly(buf, baseOff, isUe5, deltaTime, engineTime);
 
@@ -1190,7 +1303,7 @@ public static class NiagaraVmInterpreter
         // Emitter/Particle scripts bind [Global(32) + System(48/64) + Owner(496/512) + Emitter(32)] = 608 (UE4) / 640 (UE5).
         var headerSize = isSystemScript
             ? 32
-            : 32 + (program.IsUe5 ? 64 : 48) + (program.IsUe5 ? 512 : 496) + 32;
+            : 32 + (program.UsesHeader640 ? 64 : 48) + (program.IsUe5 ? 512 : 496) + 32;
         var extData = program.ParamStore.ParameterData;
         var litData = program.ScriptLiterals;
         var hasInterp = !isSystemScript && program.HasInterpolationParameters && extData.Length >= 2;
@@ -1212,7 +1325,7 @@ public static class NiagaraVmInterpreter
         WriteEngineConstantHeader(
             buf, 0, program.IsUe5, deltaTime, engineTime, systemAge, emitterAge,
             numParticles, totalSpawned, randomSeed, localToWorld, worldToLocal,
-            emitterCount, aliveEmitterCount, tickCount);
+            emitterCount, aliveEmitterCount, tickCount, program.UsesHeader640);
 
         if (hasInterp)
         {
@@ -1227,7 +1340,7 @@ public static class NiagaraVmInterpreter
                 MathF.Max(0f, systemAge - deltaTime),
                 MathF.Max(0f, emitterAge - deltaTime),
                 numParticles, totalSpawned, randomSeed, localToWorld, worldToLocal,
-                emitterCount, aliveEmitterCount, Math.Max(0, tickCount - 1));
+                emitterCount, aliveEmitterCount, Math.Max(0, tickCount - 1), program.UsesHeader640);
 
             var remExt = extData.Length - extHalf;
             if (remExt > 0)
@@ -1458,7 +1571,7 @@ public static class NiagaraVmInterpreter
                             case 62: res.I = v0.I | v1.I; break;
                             case 63: res.I = v0.I ^ v1.I; break;
                             case 65: res.I = v0.I << (v1.I & 31); break;
-                            case 66: res.I = v0.I >> (v1.I & 31); break;
+                            case 66: res.I = (int) ((uint) v0.I >> (v1.I & 31)); break;
                             case 67: res.I = (v0.I != 0 && v1.I != 0) ? -1 : 0; break;
                             case 68: res.I = (v0.I != 0 || v1.I != 0) ? -1 : 0; break;
                             case 69: res.I = ((v0.I != 0) ^ (v1.I != 0)) ? -1 : 0; break;
@@ -1659,9 +1772,9 @@ public static class NiagaraVmInterpreter
                         break;
                     }
 
-                    case 87: // external_func_call: [u8 funcIdx][u16 args...]
+                    case 87: // external_func_call: [u8 or u16 funcIdx][u16 args...]
                     {
-                        var funcIdx = ReadU8(bc, ref ip);
+                        var funcIdx = program.UsesU16ExtFuncIdx ? (int) ReadU16(bc, ref ip) : ReadU8(bc, ref ip);
                         if (funcIdx < program.ExternalFunctions.Length)
                         {
                             var fInfo = program.ExternalFunctions[funcIdx];
@@ -1988,6 +2101,16 @@ public static class NiagaraVmInterpreter
             return;
         }
 
+        if ((fInfo.OwnerName.Contains("PlatformSet", StringComparison.OrdinalIgnoreCase) ||
+             name.Contains("PlatformSet", StringComparison.OrdinalIgnoreCase)) &&
+            name.Contains("IsActive", StringComparison.OrdinalIgnoreCase) &&
+            outRegs.Length >= 1)
+        {
+            if (outRegs[0] < regs.Length)
+                regs[outRegs[0]] = new RegVal { I = -1 }; // PC platform set active (true)
+            return;
+        }
+
         WarnOnce($"ext:{fInfo.OwnerName}.{name}", program.ScriptName, $"Unimplemented Niagara ExternalFunction '{fInfo.OwnerName}.{name}' (in={inputs.Length}, out={outRegs.Length})");
 
         for (var o = 0; o < outRegs.Length; o++)
@@ -2079,7 +2202,7 @@ public static class NiagaraVmInterpreter
                 }
                 case 87:
                 {
-                    var funcIdx = ReadU8(bc, ref ip);
+                    var funcIdx = program.UsesU16ExtFuncIdx ? (int) ReadU16(bc, ref ip) : ReadU8(bc, ref ip);
                     if (funcIdx < program.ExternalFunctions.Length)
                     {
                         var fInfo = program.ExternalFunctions[funcIdx];

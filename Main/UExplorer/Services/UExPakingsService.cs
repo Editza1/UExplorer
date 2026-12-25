@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using CUE4Parse.UE4.Versions;
 using UExplorer.Config;
 
 namespace UExplorer.Services;
@@ -14,6 +15,11 @@ public sealed record PakingsVersionEntry(string Game, string Version, string Aes
 public sealed record PakingsCatalog(string ApiBaseUrl, IReadOnlyList<PakingsVersionEntry> Versions);
 
 public sealed record PakingsAesResult(string MainKey, List<DynamicAesEntry> DynamicKeys);
+
+public sealed record FortniteEngineProfile(
+    EGame EngineVersion,
+    FPackageFileVersion? FileVersionOverride = null,
+    IDictionary<string, bool>? OptionOverrides = null);
 
 /// <summary>
 /// Fetches game version catalogs, AES keys, and streamed .usmap mappings from UExPakings.
@@ -104,23 +110,132 @@ public static class UExPakingsService
     public static async Task<byte[]> StreamMappingsAsync(string mappingUrl, CancellationToken ct = default) =>
         await Http.GetByteArrayAsync(mappingUrl.Trim(), ct).ConfigureAwait(false);
 
+    private static string NormalizeVersion(string ver)
+    {
+        var s = ver.Trim().TrimStart('V', 'v');
+        while (s.EndsWith(".0", StringComparison.Ordinal) && s.Count(c => c == '.') > 1)
+            s = s[..^2];
+        return s;
+    }
+
     public static int TryMatchVersionIndex(string? gameDirectory, IReadOnlyList<PakingsVersionEntry> versions)
     {
         if (string.IsNullOrWhiteSpace(gameDirectory) || versions.Count == 0)
             return -1;
 
-        // Match version numbers like 17.50, 18.40, 43.10 from directory names such as ++Fortnite+Release-17.50-CL-...
+        // Match version numbers like 17.50, 18.40, 2.5, 10.40.2, 43.10 from directory names such as ++Fortnite+Release-17.50-CL-...
         var matches = Regex.Matches(gameDirectory, @"(?<!\d)(\d{1,3}\.\d{1,3}(?:\.\d{1,2})?)(?!\d)");
         foreach (Match m in matches)
         {
             var token = m.Groups[1].Value;
+            var normToken = NormalizeVersion(token);
             for (var i = 0; i < versions.Count; i++)
             {
                 var ver = versions[i].Version.TrimStart('V', 'v');
-                if (ver.Equals(token, StringComparison.OrdinalIgnoreCase))
+                if (ver.Equals(token, StringComparison.OrdinalIgnoreCase) ||
+                    NormalizeVersion(ver).Equals(normToken, StringComparison.OrdinalIgnoreCase))
                     return i;
+            }
+            // Patch fallback: e.g. 10.40.2 -> V10.40
+            var parts = token.Split('.');
+            if (parts.Length >= 3)
+            {
+                var majorMinor = $"{parts[0]}.{parts[1]}";
+                for (var i = 0; i < versions.Count; i++)
+                {
+                    if (NormalizeVersion(versions[i].Version).Equals(majorMinor, StringComparison.OrdinalIgnoreCase))
+                        return i;
+                }
             }
         }
         return -1;
+    }
+
+    private static readonly IDictionary<string, bool> Pre110StaticMeshOptions =
+        new Dictionary<string, bool> { ["StaticMesh.HasLODsShareStaticLighting"] = false };
+
+    private static readonly IDictionary<string, bool> Fn2To3Options =
+        new Dictionary<string, bool> { ["SkeletalMesh.HasSectionDisabledFlag"] = false };
+
+    private static readonly IDictionary<string, bool> Fn14Options =
+        new Dictionary<string, bool> { ["SkeletalMesh.HasRecomputeTangentVertexColorMask"] = false };
+
+    private static readonly IDictionary<string, bool> Fn8Options =
+        new Dictionary<string, bool>
+        {
+            ["VirtualTextures"] = false,
+            ["SkeletalMesh.HasSkinWeightProfiles"] = false
+        };
+
+    private static readonly IDictionary<string, bool> Fn8To10Options =
+        new Dictionary<string, bool> { ["VirtualTextures"] = false };
+
+    private static readonly IDictionary<string, bool> Fn10Options =
+        new Dictionary<string, bool>
+        {
+            ["VirtualTextures"] = false,
+            ["SkeletalMesh.UseNewCookedFormat"] = true
+        };
+
+    private static readonly IDictionary<string, bool> Fn17To18Options =
+        new Dictionary<string, bool> { ["SkeletalMesh.HasRayTracingData"] = false };
+
+    private static readonly IDictionary<string, bool> Fn19To21Options =
+        new Dictionary<string, bool>
+        {
+            ["StaticMesh.KeepMobileMinLODSettingOnDesktop"] = true,
+            ["Nanite.HasInputMeshesAndTexCoords"] = false,
+            ["SkeletalMesh.HasRayTracingData"] = false
+        };
+
+    /// <summary>
+    /// Detects the verified EGame, package file version, and VersionContainer option overrides
+    /// for known Fortnite archive builds based on the game directory name.
+    /// Returns null for non-Fortnite or unrecognized builds.
+    /// </summary>
+    public static FortniteEngineProfile? TryGuessFortniteProfile(string? gameDirectory)
+    {
+        if (string.IsNullOrWhiteSpace(gameDirectory) ||
+            !gameDirectory.Contains("Fortnite", StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        if (gameDirectory.Contains("OT6.5", StringComparison.OrdinalIgnoreCase) ||
+            gameDirectory.Contains("CL-2870186", StringComparison.OrdinalIgnoreCase))
+            return new FortniteEngineProfile(EGame.GAME_UE4_11);
+
+        if (gameDirectory.Contains("OT11", StringComparison.OrdinalIgnoreCase) ||
+            gameDirectory.Contains("Cert+Full", StringComparison.OrdinalIgnoreCase) ||
+            gameDirectory.Contains("CL-3471515", StringComparison.OrdinalIgnoreCase) ||
+            gameDirectory.Contains("CL-3532353", StringComparison.OrdinalIgnoreCase))
+            return new FortniteEngineProfile(EGame.GAME_UE4_16, null, Pre110StaticMeshOptions);
+
+        var m = Regex.Match(gameDirectory, @"Release-(\d{1,3})\.(\d{1,3})", RegexOptions.IgnoreCase);
+        if (!m.Success)
+            m = Regex.Match(gameDirectory, @"(?<!\d)(\d{1,3})\.(\d{1,3})(?:\.\d{1,2})?(?!\d)");
+        if (!m.Success)
+            return null;
+
+        var major = int.Parse(m.Groups[1].Value);
+        return major switch
+        {
+            1 => new FortniteEngineProfile(EGame.GAME_UE4_17),
+            2 or 3 => new FortniteEngineProfile(EGame.GAME_UE4_19, null, Fn2To3Options),
+            4 => new FortniteEngineProfile(EGame.GAME_UE4_19),
+            5 => new FortniteEngineProfile(EGame.GAME_UE4_20),
+            6 or 7 => new FortniteEngineProfile(EGame.GAME_UE4_21),
+            8 => new FortniteEngineProfile(EGame.GAME_UE4_23, null, Fn8Options),
+            9 => new FortniteEngineProfile(EGame.GAME_UE4_23, null, Fn8To10Options),
+            10 => new FortniteEngineProfile(EGame.GAME_UE4_23, null, Fn10Options),
+            11 or 12 => new FortniteEngineProfile(EGame.GAME_UE4_24),
+            13 => new FortniteEngineProfile(EGame.GAME_UE4_25),
+            14 or 15 => new FortniteEngineProfile(EGame.GAME_UE4_26, null, Fn14Options),
+            16 => new FortniteEngineProfile(EGame.GAME_UE4_26),
+            17 or 18 => new FortniteEngineProfile(EGame.GAME_UE4_27, null, Fn17To18Options),
+            19 or 20 or 21 => new FortniteEngineProfile(EGame.GAME_UE5_0, new FPackageFileVersion(522, 1003), Fn19To21Options),
+            22 => new FortniteEngineProfile(EGame.GAME_UE5_1),
+            40 => new FortniteEngineProfile(EGame.GAME_UE5_7),
+            41 => new FortniteEngineProfile(EGame.GAME_UE5_8),
+            _ => null
+        };
     }
 }

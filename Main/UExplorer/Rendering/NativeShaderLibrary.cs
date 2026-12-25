@@ -38,6 +38,7 @@ public sealed class NativeShaderLibrary
     private readonly IFileProvider _provider;
     private readonly Lazy<List<Archive>> _archives;
     private readonly Lazy<Dictionary<FSHAHash, (Archive Archive, int MapIndex)>> _maps;
+    private readonly Lazy<Dictionary<FSHAHash, (Archive Archive, int ShaderIndex)>> _directShaders;
 
     public IReadOnlyList<string> LibraryNames => _archives.Value.Select(x => x.Name).ToList();
 
@@ -55,6 +56,30 @@ public sealed class NativeShaderLibrary
             }
             return maps;
         });
+        _directShaders = new Lazy<Dictionary<FSHAHash, (Archive, int)>>(() =>
+        {
+            var shaders = new Dictionary<FSHAHash, (Archive, int)>();
+            foreach (var archive in _archives.Value)
+            {
+                for (var i = 0; i < archive.LegacyShaderHashes.Length; i++)
+                    shaders.TryAdd(archive.LegacyShaderHashes[i], (archive, i));
+            }
+            return shaders;
+        });
+    }
+
+    /// <summary>Looks up a single shader by its output SHA1 hash (used by UE 4.19–4.24 shader libraries).</summary>
+    public bool TryGetShaderByHash(FSHAHash outputHash, out byte[]? code, out string libraryName)
+    {
+        if (!_directShaders.Value.TryGetValue(outputHash, out var found))
+        {
+            code = null;
+            libraryName = string.Empty;
+            return false;
+        }
+        code = found.Archive.LoadShader(found.ShaderIndex);
+        libraryName = found.Archive.Name;
+        return code is not null;
     }
 
     /// <summary>Returns the shader entry indices of a shader map, ordered by FShader.ResourceIndex.</summary>
@@ -89,6 +114,13 @@ public sealed class NativeShaderLibrary
                 var data = _provider.SaveAsset(file);
                 var Ar = new FByteArchive(path, data, _provider.Versions);
                 var version = Ar.Read<uint>();
+                if (TryParseLegacyArchive(data, version, out var legacyHashes, out var legacyEntries, out var legacyCodeBase))
+                {
+                    archives.Add(new Archive(this, path, data, legacyCodeBase, legacyHashes, legacyEntries));
+                    Log.Information("Indexed legacy shader library {Path} (v{Version}, {Count} shaders)", path, version, legacyHashes.Length);
+                    continue;
+                }
+
                 var isIoStore = version == 1 && Ar.Game >= CUE4Parse.UE4.Versions.EGame.GAME_UE5_0;
 
                 FRHIShaderLibrary header = version == 2 || Ar.Game == CUE4Parse.UE4.Versions.EGame.GAME_ArenaBreakoutMobile
@@ -138,27 +170,137 @@ public sealed class NativeShaderLibrary
         throw new InvalidDataException("Shader code could not be decompressed with Oodle, LZ4 or Zlib");
     }
 
-    private sealed class Archive(NativeShaderLibrary owner, string name, byte[] data, int codeBase, FRHIShaderLibrary header)
+    /// <summary>
+    /// Parses pre-4.25 flat shader code libraries:
+    ///   - v1 (UE 4.19–4.23): {20B FSHAHash, u64 Offset, u32 Size, u32 UncompressedSize, u8 Frequency} (37 bytes/entry)
+    ///   - v2 (UE 4.24):      {20B FSHAHash, u32 Size, u32 UncompressedSize, u8 Frequency} (29 bytes/entry, contiguous blobs)
+    /// Distinguishes UE 4.24 v2 from UE 4.25+ FSerializedShaderArchive v2 by verifying exact trailing byte length.
+    /// </summary>
+    private static bool TryParseLegacyArchive(
+        byte[] data,
+        uint version,
+        out FSHAHash[] hashes,
+        out FShaderCodeEntry[] entries,
+        out int codeBase)
     {
-        public string Name { get; } = name;
-        public FSHAHash[] ShaderMapHashes { get; } = header switch
-        {
-            FSerializedShaderArchive pak => pak.ShaderMapHashes,
-            FIoStoreShaderCodeArchive io => io.ShaderMapHashes,
-            _ => []
-        };
+        hashes = [];
+        entries = [];
+        codeBase = 0;
+        if (data.Length < 8 || version is not (1 or 2)) return false;
 
-        public uint[] ShaderIndices { get; } = header switch
+        var count = BitConverter.ToInt32(data, 4);
+        if (count <= 0) return false;
+
+        var entrySize = version == 1 ? 37 : 29;
+        var tableEnd = 8L + (long) count * entrySize;
+        if (tableEnd > data.Length) return false;
+
+        var tmpHashes = new FSHAHash[count];
+        var tmpEntries = new FShaderCodeEntry[count];
+        long cursor = 0;
+        long maxEnd = 0;
+
+        for (var i = 0; i < count; i++)
         {
-            FSerializedShaderArchive pak => pak.ShaderIndices,
-            FIoStoreShaderCodeArchive io => io.ShaderIndices,
-            _ => []
-        };
+            var o = 8 + i * entrySize;
+            ulong offset;
+            uint size;
+            uint uncompressedSize;
+            byte freq;
+            if (version == 1)
+            {
+                offset = BitConverter.ToUInt64(data, o + 20);
+                size = BitConverter.ToUInt32(data, o + 28);
+                uncompressedSize = BitConverter.ToUInt32(data, o + 32);
+                freq = data[o + 36];
+            }
+            else
+            {
+                offset = (ulong) cursor;
+                size = BitConverter.ToUInt32(data, o + 20);
+                uncompressedSize = BitConverter.ToUInt32(data, o + 24);
+                freq = data[o + 28];
+                cursor += size;
+            }
+
+            if (freq > 15 || size == 0 || uncompressedSize < size) return false;
+            var end = (long) offset + size;
+            if (end > maxEnd) maxEnd = end;
+            if (tableEnd + end > data.Length) return false;
+
+            tmpHashes[i] = new FSHAHash(data.AsSpan(o, 20).ToArray());
+            tmpEntries[i] = MakeShaderCodeEntry(offset, size, uncompressedSize, freq);
+        }
+
+        if (tableEnd + maxEnd != data.Length) return false;
+
+        hashes = tmpHashes;
+        entries = tmpEntries;
+        codeBase = (int) tableEnd;
+        return true;
+    }
+
+    private static FShaderCodeEntry MakeShaderCodeEntry(ulong offset, uint size, uint uncompressedSize, byte frequency)
+    {
+        var raw = new byte[17];
+        BitConverter.TryWriteBytes(raw.AsSpan(0, 8), offset);
+        BitConverter.TryWriteBytes(raw.AsSpan(8, 4), size);
+        BitConverter.TryWriteBytes(raw.AsSpan(12, 4), uncompressedSize);
+        raw[16] = frequency;
+        return System.Runtime.InteropServices.MemoryMarshal.Read<FShaderCodeEntry>(raw);
+    }
+
+    private sealed class Archive
+    {
+        private readonly NativeShaderLibrary _owner;
+        private readonly byte[] _data;
+        private readonly int _codeBase;
+        private readonly FRHIShaderLibrary? _header;
+        private readonly FShaderCodeEntry[]? _legacyEntries;
+
+        public string Name { get; }
+        public FSHAHash[] ShaderMapHashes { get; }
+        public FSHAHash[] LegacyShaderHashes { get; }
+        public uint[] ShaderIndices { get; }
 
         private readonly Dictionary<int, byte[]> _groupCache = [];
         private readonly Lock _lock = new();
 
-        public (uint Offset, uint Count) GetMapRange(int mapIndex) => header switch
+        public Archive(NativeShaderLibrary owner, string name, byte[] data, int codeBase, FRHIShaderLibrary header)
+        {
+            _owner = owner;
+            Name = name;
+            _data = data;
+            _codeBase = codeBase;
+            _header = header;
+            ShaderMapHashes = header switch
+            {
+                FSerializedShaderArchive pak => pak.ShaderMapHashes,
+                FIoStoreShaderCodeArchive io => io.ShaderMapHashes,
+                _ => []
+            };
+            LegacyShaderHashes = [];
+            ShaderIndices = header switch
+            {
+                FSerializedShaderArchive pak => pak.ShaderIndices,
+                FIoStoreShaderCodeArchive io => io.ShaderIndices,
+                _ => []
+            };
+        }
+
+        public Archive(NativeShaderLibrary owner, string name, byte[] data, int codeBase, FSHAHash[] legacyHashes, FShaderCodeEntry[] legacyEntries)
+        {
+            _owner = owner;
+            Name = name;
+            _data = data;
+            _codeBase = codeBase;
+            LegacyShaderHashes = legacyHashes;
+            _legacyEntries = legacyEntries;
+            ShaderMapHashes = [];
+            ShaderIndices = [];
+        }
+
+        public (uint Offset, uint Count) GetMapRange(int mapIndex) => _header switch
         {
             FSerializedShaderArchive pak => (pak.ShaderMapEntries[mapIndex].ShaderIndicesOffset, pak.ShaderMapEntries[mapIndex].NumShaders),
             FIoStoreShaderCodeArchive io => (io.ShaderMapEntries[mapIndex].ShaderIndicesOffset, io.ShaderMapEntries[mapIndex].NumShaders),
@@ -169,9 +311,11 @@ public sealed class NativeShaderLibrary
         {
             try
             {
-                return header switch
+                if (_legacyEntries is not null)
+                    return LoadEntry(_legacyEntries[shaderIndex]);
+                return _header switch
                 {
-                    FSerializedShaderArchive pak => LoadPak(pak, shaderIndex),
+                    FSerializedShaderArchive pak => LoadEntry(pak.ShaderEntries[shaderIndex]),
                     FIoStoreShaderCodeArchive io => LoadIoStore(io, shaderIndex),
                     _ => null
                 };
@@ -183,10 +327,9 @@ public sealed class NativeShaderLibrary
             }
         }
 
-        private byte[] LoadPak(FSerializedShaderArchive pak, int shaderIndex)
+        private byte[] LoadEntry(FShaderCodeEntry entry)
         {
-            var entry = pak.ShaderEntries[shaderIndex];
-            var compressed = data.AsSpan(codeBase + (int) entry.Offset, (int) entry.Size).ToArray();
+            var compressed = _data.AsSpan(_codeBase + (int) entry.Offset, (int) entry.Size).ToArray();
             return Decompress(compressed, (int) entry.UncompressedSize);
         }
 
@@ -201,7 +344,7 @@ public sealed class NativeShaderLibrary
             {
                 if (!_groupCache.TryGetValue(groupIndex, out groupData))
                 {
-                    var raw = owner.ReadIoChunk(io.ShaderGroupIoHashes[groupIndex]);
+                    var raw = _owner.ReadIoChunk(io.ShaderGroupIoHashes[groupIndex]);
                     if (raw is null) return null;
                     groupData = Decompress(raw.Length > group.CompressedSize ? raw[..(int) group.CompressedSize] : raw, (int) group.UncompressedSize);
                     if (_groupCache.Count > 256) _groupCache.Clear();

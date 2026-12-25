@@ -130,7 +130,7 @@ public class FSkelMeshSection
             bRecomputeTangent = Ar.ReadBoolean();
         }
 
-        RecomputeTangentsVertexMaskChannel = FRecomputeTangentCustomVersion.Get(Ar) >= FRecomputeTangentCustomVersion.Type.RecomputeTangentVertexColorMask ? Ar.Read<ESkinVertexColorChannel>() : ESkinVertexColorChannel.None;
+        RecomputeTangentsVertexMaskChannel = Ar.Versions["SkeletalMesh.HasRecomputeTangentVertexColorMask"] && FRecomputeTangentCustomVersion.Get(Ar) >= FRecomputeTangentCustomVersion.Type.RecomputeTangentVertexColorMask ? Ar.Read<ESkinVertexColorChannel>() : ESkinVertexColorChannel.None;
         bCastShadow = FEditorObjectVersion.Get(Ar) < FEditorObjectVersion.Type.RefactorMeshEditorMaterials || Ar.ReadBoolean();
         bVisibleInRayTracing = FUE5MainStreamObjectVersion.Get(Ar) < FUE5MainStreamObjectVersion.Type.SkelMeshSectionVisibleInRayTracingFlagAdded || Ar.ReadBoolean();
 
@@ -251,7 +251,7 @@ public class FSkelMeshSection
         NumTriangles = Ar.Read<int>();
         if (Ar.Game == GAME_Paragon) Ar.Position += 1; // bool
         bRecomputeTangent = Ar.ReadBoolean();
-        RecomputeTangentsVertexMaskChannel = FRecomputeTangentCustomVersion.Get(Ar) >= FRecomputeTangentCustomVersion.Type.RecomputeTangentVertexColorMask ? Ar.Read<ESkinVertexColorChannel>() : ESkinVertexColorChannel.None;
+        RecomputeTangentsVertexMaskChannel = Ar.Versions["SkeletalMesh.HasRecomputeTangentVertexColorMask"] && FRecomputeTangentCustomVersion.Get(Ar) >= FRecomputeTangentCustomVersion.Type.RecomputeTangentVertexColorMask ? Ar.Read<ESkinVertexColorChannel>() : ESkinVertexColorChannel.None;
         if (Ar.Game == GAME_WutheringWaves && Ar.NameMap?.Any(n => n.Name == "KuroRuntimeLODBias_PackedData2") == true)
         {
             Ar.Position += 4; // WuWa 3.6+: extra int32 field after RecomputeTangentsVertexMaskChannel
@@ -292,7 +292,7 @@ public class FSkelMeshSection
             Ar.SkipFixedArray(8); // DupVertIndexData
         }
 
-        if (FReleaseObjectVersion.Get(Ar) >= FReleaseObjectVersion.Type.AddSkeletalMeshSectionDisable)
+        if (Ar.Versions["SkeletalMesh.HasSectionDisabledFlag"] && FReleaseObjectVersion.Get(Ar) >= FReleaseObjectVersion.Type.AddSkeletalMeshSectionDisable)
         {
             bDisabled = Ar.ReadBoolean();
         }

@@ -86,6 +86,8 @@ public static class NativeMaterialUniforms
 
         if (set.UniformVectorPreshaders.Length > 0 || set.UniformScalarPreshaders.Length > 0)
         {
+            if (code.Length == 0)
+                return result;
             var use2Byte = DetectUe427IndexedParameterEncoding(set, code);
             var cursor = preshaderBaseOffset;
 
@@ -136,7 +138,7 @@ public static class NativeMaterialUniforms
             if (evalEntry.ParameterIndex >= set.UniformNumericParameters.Length)
                 continue;
             var p = set.UniformNumericParameters[evalEntry.ParameterIndex];
-            var off = (int) evalEntry.BufferOffset;
+            var off = preshaderBaseOffset + (int) evalEntry.BufferOffset * 4;
             var name = p.ParameterInfo?.Name.Text;
             var assoc = (p.ParameterInfo?.Association ?? EMaterialParameterAssociation.GlobalParameter).ToString();
             var pIdx = p.ParameterInfo?.Index ?? -1;
@@ -177,15 +179,15 @@ public static class NativeMaterialUniforms
             switch (h)
             {
                 case FMaterialUniformPreshaderHeader_5_0 h50:
-                    off = (int) h50.BufferOffset;
+                    off = preshaderBaseOffset + (int) h50.BufferOffset * 4;
                     count = Math.Clamp((int) (h50.NumComponents ?? 4), 1, 4);
                     break;
                 case FMaterialUniformPreshaderHeader_5_8 h58:
-                    off = h58.BufferOffset;
+                    off = preshaderBaseOffset + h58.BufferOffset * 4;
                     count = Math.Clamp(GetShaderValueTypeComponentCount(h58.Type), 1, 4);
                     break;
                 case FMaterialUniformPreshaderHeader_5_1 h51 when set.UniformPreshaderFields is { Length: > 0 } fields && h51.FieldIndex < fields.Length && h51.NumFields == 1:
-                    off = (int) fields[h51.FieldIndex].BufferOffset;
+                    off = preshaderBaseOffset + (int) fields[h51.FieldIndex].BufferOffset * 4;
                     count = Math.Clamp(GetShaderValueTypeComponentCount(fields[h51.FieldIndex].Type), 1, 4);
                     break;
             }
@@ -731,10 +733,11 @@ public static class NativeMaterialUniforms
         GreaterEqual = 54
     }
 
-    private const byte MCT_Float1 = 2;
-    private const byte MCT_Float2 = 4;
-    private const byte MCT_Float3 = 8;
-    private const byte MCT_Float4 = 16;
+    // UE 4.27+ MaterialValueType.h: MCT_Float1 = 1 << 0, MCT_Float2 = 1 << 1, MCT_Float3 = 1 << 2, MCT_Float4 = 1 << 3.
+    private const byte MCT_Float1 = 1;
+    private const byte MCT_Float2 = 2;
+    private const byte MCT_Float3 = 4;
+    private const byte MCT_Float4 = 8;
     private const byte MCT_Float = MCT_Float4 | MCT_Float3 | MCT_Float2 | MCT_Float1;
     private const float Delta = 0.00001f;
     private const float LwcTileSize = 2097152.0f;
@@ -1713,7 +1716,7 @@ public static class NativeMaterialUniforms
                         var xv = v.Count == 1 ? v.Get(0) : v.Get(i);
                         var xl = lo.Count == 1 ? lo.Get(0) : lo.Get(i);
                         var xh = hi.Count == 1 ? hi.Get(0) : hi.Get(i);
-                        res[i] = Math.Clamp(xv, xl, xh);
+                        res[i] = Math.Min(Math.Max(xv, xl), xh);
                     }
                     Push(new Ue5PreshaderValue(v.ValueType, res));
                     break;
@@ -1977,11 +1980,16 @@ public static class NativeMaterialUniforms
         ref int ptr,
         CUE4Parse.UE4.Objects.UObject.FName[] names)
     {
+        if (ptr < 0 || ptr + 7 > data.Length)
+        {
+            ptr = data.Length;
+            return (null, EMaterialParameterAssociation.GlobalParameter, -1);
+        }
         var nameIdx = BinaryPrimitives.ReadUInt16LittleEndian(data[ptr..]);
         var paramIdx = BinaryPrimitives.ReadInt32LittleEndian(data[(ptr + 2)..]);
         var assoc = (EMaterialParameterAssociation) data[ptr + 6];
         ptr += 7;
-        var name = nameIdx < names.Length ? names[nameIdx].Text : null;
+        var name = names is not null && nameIdx < names.Length ? names[nameIdx].Text : null;
         return (name, assoc, paramIdx);
     }
 

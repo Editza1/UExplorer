@@ -27,6 +27,16 @@ public:
 		const TMap<FString, UTexture2D*>& ImportedTextures);
 
 	/**
+	 * Side-by-side experimental backend: lifts cooked DXBC PS (+ VS WPO) instructions verbatim into a
+	 * register-machine HLSL UMaterialExpressionCustom node without heuristic idiom matching.
+	 */
+	static bool TranslateMaterialShaderCustomHlsl(
+		UMaterial* TargetMaterial,
+		const FString& PixelShaderAsm,
+		const TSharedPtr<FJsonObject>& MatObj,
+		const TMap<FString, UTexture2D*>& ImportedTextures);
+
+	/**
 	 * Translates a mined MaterialFunction DXBC snippet into UE5 UMaterialExpression nodes
 	 * inside TargetFunction, wired to a UMaterialExpressionFunctionOutput ("Result").
 	 */

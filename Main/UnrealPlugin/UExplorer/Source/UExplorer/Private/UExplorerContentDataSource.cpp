@@ -74,12 +74,15 @@ namespace
 
 	bool IsMaterializable(const FString& Kind)
 	{
-		return Kind == TEXT("StaticMesh")     || Kind == TEXT("Material")       ||
-		       Kind == TEXT("MaterialInstance")|| Kind == TEXT("Niagara")       ||
-		       Kind == TEXT("World")           || Kind == TEXT("WidgetBlueprint")||
-		       Kind == TEXT("LevelSequence")   || Kind == TEXT("SkeletalMesh")  ||
-		       Kind == TEXT("Texture")         || Kind == TEXT("Blueprint")     ||
-		       Kind == TEXT("Sound")           || Kind == TEXT("Asset");
+		return Kind == TEXT("StaticMesh")            || Kind == TEXT("Material")              ||
+		       Kind == TEXT("MaterialInstance")      || Kind == TEXT("Niagara")               ||
+		       Kind == TEXT("World")                 || Kind == TEXT("WidgetBlueprint")       ||
+		       Kind == TEXT("LevelSequence")         || Kind == TEXT("SkeletalMesh")          ||
+		       Kind == TEXT("Texture")               || Kind == TEXT("TextureCube")           ||
+		       Kind == TEXT("VolumeTexture")         || Kind == TEXT("CurveLinearColorAtlas") ||
+		       Kind == TEXT("CurveLinearColor")      || Kind == TEXT("CurveFloat")            ||
+		       Kind == TEXT("CurveVector")           || Kind == TEXT("Blueprint")             ||
+		       Kind == TEXT("Sound")                 || Kind == TEXT("Asset");
 		// NOTE: "Blueprint" import attempts the Blueprint-handling code already present in
 		// UExplorerAssetImporter.cpp; full Kismet/event-graph reconstruction may still be a separate,
 		// deeper gap in the exporter itself if the imported Blueprint's graph comes back empty.
@@ -88,6 +91,7 @@ namespace
 	bool IsItemDefinitionKind(const FString& Kind)
 	{
 		return Kind.Contains(TEXT("ItemDefinition"), ESearchCase::IgnoreCase) ||
+		       Kind.Contains(TEXT("ItemWrapDefinition"), ESearchCase::IgnoreCase) ||
 		       Kind.Equals(TEXT("ItemDefinition"), ESearchCase::IgnoreCase);
 	}
 
@@ -103,6 +107,12 @@ namespace
 	FTopLevelAssetPath GetAssetClassPathForKind(const FString& Kind)
 	{
 		if (Kind == TEXT("Texture"))                     return UTexture2D::StaticClass()->GetClassPathName();
+		if (Kind == TEXT("TextureCube"))                 return FTopLevelAssetPath(TEXT("/Script/Engine"), TEXT("TextureCube"));
+		if (Kind == TEXT("VolumeTexture"))               return FTopLevelAssetPath(TEXT("/Script/Engine"), TEXT("VolumeTexture"));
+		if (Kind == TEXT("CurveLinearColorAtlas"))       return FTopLevelAssetPath(TEXT("/Script/Engine"), TEXT("CurveLinearColorAtlas"));
+		if (Kind == TEXT("CurveLinearColor"))            return FTopLevelAssetPath(TEXT("/Script/Engine"), TEXT("CurveLinearColor"));
+		if (Kind == TEXT("CurveFloat"))                  return FTopLevelAssetPath(TEXT("/Script/Engine"), TEXT("CurveFloat"));
+		if (Kind == TEXT("CurveVector"))                 return FTopLevelAssetPath(TEXT("/Script/Engine"), TEXT("CurveVector"));
 		if (Kind == TEXT("Material"))                    return UMaterial::StaticClass()->GetClassPathName();
 		if (Kind == TEXT("MaterialInstance"))            return UMaterialInstanceConstant::StaticClass()->GetClassPathName();
 		if (Kind == TEXT("MaterialFunction"))            return UMaterialFunction::StaticClass()->GetClassPathName();
@@ -113,7 +123,7 @@ namespace
 		if (Kind == TEXT("WidgetBlueprint"))             return FTopLevelAssetPath(TEXT("/Script/UMGEditor"), TEXT("WidgetBlueprint"));
 		if (Kind == TEXT("LevelSequence"))               return FTopLevelAssetPath(TEXT("/Script/LevelSequence"), TEXT("LevelSequence"));
 		if (Kind == TEXT("Niagara"))                     return FTopLevelAssetPath(TEXT("/Script/Niagara"), TEXT("NiagaraSystem"));
-		if (Kind == TEXT("ParticleSystem"))              return FTopLevelAssetPath(TEXT("/Script/CascadeRuntime"), TEXT("ParticleSystem"));
+		if (Kind == TEXT("ParticleSystem"))              return FTopLevelAssetPath(TEXT("/Script/Engine"), TEXT("ParticleSystem"));
 		if (Kind == TEXT("Blueprint"))                   return UBlueprint::StaticClass()->GetClassPathName();
 		if (Kind == TEXT("Animation"))                   return UAnimSequence::StaticClass()->GetClassPathName();
 		if (Kind == TEXT("Sound"))                       return USoundWave::StaticClass()->GetClassPathName();
@@ -121,6 +131,62 @@ namespace
 		if (Kind == TEXT("CurveTable"))                  return UCurveTable::StaticClass()->GetClassPathName();
 		if (IsDataAssetKind(Kind))                       return UPrimaryDataAsset::StaticClass()->GetClassPathName();
 		return UObject::StaticClass()->GetClassPathName();
+	}
+
+	/** Return UE's native Content Browser display name for a UExplorer Kind (e.g. "World" -> "Level"). */
+	FString GetKindDisplayName(const FString& Kind)
+	{
+		const FTopLevelAssetPath ClassPath = GetAssetClassPathForKind(Kind);
+		if (ClassPath != UObject::StaticClass()->GetClassPathName() && !IsItemDefinitionKind(Kind))
+		{
+			if (const UClass* Class = FindObject<UClass>(ClassPath))
+			{
+				if (const UAssetDefinitionRegistry* Registry = UAssetDefinitionRegistry::Get())
+				{
+					if (const UAssetDefinition* Def = Registry->GetAssetDefinitionForClass(Class))
+					{
+						const FText Display = Def->GetAssetDisplayName();
+						if (!Display.IsEmpty())
+						{
+							return Display.ToString();
+						}
+					}
+				}
+			}
+		}
+
+		if (Kind == TEXT("World"))                       return TEXT("Level");
+		if (Kind == TEXT("WidgetBlueprint"))             return TEXT("Widget Blueprint");
+		if (Kind == TEXT("LevelSequence"))               return TEXT("Level Sequence");
+		if (Kind == TEXT("StaticMesh"))                  return TEXT("Static Mesh");
+		if (Kind == TEXT("SkeletalMesh"))                return TEXT("Skeletal Mesh");
+		if (Kind == TEXT("MaterialInstance"))            return TEXT("Material Instance");
+		if (Kind == TEXT("MaterialFunction"))            return TEXT("Material Function");
+		if (Kind == TEXT("MaterialParameterCollection")) return TEXT("Material Parameter Collection");
+		if (Kind == TEXT("TextureCube"))                 return TEXT("Texture Cube");
+		if (Kind == TEXT("VolumeTexture"))               return TEXT("Volume Texture");
+		if (Kind == TEXT("CurveLinearColorAtlas"))       return TEXT("Curve Atlas");
+		if (Kind == TEXT("CurveLinearColor"))            return TEXT("Linear Color Curve");
+		if (Kind == TEXT("CurveFloat"))                  return TEXT("Float Curve");
+		if (Kind == TEXT("CurveVector"))                 return TEXT("Vector Curve");
+		if (Kind == TEXT("Niagara"))                     return TEXT("Niagara System");
+		if (Kind == TEXT("ParticleSystem"))              return TEXT("Particle System");
+		if (Kind == TEXT("Sound"))                       return TEXT("Sound Wave");
+		if (Kind == TEXT("DataTable"))                   return TEXT("Data Table");
+		if (Kind == TEXT("CurveTable"))                  return TEXT("Curve Table");
+		if (Kind == TEXT("Animation"))                   return TEXT("Animation Sequence");
+		return Kind;
+	}
+
+	TSet<FString> GDiscoveredItemDefinitionKinds;
+	bool GKindCacheScanned = false;
+
+	void RecordItemDefinitionKind(const FString& Kind)
+	{
+		if (IsItemDefinitionKind(Kind) && !Kind.Equals(TEXT("ItemDefinition"), ESearchCase::IgnoreCase))
+		{
+			GDiscoveredItemDefinitionKinds.Add(Kind);
+		}
 	}
 
 	/** Resolve a class filter string (either "/Script/Engine.DataAsset" or "DataAsset") to a loaded UClass if possible. */
@@ -206,6 +272,12 @@ namespace
 		}
 
 		if (Kind == TEXT("Texture"))                     return FLinearColor(FColor(192, 64, 64));
+		if (Kind == TEXT("TextureCube"))                 return FLinearColor(FColor(192, 64, 64));
+		if (Kind == TEXT("VolumeTexture"))               return FLinearColor(FColor(192, 64, 64));
+		if (Kind == TEXT("CurveLinearColorAtlas"))       return FLinearColor(FColor(192, 128, 64));
+		if (Kind == TEXT("CurveLinearColor"))            return FLinearColor(FColor(192, 128, 64));
+		if (Kind == TEXT("CurveFloat"))                  return FLinearColor(FColor(192, 128, 64));
+		if (Kind == TEXT("CurveVector"))                 return FLinearColor(FColor(192, 128, 64));
 		if (Kind == TEXT("Material"))                    return FLinearColor(FColor(64, 192, 64));
 		if (Kind == TEXT("MaterialInstance"))            return FLinearColor(FColor(0, 128, 0));
 		if (Kind == TEXT("MaterialFunction"))            return FLinearColor(FColor(0, 175, 175));
@@ -270,9 +342,17 @@ void UUExplorerContentDataSource::Shutdown()
 			ToolMenus->UnregisterOwner(this);
 		}
 	}
+	if (!GExitPurge && !IsEngineExitRequested() && FModuleManager::Get().IsModuleLoaded("AssetRegistry"))
+	{
+		IAssetRegistry& Registry = FModuleManager::GetModuleChecked<FAssetRegistryModule>("AssetRegistry").Get();
+		Registry.OnAssetAdded().Remove(AssetAddedHandle);
+		Registry.OnAssetRemoved().Remove(AssetRemovedHandle);
+	}
 	FUExplorerPakSession::OnMounted.Remove(MountedDelegateHandle);
 	StaticFolders.Empty();
 	StaticAllAssets.Empty();
+	ProjectPackagePaths.Empty();
+	PackagePathToPayload.Empty();
 	PriorityClassifyQueue.Empty();
 	PriorityQueuedPaths.Empty();
 	if (!GExitPurge && !IsEngineExitRequested() && FModuleManager::Get().IsModuleLoaded("ContentBrowserData"))
@@ -300,26 +380,67 @@ void UUExplorerContentDataSource::RequestCoalescedRefresh()
 
 void UUExplorerContentDataSource::TickInProjectRefresh()
 {
-	// Cheap, local, in-memory asset-registry lookups only — no RPC. Re-check a small slice of assets
-	// each tick so "already imported" ghost state stays fresh without scanning everything every frame.
-	if (!bFullTreeLoaded || StaticAllAssets.Num() == 0) return;
+	// Replaced by O(1) event-driven AssetRegistry tracking (RebuildProjectPackageSet /
+	// OnRegistryAssetAdded / OnRegistryAssetRemoved), eliminating the 3+ minute 50/tick scan
+	// across 600k+ assets and preventing duplicate ghost + real items after import.
+}
 
-	constexpr int32 SliceSize = 50;
-	const int32 End = FMath::Min(InProjectRefreshCursor + SliceSize, StaticAllAssets.Num());
-	bool bAnyChanged = false;
-	for (int32 i = InProjectRefreshCursor; i < End; ++i)
+void UUExplorerContentDataSource::RebuildProjectPackageSet()
+{
+	ProjectPackagePaths.Reset();
+	if (GameRoot.IsEmpty() || !FModuleManager::Get().IsModuleLoaded("AssetRegistry"))
 	{
-		TSharedPtr<FUExplorerPakItemPayload>& A = StaticAllAssets[i];
-		if (!A.IsValid() || A->bBusy) continue;
-		const bool bNowInProject = IsInProject(*A);
-		if (bNowInProject != A->bInProject)
+		return;
+	}
+	IAssetRegistry& Registry = FModuleManager::GetModuleChecked<FAssetRegistryModule>("AssetRegistry").Get();
+	TArray<FAssetData> Existing;
+	Registry.GetAssetsByPath(FName(*(TEXT("/") + GameRoot)), Existing, /*bRecursive=*/true);
+	ProjectPackagePaths.Reserve(Existing.Num());
+	for (const FAssetData& D : Existing)
+	{
+		ProjectPackagePaths.Add(D.PackageName.ToString().ToLower());
+	}
+
+	if (!AssetAddedHandle.IsValid())
+	{
+		AssetAddedHandle = Registry.OnAssetAdded().AddUObject(this, &UUExplorerContentDataSource::OnRegistryAssetAdded);
+	}
+	if (!AssetRemovedHandle.IsValid())
+	{
+		AssetRemovedHandle = Registry.OnAssetRemoved().AddUObject(this, &UUExplorerContentDataSource::OnRegistryAssetRemoved);
+	}
+}
+
+void UUExplorerContentDataSource::OnRegistryAssetAdded(const FAssetData& AssetData)
+{
+	if (!bFullTreeLoaded) return;
+	const FString PkgLower = AssetData.PackageName.ToString().ToLower();
+	if (!PkgLower.StartsWith(TEXT("/") + GameRoot.ToLower() + TEXT("/"))) return;
+	ProjectPackagePaths.Add(PkgLower);
+	if (const TSharedPtr<FUExplorerPakItemPayload>* Found = PackagePathToPayload.Find(PkgLower))
+	{
+		if (Found->IsValid() && !(*Found)->bInProject)
 		{
-			A->bInProject = bNowInProject;
-			QueueItemDataUpdate(FContentBrowserItemDataUpdate::MakeItemModifiedUpdate(MakeAssetItem(A)));
-			bAnyChanged = true;
+			(*Found)->bInProject = true;
+			// Remove the ghost so only UE's real asset item is shown (zero duplicates).
+			QueueItemDataUpdate(FContentBrowserItemDataUpdate::MakeItemRemovedUpdate(MakeAssetItem(*Found)));
 		}
 	}
-	InProjectRefreshCursor = (End >= StaticAllAssets.Num()) ? 0 : End;
+}
+
+void UUExplorerContentDataSource::OnRegistryAssetRemoved(const FAssetData& AssetData)
+{
+	if (!bFullTreeLoaded) return;
+	const FString PkgLower = AssetData.PackageName.ToString().ToLower();
+	if (!ProjectPackagePaths.Remove(PkgLower)) return;
+	if (const TSharedPtr<FUExplorerPakItemPayload>* Found = PackagePathToPayload.Find(PkgLower))
+	{
+		if (Found->IsValid() && (*Found)->bInProject)
+		{
+			(*Found)->bInProject = false;
+			QueueItemDataUpdate(FContentBrowserItemDataUpdate::MakeItemAddedUpdate(MakeAssetItem(*Found)));
+		}
+	}
 }
 
 void UUExplorerContentDataSource::EnqueuePriorityClassify(const TArray<TSharedPtr<FUExplorerPakItemPayload>>& Assets)
@@ -375,15 +496,16 @@ void UUExplorerContentDataSource::TickClassifyRefine(float InDeltaTime)
 		}
 	}
 
-	// 2) Background path: scan remaining unresolved assets in larger batches, skipping already-cached items.
+	// 2) Background path: scan remaining unresolved assets calmly without stalling interactive browsing or bulk imports.
 	if (ClassifyRefineCursor >= StaticAllAssets.Num()) return; // one full pass is enough; Kind is static
+	if (FUExplorerBulkImporter::Get().IsRunning()) return;
 
 	ClassifyRefineAccumulatedTime += InDeltaTime;
-	constexpr float BatchIntervalSeconds = 0.10f;
+	constexpr float BatchIntervalSeconds = 0.25f;
 	if (ClassifyRefineAccumulatedTime < BatchIntervalSeconds) return;
 	ClassifyRefineAccumulatedTime = 0.f;
 
-	constexpr int32 BatchSize = 400;
+	constexpr int32 BatchSize = 200;
 	TArray<TSharedPtr<FUExplorerPakItemPayload>> Batch;
 	Batch.Reserve(BatchSize);
 	while (ClassifyRefineCursor < StaticAllAssets.Num() && Batch.Num() < BatchSize)
@@ -430,12 +552,19 @@ void UUExplorerContentDataSource::ScheduleClassifyBatch(TArray<TSharedPtr<FUExpl
 				{
 					A->bKindResolved = true;
 					FString K;
-					if ((*Kinds)->TryGetStringField(A->PakPath, K) && K != A->Kind)
+					if ((*Kinds)->TryGetStringField(A->PakPath, K))
 					{
-						A->Kind = K;
-						// Targeted per-item update, NOT a full browser-wide refresh: repaint only
-						// the tiles that actually changed kind.
-						Self->QueueItemDataUpdate(FContentBrowserItemDataUpdate::MakeItemModifiedUpdate(Self->MakeAssetItem(A)));
+						RecordItemDefinitionKind(K);
+						if (K != A->Kind)
+						{
+							A->Kind = K;
+							if (!A->bInProject)
+							{
+								// Targeted per-item update, NOT a full browser-wide refresh: repaint only
+								// ghost tiles that actually changed kind.
+								Self->QueueItemDataUpdate(FContentBrowserItemDataUpdate::MakeItemModifiedUpdate(Self->MakeAssetItem(A)));
+							}
+						}
 					}
 				}
 			}
@@ -459,6 +588,8 @@ void UUExplorerContentDataSource::OnPaksMounted(const FString& InGameRoot)
 	bFullTreeLoaded = false;
 	StaticFolders.Empty();
 	StaticAllAssets.Empty();
+	ProjectPackagePaths.Empty();
+	PackagePathToPayload.Empty();
 	PriorityClassifyQueue.Empty();
 	PriorityQueuedPaths.Empty();
 	InProjectRefreshCursor = 0;
@@ -517,15 +648,9 @@ void UUExplorerContentDataSource::BuildRootPathVirtualTree()
 // Path helpers
 // ----------------------------------------------------------------------------
 
-FName UUExplorerContentDataSource::PakPathToVirtual(const FString& PakPath) const
+FName UUExplorerContentDataSource::PakPathToVirtual(const FString& PakPath)
 {
-	// REVERTED to the last confirmed-working scheme. A UE content PLUGIN's mount point is virtualized
-	// by the engine under "/Plugins/<PluginName>", not at the top level like "/Game" — this is where
-	// FortniteGame's tree actually showed up and worked correctly. The later "UExplorerGhost_" prefix
-	// attempt (meant to dodge a duplicate-folder cosmetic issue) made the whole tree disappear
-	// instead, which is strictly worse. Reverting until a safer fix for the duplicate-folder issue is found.
 	FString Clean = PakPath;
-
 	for (const TCHAR* Ext : { TEXT(".uasset"), TEXT(".umap") })
 	{
 		if (Clean.EndsWith(Ext, ESearchCase::IgnoreCase))
@@ -535,27 +660,43 @@ FName UUExplorerContentDataSource::PakPathToVirtual(const FString& PakPath) cons
 		}
 	}
 
-	if (Clean.IsEmpty())
-		return FName(TEXT("/Plugins/") + GameRoot); // empty pak path = our virtual root
+	const FString Internal = Clean.IsEmpty() ? (TEXT("/") + GameRoot) : (TEXT("/") + Clean);
+	FName VirtualPath;
+	if (TryConvertInternalPathToVirtual(FName(*Internal), VirtualPath) && !VirtualPath.IsNone())
+	{
+		return VirtualPath;
+	}
+	return FName(TEXT("/Plugins") + Internal);
+}
 
-	return FName(TEXT("/Plugins/") + Clean);
+bool UUExplorerContentDataSource::TryVirtualToPakPath(const FName VirtualPath, FString& OutPakPath) const
+{
+	FName InternalPath;
+	const EContentBrowserPathType PathType = TryConvertVirtualPath(VirtualPath, InternalPath);
+	if (PathType == EContentBrowserPathType::Internal && !InternalPath.IsNone())
+	{
+		FString S = InternalPath.ToString();
+		S.RemoveFromStart(TEXT("/"));
+		OutPakPath = MoveTemp(S);
+		return true;
+	}
+
+	// Non-internal (virtual container like /All or /All/Plugins) — caller must NOT treat as root "" for non-recursive browsing!
+	OutPakPath.Reset();
+	return false;
 }
 
 FString UUExplorerContentDataSource::VirtualToPakPath(const FName VirtualPath) const
 {
-	// REVERTED to the last confirmed-working scheme: virtual path is "/Plugins/<PakPath_without_extension>"
-	// (or "/All/Plugins/..." with Show All Folders on). Strip both prefixes to recover the pak path.
+	FString PakPath;
+	if (TryVirtualToPakPath(VirtualPath, PakPath))
+	{
+		return PakPath;
+	}
 	FString S = VirtualPath.ToString();
-	const FString AllPrefix = TEXT("All/");
-	const FString PluginsPrefix = TEXT("Plugins/");
-
-	if (S.StartsWith(TEXT("/")))
-		S.RemoveFromStart(TEXT("/"));
-	if (S.StartsWith(AllPrefix, ESearchCase::IgnoreCase))
-		S.RemoveFromStart(AllPrefix);
-	if (S.StartsWith(PluginsPrefix, ESearchCase::IgnoreCase))
-		S.RemoveFromStart(PluginsPrefix);
-
+	if (S.StartsWith(TEXT("/"))) S.RemoveFromStart(TEXT("/"));
+	if (S.StartsWith(TEXT("All/"), ESearchCase::IgnoreCase)) S.RemoveFromStart(TEXT("All/"));
+	if (S.StartsWith(TEXT("Plugins/"), ESearchCase::IgnoreCase)) S.RemoveFromStart(TEXT("Plugins/"));
 	return S;
 }
 
@@ -584,18 +725,15 @@ void UUExplorerContentDataSource::LoadFullTreeAsync()
 		bool bOk = true;
 		FString ErrorMsg;
 		bool bFoldersParsed = false;
+		const double LoadStartSec = FPlatformTime::Seconds();
 
-		// Page through the ENTIRE asset list, not a single one-shot call: a single huge JSON response
-		// for a big game risks truncation crossing the native char*/UTF8 marshal boundary — observed
-		// in practice as assets (e.g. Levels) silently missing, not an outright error. Paging keeps
-		// every individual response small and bounded regardless of total game size.
 		int32 Offset = 0;
 		for (;;)
 		{
 			TSharedRef<FJsonObject> Req = MakeShared<FJsonObject>();
 			Req->SetStringField(TEXT("cmd"), TEXT("fulltree"));
 			Req->SetNumberField(TEXT("offset"), Offset);
-			Req->SetNumberField(TEXT("count"), 2000);
+			Req->SetNumberField(TEXT("count"), 5000);
 			const TSharedPtr<FJsonObject> Res = FUExplorerDotNetHost::Get().Call(Req);
 
 			if (!Res.IsValid() || !Res->GetBoolField(TEXT("ok")))
@@ -605,14 +743,15 @@ void UUExplorerContentDataSource::LoadFullTreeAsync()
 				break;
 			}
 
-			// Folders are the same on every page (the host always returns the full folder list), so
-			// only parse them once.
+			const int32 Total = Res->GetNumberField(TEXT("total"));
 			if (!bFoldersParsed)
 			{
 				bFoldersParsed = true;
+				NewAllAssets.Reserve(Total);
 				const TArray<TSharedPtr<FJsonValue>>* FolderPaths = nullptr;
 				if (Res->TryGetArrayField(TEXT("folders"), FolderPaths) && FolderPaths)
 				{
+					NewFolders.Reserve(FolderPaths->Num());
 					for (const TSharedPtr<FJsonValue>& FV : *FolderPaths)
 					{
 						NewFolders.Add(FV->AsString(), FUExplorerStaticFolderNode());
@@ -637,10 +776,8 @@ void UUExplorerContentDataSource::LoadFullTreeAsync()
 				}
 			}
 
-			const int32 Total = Res->GetNumberField(TEXT("total"));
 			Offset += PageCount;
 			UE_LOG(LogUExplorerDataSource, Verbose, TEXT("LoadFullTreeAsync: page done, offset now %d / %d"), Offset, Total);
-			// Safety: an empty page with no progress would spin forever — bail if nothing came back.
 			if (PageCount == 0 || Offset >= Total)
 				break;
 		}
@@ -669,7 +806,8 @@ void UUExplorerContentDataSource::LoadFullTreeAsync()
 			}
 		}
 
-		AsyncTask(ENamedThreads::GameThread, [Weak, NewFolders = MoveTemp(NewFolders), NewAllAssets = MoveTemp(NewAllAssets), bOk, ErrorMsg]() mutable
+		const double ElapsedSec = FPlatformTime::Seconds() - LoadStartSec;
+		AsyncTask(ENamedThreads::GameThread, [Weak, NewFolders = MoveTemp(NewFolders), NewAllAssets = MoveTemp(NewAllAssets), bOk, ErrorMsg, ElapsedSec]() mutable
 		{
 			UUExplorerContentDataSource* Self = Weak.Get();
 			if (!Self) return;
@@ -683,24 +821,24 @@ void UUExplorerContentDataSource::LoadFullTreeAsync()
 				return;
 			}
 
-			// Do NOT check IsInProject for every asset here: a tight synchronous loop over tens of
-			// thousands of assets, each doing an asset-registry lookup, on the game thread, with no
-			// yielding, is a real hard freeze for a big game — not just "slow". Leave every asset's
-			// bInProject at its default (false/ghost) for now; the existing Tick-based time-sliced
-			// refresh (TickInProjectRefresh, 50 assets/tick) already catches these up gradually and
-			// without blocking anything, same as it does for assets imported during this session.
-
 			Self->StaticFolders = MoveTemp(NewFolders);
 			Self->StaticAllAssets = MoveTemp(NewAllAssets);
+			Self->RebuildProjectPackageSet();
+			Self->PackagePathToPayload.Empty(Self->StaticAllAssets.Num());
+			for (const TSharedPtr<FUExplorerPakItemPayload>& A : Self->StaticAllAssets)
+			{
+				if (!A.IsValid()) continue;
+				const FString ExpectedLower = GetExpectedPackagePath(*A).ToLower();
+				Self->PackagePathToPayload.Add(ExpectedLower, A);
+				A->bInProject = Self->ProjectPackagePaths.Contains(ExpectedLower);
+			}
 			Self->bFullTreeLoaded = true;
 			Self->InProjectRefreshCursor = 0;
 			Self->ClassifyRefineCursor = 0;
 
-			UE_LOG(LogUExplorerDataSource, Log, TEXT("LoadFullTreeAsync: loaded %d folders, %d assets — ready, no further RPCs needed for browsing/search"),
-				Self->StaticFolders.Num(), Self->StaticAllAssets.Num());
+			UE_LOG(LogUExplorerDataSource, Log, TEXT("LoadFullTreeAsync: loaded %d folders, %d assets in %.2fs (%d already in project) — ready"),
+				Self->StaticFolders.Num(), Self->StaticAllAssets.Num(), ElapsedSec, Self->ProjectPackagePaths.Num());
 
-			// Single refresh now that the whole tree is ready — one notification for the entire load,
-			// not one per chunk/folder like the old lazy approach.
 			Self->NotifyItemDataRefreshed();
 		});
 	});
@@ -709,6 +847,22 @@ void UUExplorerContentDataSource::LoadFullTreeAsync()
 // ----------------------------------------------------------------------------
 // Async classify (kind + InProject) → emit Modified updates
 // ----------------------------------------------------------------------------
+
+FString UUExplorerContentDataSource::GetExpectedPackagePath(const FUExplorerPakItemPayload& Asset)
+{
+	const FString Folder = FUExplorerAssetImporter::PackagePathToDestFolder(Asset.PakPath, TEXT("/Game/UExplorer"));
+	const FString SafeName = FUExplorerAssetImporter::SanitizeAssetName(Asset.Name);
+	return FString::Printf(TEXT("%s/%s"), *Folder, *SafeName);
+}
+
+bool UUExplorerContentDataSource::IsInProjectFast(const FUExplorerPakItemPayload& Asset) const
+{
+	if (ProjectPackagePaths.Contains(GetExpectedPackagePath(Asset).ToLower()))
+	{
+		return true;
+	}
+	return IsInProject(Asset);
+}
 
 bool UUExplorerContentDataSource::IsInProject(const FUExplorerPakItemPayload& Asset)
 {
@@ -778,9 +932,22 @@ void UUExplorerContentDataSource::CompileFilter(const FName InPath, const FConte
 		return;
 	}
 
+	FString PakPath;
+	const bool bIsInternal = TryVirtualToPakPath(InPath, PakPath);
+	// Only answer non-recursive browsing for real internal paths under /<GameRoot>.
+	// Answering virtual parent containers (e.g. /All, /All/Plugins) with empty PakPath
+	// would dump the entire mounted tree and create duplicate folders.
+	if (!bIsInternal && !InFilter.bRecursivePaths)
+	{
+		return;
+	}
+
 	FUExplorerCompiledPakFilter& F = OutCompiledFilter.CompiledFilters.FindOrAdd(this).FindOrAddFilter<FUExplorerCompiledPakFilter>();
-	F.PakPath         = VirtualToPakPath(InPath);
+	F.PakPath         = bIsInternal ? MoveTemp(PakPath) : FString();
 	F.bRecursive      = InFilter.bRecursivePaths;
+	// Allow recursive folder filters on virtual roots (e.g. SPathView's CreateCompiledFolderFilter at "/")
+	// so DoesItemPassFilter accepts subfolders like Content and Plugins into PathView's tree.
+	// Non-recursive virtual containers (/All, /All/Plugins) already returned early above.
 	F.bIncludeFolders = EnumHasAnyFlags(InFilter.ItemTypeFilter, EContentBrowserItemTypeFilter::IncludeFolders) &&
 	                    EnumHasAnyFlags(InFilter.ItemCategoryFilter, EContentBrowserItemCategoryFilter::IncludeMisc);
 	F.bIncludeFiles   = EnumHasAnyFlags(InFilter.ItemTypeFilter, EContentBrowserItemTypeFilter::IncludeFiles) &&
@@ -816,6 +983,13 @@ void UUExplorerContentDataSource::CompileFilter(const FName InPath, const FConte
 bool UUExplorerContentDataSource::DoesPayloadPassFilter(const FUExplorerPakItemPayload& Payload, const FUExplorerCompiledPakFilter& F)
 {
 	if (!F.bIncludeFiles || F.bExcludeAllFiles) return false;
+
+	// Once an asset is imported into the UE project, UE's AssetRegistryDataSource displays the
+	// real .uasset; hide the ghost so we never emit duplicate items.
+	if (Payload.bInProject)
+	{
+		return false;
+	}
 
 	if (F.bOnDiskObjectsOnly && !Payload.bInProject)
 	{
@@ -940,7 +1114,8 @@ void UUExplorerContentDataSource::EnumerateItemsAtPath(const FName InPath, const
 	if (!bMounted || !bFullTreeLoaded) return;
 	if (!IsVirtualPathUnderMountRoot(InPath)) return;
 
-	const FString PakPath = VirtualToPakPath(InPath);
+	FString PakPath;
+	if (!TryVirtualToPakPath(InPath, PakPath)) return;
 	const bool bWantFolders = EnumHasAnyFlags(InItemTypeFilter, EContentBrowserItemTypeFilter::IncludeFolders);
 	const bool bWantFiles   = EnumHasAnyFlags(InItemTypeFilter, EContentBrowserItemTypeFilter::IncludeFiles);
 
@@ -967,6 +1142,7 @@ void UUExplorerContentDataSource::EnumerateItemsAtPath(const FName InPath, const
 		{
 			for (const TSharedPtr<FUExplorerPakItemPayload>& Ap : Node->Assets)
 			{
+				if (Ap.IsValid() && Ap->bInProject) continue;
 				if (!InCallback(MakeAssetItem(Ap))) return;
 			}
 		}
@@ -982,7 +1158,7 @@ void UUExplorerContentDataSource::EnumerateItemsAtPath(const FName InPath, const
 				{
 					for (const TSharedPtr<FUExplorerPakItemPayload>& Ap : ParentNode->Assets)
 					{
-						if (Ap.IsValid() && Ap->Name.Equals(LeafName, ESearchCase::IgnoreCase))
+						if (Ap.IsValid() && !Ap->bInProject && Ap->Name.Equals(LeafName, ESearchCase::IgnoreCase))
 						{
 							InCallback(MakeAssetItem(Ap));
 							return;
@@ -1091,7 +1267,8 @@ bool UUExplorerContentDataSource::GetItemAttribute(const FContentBrowserItemData
 		}
 		if (InAttributeKey == ContentBrowserItemAttributes::ItemTypeDisplayName)
 		{
-			const FString Label = P->bBusy ? (TEXT("[importing] ") + P->Kind) : P->Kind;
+			const FString DisplayKind = GetKindDisplayName(P->Kind);
+			const FString Label = P->bBusy ? (TEXT("[importing] ") + DisplayKind) : DisplayKind;
 			OutAttributeValue.SetValue(FText::FromString(Label));
 			return true;
 		}
@@ -1138,7 +1315,7 @@ bool UUExplorerContentDataSource::GetItemAttributes(const FContentBrowserItemDat
 		}
 	};
 
-	AddTag(FName(TEXT("UExplorerPakClass")), P->Kind, TEXT("Pak Class"), true);
+	AddTag(FName(TEXT("UExplorerPakClass")), GetKindDisplayName(P->Kind), TEXT("Pak Class"), true);
 	AddTag(FName(TEXT("UExplorerPakSource")), P->bInProject ? TEXT("Imported in Project") : TEXT("Pak Ghost (Double-click to import)"), TEXT("Source"), false);
 	AddTag(FName(TEXT("UExplorerPakPath")), P->PakPath, TEXT("Pak Path"), false);
 	return true;
@@ -1155,7 +1332,21 @@ bool UUExplorerContentDataSource::GetItemPhysicalPath(const FContentBrowserItemD
 		if (P->bInProject)
 		{
 			const FString Folder = FUExplorerAssetImporter::PackagePathToDestFolder(P->PakPath, TEXT("/Game/UExplorer"));
-			OutDiskPath = FPaths::Combine(FPaths::ProjectContentDir(), Folder.Mid(1));
+			const FString SafeName = FUExplorerAssetImporter::SanitizeAssetName(P->Name);
+			const FString LongPkgName = FString::Printf(TEXT("%s/%s"), *Folder, *SafeName);
+			const FString Ext = P->Kind == TEXT("World") ? FPackageName::GetMapPackageExtension() : FPackageName::GetAssetPackageExtension();
+			FString Filename;
+			if (FPackageName::TryConvertLongPackageNameToFilename(LongPkgName, Filename, Ext) && FPaths::FileExists(Filename))
+			{
+				OutDiskPath = Filename;
+				return true;
+			}
+			const FString AltExt = P->Kind == TEXT("World") ? FPackageName::GetAssetPackageExtension() : FPackageName::GetMapPackageExtension();
+			if (FPackageName::TryConvertLongPackageNameToFilename(LongPkgName, Filename, AltExt) && FPaths::FileExists(Filename))
+			{
+				OutDiskPath = Filename;
+				return true;
+			}
 		}
 		return false;
 	}
@@ -1300,7 +1491,15 @@ bool UUExplorerContentDataSource::EditItem(const FContentBrowserItemData& InItem
 
 			if (Self)
 			{
-				Self->QueueItemDataUpdate(FContentBrowserItemDataUpdate::MakeItemModifiedUpdate(Self->MakeAssetItem(AssetPayload)));
+				if (AssetPayload->bInProject)
+				{
+					Self->ProjectPackagePaths.Add(GetExpectedPackagePath(*AssetPayload).ToLower());
+					Self->QueueItemDataUpdate(FContentBrowserItemDataUpdate::MakeItemRemovedUpdate(Self->MakeAssetItem(AssetPayload)));
+				}
+				else
+				{
+					Self->QueueItemDataUpdate(FContentBrowserItemDataUpdate::MakeItemModifiedUpdate(Self->MakeAssetItem(AssetPayload)));
+				}
 			}
 
 			if (bImported)
@@ -1563,8 +1762,7 @@ void UUExplorerContentDataSource::RegisterContextMenus()
 							{
 								const FString VPath = S->PakPathToVirtual(ParentPakFolder).ToString();
 								FContentBrowserModule& CB = FModuleManager::LoadModuleChecked<FContentBrowserModule>("ContentBrowser");
-								// Navigate Content Browser directly to the virtual folder (handles both /All/Plugins/... and /Plugins/...)
-								CB.Get().SyncBrowserToFolders({ TEXT("/All") + VPath, VPath }, /*bAllowLockedBrowsers=*/false, /*bFocusContentBrowser=*/true);
+								CB.Get().SyncBrowserToFolders({ VPath }, /*bAllowLockedBrowsers=*/false, /*bFocusContentBrowser=*/true);
 							}
 						})));
 				}
@@ -1605,17 +1803,6 @@ void UUExplorerContentDataSource::RegisterContextMenus()
 
 namespace
 {
-	TSet<FString> GDiscoveredItemDefinitionKinds;
-	bool GKindCacheScanned = false;
-
-	void RecordItemDefinitionKind(const FString& Kind)
-	{
-		if (IsItemDefinitionKind(Kind) && !Kind.Equals(TEXT("ItemDefinition"), ESearchCase::IgnoreCase))
-		{
-			GDiscoveredItemDefinitionKinds.Add(Kind);
-		}
-	}
-
 	/** Scan %LOCALAPPDATA%/UExplorer/KindCache/*.json once so all real pak ItemDefinition class
 	 *  names discovered in previous sessions are immediately available in the Content Browser Filters menu. */
 	void EnsureItemDefinitionKindsLoaded()

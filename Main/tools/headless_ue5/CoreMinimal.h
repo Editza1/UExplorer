@@ -102,6 +102,8 @@ public:
     }
     void AppendChar(wchar_t Ch) { Data.push_back(Ch); }
     void Append(const FString& Other) { Data.append(Other.Data); }
+    void Append(const TCHAR* Str, int32 Count) { if (Str && Count > 0) Data.append(Str, (size_t)Count); }
+    void AppendInt(int32 Num) { Data.append(std::to_wstring(Num)); }
 
     FString TrimStartAndEnd() const {
         size_t s = 0, e = Data.size();
@@ -307,6 +309,7 @@ namespace FMath {
 
 namespace FChar {
     inline bool IsAlnum(wchar_t c) { return std::iswalnum(c) != 0; }
+    inline bool IsDigit(wchar_t c) { return std::iswdigit(c) != 0; }
 }
 
 namespace FMemory {

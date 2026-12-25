@@ -641,6 +641,8 @@ DECL_EXPR(UMaterialExpressionObjectRadius, , )
 DECL_EXPR(UMaterialExpressionCameraVectorWS, , )
 DECL_EXPR(UMaterialExpressionCameraPositionWS, , )
 DECL_EXPR(UMaterialExpressionPixelDepth, , )
+DECL_EXPR(UMaterialExpressionSceneDepth, , )
+DECL_EXPR(UMaterialExpressionPerInstanceFadeAmount, , )
 DECL_EXPR(UMaterialExpressionDepthFade, RegInput(TEXT("InOpacity"), &InOpacity); RegInput(TEXT("Opacity"), &InOpacity, false); RegInput(TEXT("FadeDistance"), &FadeDistance);, FExpressionInput InOpacity; FExpressionInput FadeDistance; float OpacityDefault = 1.0f; float FadeDistanceDefault = 100.0f;)
 DECL_EXPR(UMaterialExpressionScreenPosition, , )
 DECL_EXPR(UMaterialExpressionParticleMacroUV, , )
@@ -655,6 +657,8 @@ DECL_EXPR(UMaterialExpressionPreSkinnedPosition, , )
 DECL_EXPR(UMaterialExpressionPreSkinnedNormal, , )
 DECL_EXPR(UMaterialExpressionObjectOrientation, , )
 DECL_EXPR(UMaterialExpressionPerInstanceRandom, , )
+DECL_EXPR(UMaterialExpressionSkyAtmosphereAerialPerspective, , )
+DECL_EXPR(UMaterialExpressionSkyAtmosphereDistantLightScatteredLuminance, , )
 DECL_EXPR(UMaterialExpressionSkyAtmosphereLightDirection, , int32 LightIndex = 0;)
 DECL_EXPR(UMaterialExpressionSkyAtmosphereLightIlluminanceOnGround, , int32 LightIndex = 0;)
 class UMaterialExpressionSkyAtmosphereViewLuminance : public UMaterialExpression {
@@ -772,6 +776,7 @@ public:
 
 inline UClass* StaticLoadClass(UClass*, UObject*, const wchar_t* Path) {
     if (Path && std::wcsstr(Path, L"MaterialExpressionScreenPosition")) return UMaterialExpressionScreenPosition::StaticClass();
+    if (Path && std::wcsstr(Path, L"MaterialExpressionSceneDepth")) return UMaterialExpressionSceneDepth::StaticClass();
     if (Path && std::wcsstr(Path, L"MaterialExpressionParticleMacroUV")) return UMaterialExpressionParticleMacroUV::StaticClass();
     if (Path && std::wcsstr(Path, L"MaterialExpressionRuntimeVirtualTextureSampleParameter")) return UMaterialExpressionRuntimeVirtualTextureSampleParameter::StaticClass();
     if (Path && std::wcsstr(Path, L"MaterialExpressionRuntimeVirtualTextureSample")) return UMaterialExpressionRuntimeVirtualTextureSample::StaticClass();
@@ -885,6 +890,8 @@ public:
     }
     TArray<UMaterialExpression*>& GetExpressionsRef() { return Collection.Expressions; }
     void SetShadingModel(EMaterialShadingModel M) { ShadingModel = M; }
+    bool IsShadingModelFromMaterialExpression() const { return ShadingModel == MSM_FromMaterialExpression; }
+    void RebuildShadingModelField() {}
     FMaterialShadingModelField GetShadingModels() const { return {ShadingModel}; }
     void PreEditChange(UObject*) {}
     void PostEditChange() {}
@@ -969,6 +976,8 @@ struct UMaterialEditingLibrary {
         else if (Cls == UMaterialExpressionCameraVectorWS::StaticClass()) E = new UMaterialExpressionCameraVectorWS();
         else if (Cls == UMaterialExpressionCameraPositionWS::StaticClass()) E = new UMaterialExpressionCameraPositionWS();
         else if (Cls == UMaterialExpressionPixelDepth::StaticClass()) E = new UMaterialExpressionPixelDepth();
+        else if (Cls == UMaterialExpressionSceneDepth::StaticClass()) E = new UMaterialExpressionSceneDepth();
+        else if (Cls == UMaterialExpressionPerInstanceFadeAmount::StaticClass()) E = new UMaterialExpressionPerInstanceFadeAmount();
         else if (Cls == UMaterialExpressionDepthFade::StaticClass()) E = new UMaterialExpressionDepthFade();
         else if (Cls == UMaterialExpressionSceneColor::StaticClass()) E = new UMaterialExpressionSceneColor();
         else if (Cls == UMaterialExpressionSceneTexture::StaticClass()) E = new UMaterialExpressionSceneTexture();
@@ -984,6 +993,8 @@ struct UMaterialEditingLibrary {
         else if (Cls == UMaterialExpressionPreSkinnedLocalBounds::StaticClass()) E = new UMaterialExpressionPreSkinnedLocalBounds();
         else if (Cls == UMaterialExpressionObjectOrientation::StaticClass()) E = new UMaterialExpressionObjectOrientation();
         else if (Cls == UMaterialExpressionPerInstanceRandom::StaticClass()) E = new UMaterialExpressionPerInstanceRandom();
+        else if (Cls == UMaterialExpressionSkyAtmosphereAerialPerspective::StaticClass()) E = new UMaterialExpressionSkyAtmosphereAerialPerspective();
+        else if (Cls == UMaterialExpressionSkyAtmosphereDistantLightScatteredLuminance::StaticClass()) E = new UMaterialExpressionSkyAtmosphereDistantLightScatteredLuminance();
         else if (Cls == UMaterialExpressionSkyAtmosphereLightDirection::StaticClass()) E = new UMaterialExpressionSkyAtmosphereLightDirection();
         else if (Cls == UMaterialExpressionSkyAtmosphereLightIlluminanceOnGround::StaticClass()) E = new UMaterialExpressionSkyAtmosphereLightIlluminanceOnGround();
         else if (Cls == UMaterialExpressionSkyAtmosphereLightDiskLuminance::StaticClass()) E = new UMaterialExpressionSkyAtmosphereLightDiskLuminance();
