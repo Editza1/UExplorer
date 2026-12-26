@@ -786,7 +786,13 @@ public static partial class UnrealBridgeExporter
 
         void Collect(SceneObject node)
         {
-            if (consumedByBlueprint.Contains(node)) return;
+            if (consumedByBlueprint.Contains(node))
+            {
+                // Still recurse so lights (with light functions), decals, niagaras, and nested actors attached to Blueprint meshes are exported.
+                foreach (var child in node.Children)
+                    Collect(child);
+                return;
+            }
             var nodeWorld = node.WorldMatrix;
             var (wLoc, wRot, wScl) = ExtractWorldTransform(node, nodeWorld);
 
@@ -874,12 +880,9 @@ public static partial class UnrealBridgeExporter
                         ["Components"] = bpComps
                     });
 
-                    // Still recurse into any non-mesh children (e.g. lights, niagaras, nested child actors)
+                    // Recurse into all children (including consumed meshes so attached lights/niagaras/decals are exported)
                     foreach (var ch in node.Children)
-                    {
-                        if (ch is not SceneMesh)
-                            Collect(ch);
-                    }
+                        Collect(ch);
                     return;
                 }
             }
@@ -1877,8 +1880,9 @@ public static partial class UnrealBridgeExporter
         static object? SerializeFloatCurve(NiagaraFloatCurve? curve)
         {
             if (curve is null || curve.Lut.Length == 0) return null;
-            const int maxKeys = 16;
-            var count = Math.Min(maxKeys, curve.Lut.Length);
+            // Preserve every cooked LUT sample. Capping this at 16 keys changes
+            // Niagara curve evaluation and is especially visible on GPU emitters.
+            var count = curve.Lut.Length;
             var keys = new List<object>(count);
             for (var i = 0; i < count; i++)
             {
@@ -1891,9 +1895,8 @@ public static partial class UnrealBridgeExporter
         static object? SerializeColorCurve(NiagaraColorCurve? curve)
         {
             if (curve is null || curve.Lut.Length < 4) return null;
-            const int maxKeys = 16;
             var sampleCount = curve.Lut.Length / 4;
-            var count = Math.Min(maxKeys, sampleCount);
+            var count = sampleCount;
             var keys = new List<object>(count);
             for (var i = 0; i < count; i++)
             {
@@ -1927,12 +1930,8 @@ public static partial class UnrealBridgeExporter
         }
 
         var spriteList = new List<object>();
-        var seenSpriteEmitters = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var se in asset.SpriteEmitters)
         {
-            // Deduplicate quality-variant duplicate renderers of the same emitter (e.g. Lit + Unlit smoke)
-            if (!string.IsNullOrWhiteSpace(se.EmitterName) && !seenSpriteEmitters.Add(se.EmitterName))
-                continue;
             string? texPath = null;
             if (se.SpriteTexture is not null)
             {
@@ -2311,7 +2310,15 @@ public static partial class UnrealBridgeExporter
             PackagePath = GetPakPackagePath(sysObj),
             SpriteEmitters = spriteList,
             MeshEmitters = meshList,
-            LightEmitters = lightList
+            LightEmitters = lightList,
+            EmptyEmitters = asset.EmptyEmitters,
+            UnsupportedRenderers = asset.UnsupportedRenderers,
+            ImportCompleteness = new
+            {
+                UnsupportedRendererCount = asset.UnsupportedRenderers.Count,
+                HasGpuEmitters = asset.SpriteEmitters.Any(x => x.IsGpuCompute) || asset.MeshEmitters.Any(x => x.IsGpuCompute),
+                IsReducedDescriptorExport = true
+            }
         };
         File.WriteAllText(niagaraJsonPath, JsonSerializer.Serialize(payload, _jsonOpts));
         return niagaraJsonPath;
@@ -2515,8 +2522,8 @@ public static partial class UnrealBridgeExporter
         try
         {
             var shaderSets = matAsset.GetNativeShaders(validateOnDevice: false);
-            var primarySet = shaderSets.FirstOrDefault(s => s.UniformSet is not null && s.Shaders.Any(sh => sh.Container is { Kind: ENativeBytecodeKind.Dxbc } && sh.Bytecode.Length > 0))
-                             ?? shaderSets.FirstOrDefault(s => s.UniformSet is not null && s.Shaders.Count > 0)
+            var primarySet = shaderSets.FirstOrDefault(s => (s.UniformSet is not null || s.LegacyUniforms is not null) && s.Shaders.Any(sh => sh.Container is { Kind: ENativeBytecodeKind.Dxbc } && sh.Bytecode.Length > 0))
+                             ?? shaderSets.FirstOrDefault(s => (s.UniformSet is not null || s.LegacyUniforms is not null) && s.Shaders.Count > 0)
                              ?? shaderSets.FirstOrDefault(s => s.Shaders.Count > 0);
             // Non-surface domains are compiled into their own (non base pass) pixel shaders: pick that one so the translator sees
             // the real output layout (post process / UI: emissive+opacity, light function: greyscale, volume: VBufferA/B).
@@ -2553,17 +2560,26 @@ public static partial class UnrealBridgeExporter
                 static bool IsDxbcShader(NativeShaderEntry s) =>
                     s.Container is { Kind: ENativeBytecodeKind.Dxbc } && s.Code is not null && s.Bytecode.Length > 0;
 
-                var ps = domainShader ?? primarySet.Shaders.FirstOrDefault(s =>
+                static int BasePassPolicyRank(string st) =>
+                    st.Contains("FNoLightMapPolicy", StringComparison.OrdinalIgnoreCase) && !st.Contains("Simple", StringComparison.OrdinalIgnoreCase) ? 0
+                    : !st.Contains("Simple", StringComparison.OrdinalIgnoreCase) ? 1
+                    : st.Contains("SimpleNoLightmap", StringComparison.OrdinalIgnoreCase) ? 2
+                    : 3;
+
+                var ps = domainShader ?? primarySet.Shaders.Where(s =>
                              IsDxbcShader(s) &&
                              s.ShaderType.Contains("BasePassPS", StringComparison.OrdinalIgnoreCase) &&
                              (s.VertexFactory.Contains("NiagaraMesh", StringComparison.OrdinalIgnoreCase) ||
                               s.VertexFactory.Contains("NiagaraSprite", StringComparison.OrdinalIgnoreCase) ||
                               s.VertexFactory.Contains("NiagaraRibbon", StringComparison.OrdinalIgnoreCase)))
-                         ?? primarySet.Shaders.FirstOrDefault(s =>
+                             .OrderBy(s => BasePassPolicyRank(s.ShaderType)).FirstOrDefault()
+                         ?? primarySet.Shaders.Where(s =>
                              IsDxbcShader(s) &&
                              s.ShaderType.Contains("BasePassPS", StringComparison.OrdinalIgnoreCase) &&
                              s.VertexFactory.Contains("FLocalVertexFactory", StringComparison.OrdinalIgnoreCase))
-                         ?? primarySet.Shaders.FirstOrDefault(s => IsDxbcShader(s) && s.ShaderType.Contains("BasePassPS", StringComparison.OrdinalIgnoreCase))
+                             .OrderBy(s => BasePassPolicyRank(s.ShaderType)).FirstOrDefault()
+                         ?? primarySet.Shaders.Where(s => IsDxbcShader(s) && s.ShaderType.Contains("BasePassPS", StringComparison.OrdinalIgnoreCase))
+                             .OrderBy(s => BasePassPolicyRank(s.ShaderType)).FirstOrDefault()
                          ?? primarySet.Shaders.FirstOrDefault(s =>
                              IsDxbcShader(s) && s.Stage == ENativeShaderStage.Pixel &&
                              !s.ShaderType.Contains("HitProxy", StringComparison.OrdinalIgnoreCase) &&
@@ -2645,6 +2661,12 @@ public static partial class UnrealBridgeExporter
                             }
                         }
                     }
+                }
+                else if (primarySet.LegacyUniforms is { } legacyTexUniforms)
+                {
+                    var (_, _, lNames) = legacyTexUniforms.ResolveResourceLayout(_ => null, (_, _, _, _) => null);
+                    for (var li = 0; li < Math.Min(lNames.Length, resourceParamNames.Length); li++)
+                        resourceParamNames[li] = lNames[li];
                 }
 
                 if (ps is { Code: not null, Bytecode.Length: > 0 })
@@ -2878,7 +2900,7 @@ public static partial class UnrealBridgeExporter
                         mpcInfos.AddRange(found);
                 }
                 var orderedMpcInfos = new List<CUE4Parse.UE4.Assets.Objects.FStructFallback>();
-                var mpcGuids = primarySet.UniformSet?.ParameterCollections ?? [];
+                var mpcGuids = primarySet.UniformSet?.ParameterCollections ?? (primarySet.LegacyUniforms?.ParameterCollections.ToArray() ?? []);
                 for (var gi = 0; gi < mpcGuids.Length; gi++)
                 {
                     var matched = mpcInfos.FirstOrDefault(x => x.GetOrDefault<CUE4Parse.UE4.Objects.Core.Misc.FGuid>("StateId").Equals(mpcGuids[gi]))
@@ -2979,6 +3001,27 @@ public static partial class UnrealBridgeExporter
                                 vectorParams[name] = drgba;
                                 orderedVectorParams.Add(new { Name = name, Association = assoc, Index = pIdx, Value = drgba });
                                 break;
+                        }
+                    }
+                }
+                else if (primarySet.LegacyUniforms is { } legacyUniforms)
+                {
+                    cbVectorCount = Math.Max(evaluatedCbSlots.Count, legacyUniforms.VectorExpressions.Count);
+                    foreach (var (info, defVal) in legacyUniforms.ScalarParameters)
+                    {
+                        if (!string.IsNullOrWhiteSpace(info.Name) && info.Name != "None")
+                        {
+                            scalarParams[info.Name] = defVal;
+                            orderedScalarParams.Add(new { Name = info.Name, Association = info.Association.ToString(), Index = info.Index, Value = defVal });
+                        }
+                    }
+                    foreach (var (info, defVal) in legacyUniforms.VectorParameters)
+                    {
+                        if (!string.IsNullOrWhiteSpace(info.Name) && info.Name != "None")
+                        {
+                            var rgba = new[] { defVal.X, defVal.Y, defVal.Z, defVal.W };
+                            vectorParams[info.Name] = rgba;
+                            orderedVectorParams.Add(new { Name = info.Name, Association = info.Association.ToString(), Index = info.Index, Value = rgba });
                         }
                     }
                 }
@@ -3329,7 +3372,7 @@ public static partial class UnrealBridgeExporter
         {
             return new Dictionary<string, int>
             {
-                ["60"] = 67, ["67"] = 65, ["72"] = 70,
+                ["67"] = 65, ["72"] = 70,
                 ["121"] = 126, ["124"] = 129, ["125"] = 130,
                 ["130"] = 135, ["131"] = 136, ["132"] = 137, ["133"] = 138,
                 ["134"] = 139, ["135"] = 140, ["137"] = 142, ["138"] = 143, ["140"] = 145,
@@ -3342,7 +3385,7 @@ public static partial class UnrealBridgeExporter
             {
                 ["35"] = 31,
                 ["48"] = 44, ["49"] = 45, ["50"] = 46, ["51"] = 47,
-                ["64"] = 67, ["71"] = 65, ["76"] = 70,
+                ["71"] = 65, ["76"] = 70,
                 ["125"] = 126, ["128"] = 129, ["129"] = 130,
                 ["136"] = 135, ["137"] = 136, ["138"] = 137, ["139"] = 138,
                 ["140"] = 139, ["141"] = 140, ["143"] = 142, ["144"] = 143, ["146"] = 145,
@@ -3356,7 +3399,7 @@ public static partial class UnrealBridgeExporter
                 ["128"] = 70,
                 ["148"] = 126, ["152"] = 129, ["153"] = 130,
                 ["160"] = 135, ["161"] = 136, ["162"] = 137, ["163"] = 138,
-                ["164"] = 139, ["165"] = 140, ["167"] = 142, ["171"] = 145, ["187"] = 161, ["209"] = 183
+                ["164"] = 139, ["165"] = 140, ["167"] = 142, ["168"] = 143, ["169"] = 144, ["171"] = 145, ["187"] = 161, ["209"] = 183
             };
         }
         return null;

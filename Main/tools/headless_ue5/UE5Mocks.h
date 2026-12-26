@@ -18,9 +18,11 @@ enum EMaterialSamplerType {
 };
 enum ETextureCompressionSettings { TC_Default, TC_Normalmap, TC_Masks };
 enum EPositionOrigin { EPos_AbsoluteWorldPosition };
+enum EWorldPositionIncludedOffsets { WPT_Default = 0, WPT_ExcludeAllShaderOffsets = 1, WPT_CameraRelative = 2, WPT_CameraRelativeNoOffsets = 3 };
 enum ESceneTextureId { PPI_SceneColor = 0, PPI_SceneDepth = 1, PPI_WorldNormal = 8, PPI_CustomDepth = 13, PPI_PostProcessInput0 = 14, PPI_AmbientOcclusion = 18 };
 enum EMaterialExposedViewProperty {
-    MEVP_BufferSize = 0, MEVP_FieldOfView = 1, MEVP_TanHalfFieldOfView = 2, MEVP_ViewSize = 3
+    MEVP_BufferSize = 0, MEVP_FieldOfView = 1, MEVP_TanHalfFieldOfView = 2, MEVP_ViewSize = 3,
+    MEVP_NearPlane = 19
 };
 enum ECustomMaterialOutputType { CMOT_Float1 = 0, CMOT_Float2 = 1, CMOT_Float3 = 2, CMOT_Float4 = 3, CMOT_MaterialAttributes = 4, CMOT_MAX = 5 };
 namespace ERefractionMode { enum Type { RM_IndexOfRefraction = 0, RM_PixelNormalOffset = 1 }; }
@@ -634,7 +636,7 @@ DECL_EXPR(UMaterialExpressionVertexTangentWS, , )
 DECL_EXPR(UMaterialExpressionPixelNormalWS, , )
 DECL_EXPR(UMaterialExpressionTwoSidedSign, , )
 DECL_EXPR(UMaterialExpressionLogarithm2, RegInput(TEXT("X"), &X);, FExpressionInput X;)
-DECL_EXPR(UMaterialExpressionWorldPosition, , EPositionOrigin WorldPositionOriginType = EPos_AbsoluteWorldPosition;)
+DECL_EXPR(UMaterialExpressionWorldPosition, , EPositionOrigin WorldPositionOriginType = EPos_AbsoluteWorldPosition; EWorldPositionIncludedOffsets WorldPositionShaderOffset = WPT_Default;)
 DECL_EXPR(UMaterialExpressionObjectPositionWS, , )
 DECL_EXPR(UMaterialExpressionActorPositionWS, , )
 DECL_EXPR(UMaterialExpressionObjectRadius, , )

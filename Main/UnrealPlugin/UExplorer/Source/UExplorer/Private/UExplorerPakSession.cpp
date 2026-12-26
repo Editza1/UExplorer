@@ -70,6 +70,17 @@ void FUExplorerPakSession::MountAsync(TFunction<void(TSharedPtr<FJsonObject>)> O
 					: OutputOverride;
 				FUExplorerAssetImporter::SetOutputPlugin(PluginName, PluginRoots);
 
+				FString PakingsLabel, PakingsWarning;
+				Res->TryGetStringField(TEXT("pakings"), PakingsLabel);
+				Res->TryGetStringField(TEXT("pakingsWarning"), PakingsWarning);
+				if (!PakingsLabel.IsEmpty())
+					UE_LOG(LogUExplorerSession, Display, TEXT("UExPakings: %s"), *PakingsLabel);
+				if (!PakingsWarning.IsEmpty())
+				{
+					UE_LOG(LogUExplorerSession, Warning, TEXT("%s"), *PakingsWarning);
+					Notify(PakingsWarning.Left(300), false);
+				}
+
 				Notify(FString::Printf(TEXT("UExplorer mounted %s -> imports go to plugin /%s/"),
 					*Summary, *FUExplorerAssetImporter::OutputPluginName), true);
 

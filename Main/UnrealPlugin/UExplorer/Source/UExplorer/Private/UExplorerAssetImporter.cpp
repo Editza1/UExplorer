@@ -2658,6 +2658,26 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 		return false;
 	}
 
+	FString NiagaraClassName;
+	NObj->TryGetStringField(TEXT("ClassName"), NiagaraClassName);
+	if (NiagaraClassName.Contains(TEXT("NiagaraEmitter"), ESearchCase::IgnoreCase) &&
+		!NiagaraClassName.Contains(TEXT("NiagaraSystem"), ESearchCase::IgnoreCase))
+	{
+		UE_LOG(LogUExplorerImporter, Error, TEXT("Standalone NiagaraEmitter '%s' cannot be imported as a NiagaraSystem without graph-preserving emitter support"), *NObj->GetStringField(TEXT("Name")));
+		return false;
+	}
+	const TSharedPtr<FJsonObject>* Completeness = nullptr;
+	if (NObj->TryGetObjectField(TEXT("ImportCompleteness"), Completeness) && Completeness && Completeness->IsValid())
+	{
+		bool bGpu = false;
+		(*Completeness)->TryGetBoolField(TEXT("HasGpuEmitters"), bGpu);
+		if (bGpu)
+		{
+			UE_LOG(LogUExplorerImporter, Error, TEXT("Niagara '%s' contains GPU emitters; descriptor import would be lossy"), *NObj->GetStringField(TEXT("Name")));
+			return false;
+		}
+	}
+
 	const FString TexDest = TEXT("/Game/UExplorer/Niagara/Textures");
 
 	struct FFloatCurveKey { float Time = 0.0f; float Value = 1.0f; };
@@ -2975,6 +2995,11 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 		float Radius = 500.0f;
 		float RadiusScale = 1.0f;
 	};
+	struct FImportedEmptyEmitter
+	{
+		FString Name;
+		bool bEnabled = true;
+	};
 
 	TArray<FImportedSpriteEmitter> ImportedSprites;
 	const TArray<TSharedPtr<FJsonValue>>* Sprites = nullptr;
@@ -3143,6 +3168,27 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 	}
 
 	TArray<FImportedLightEmitter> ImportedLights;
+	TArray<FImportedEmptyEmitter> ImportedEmptyEmitters;
+	const TArray<TSharedPtr<FJsonValue>>* EmptyEmitters = nullptr;
+	if (NObj->TryGetArrayField(TEXT("EmptyEmitters"), EmptyEmitters) && EmptyEmitters)
+	{
+		for (const TSharedPtr<FJsonValue>& V : *EmptyEmitters)
+		{
+			const TSharedPtr<FJsonObject> E = V->AsObject();
+			if (!E.IsValid()) continue;
+			FImportedEmptyEmitter Entry;
+			E->TryGetStringField(TEXT("EmitterName"), Entry.Name);
+			E->TryGetBoolField(TEXT("Enabled"), Entry.bEnabled);
+			ImportedEmptyEmitters.Add(Entry);
+		}
+	}
+	const TArray<TSharedPtr<FJsonValue>>* UnsupportedRendererValues = nullptr;
+	if (NObj->TryGetArrayField(TEXT("UnsupportedRenderers"), UnsupportedRendererValues) && UnsupportedRendererValues && UnsupportedRendererValues->Num() > 0)
+	{
+		for (const TSharedPtr<FJsonValue>& Value : *UnsupportedRendererValues)
+			UE_LOG(LogUExplorerImporter, Error, TEXT("Niagara '%s' contains unsupported renderer: %s"), *NObj->GetStringField(TEXT("Name")), *Value->AsString());
+		return false;
+	}
 	const TArray<TSharedPtr<FJsonValue>>* Lights = nullptr;
 	if (NObj->TryGetArrayField(TEXT("LightEmitters"), Lights) && Lights)
 	{
@@ -4781,9 +4827,55 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 					}
 				}
 			}
+
+			// A Niagara emitter can legitimately contain only a light renderer.
+			// Preserve it instead of silently dropping the emitter because it has
+			// no sprite or mesh descriptor.
+			for (const FImportedLightEmitter& LightInfo : ImportedLights)
+			{
+				bool bCovered = false;
+				for (const FImportedSpriteEmitter& Info : ImportedSprites)
+					bCovered |= Info.Name.Equals(LightInfo.Name, ESearchCase::IgnoreCase);
+				for (const FImportedMeshEmitter& Info : ImportedMeshes)
+					bCovered |= Info.Name.Equals(LightInfo.Name, ESearchCase::IgnoreCase);
+				if (bCovered) continue;
+				const FGuid HandleId = FNiagaraEditorUtilities::AddEmitterToSystem(*System, *TemplateEmitter, TemplateVersion);
+				for (int32 i = 0; i < System->GetNumEmitters(); ++i)
+				{
+					FNiagaraEmitterHandle& Handle = System->GetEmitterHandle(i);
+					if (Handle.GetId() != HandleId) continue;
+					if (!LightInfo.Name.IsEmpty()) Handle.SetName(FName(*LightInfo.Name), *System);
+					Handle.SetIsEnabled(LightInfo.bEnabled, *System, false);
+					if (FVersionedNiagaraEmitterData* EmitterData = Handle.GetEmitterData())
+					{
+						for (UNiagaraRendererProperties* Renderer : EmitterData->GetRenderers()) Renderer->SetIsEnabled(false);
+						UNiagaraLightRendererProperties* Renderer = NewObject<UNiagaraLightRendererProperties>(Handle.GetInstance().Emitter, NAME_None, RF_Transactional);
+						Renderer->RadiusScale = FMath::Max(0.0f, LightInfo.RadiusScale);
+						Renderer->ColorAdd = FVector3f(LightInfo.Color.R, LightInfo.Color.G, LightInfo.Color.B);
+						Renderer->DiffuseScale = FMath::Max(0.0f, LightInfo.Intensity);
+						Handle.GetInstance().Emitter->AddRenderer(Renderer, Handle.GetInstance().Version);
+					}
+					break;
+				}
+			}
+
+			for (const FImportedEmptyEmitter& EmptyInfo : ImportedEmptyEmitters)
+			{
+				const FGuid HandleId = FNiagaraEditorUtilities::AddEmitterToSystem(*System, *TemplateEmitter, TemplateVersion);
+				for (int32 i = 0; i < System->GetNumEmitters(); ++i)
+				{
+					FNiagaraEmitterHandle& Handle = System->GetEmitterHandle(i);
+					if (Handle.GetId() != HandleId) continue;
+					if (!EmptyInfo.Name.IsEmpty()) Handle.SetName(FName(*EmptyInfo.Name), *System);
+					Handle.SetIsEnabled(EmptyInfo.bEnabled, *System, false);
+					if (FVersionedNiagaraEmitterData* EmitterData = Handle.GetEmitterData())
+						for (UNiagaraRendererProperties* Renderer : EmitterData->GetRenderers()) Renderer->SetIsEnabled(false);
+					break;
+				}
+			}
 		}
 
-		if (System->GetNumEmitters() == 0 || System->GetNumEmitters() != ImportedSprites.Num() + ImportedMeshes.Num()) return false;
+		if (System->GetNumEmitters() == 0 || System->GetNumEmitters() < ImportedSprites.Num() + ImportedMeshes.Num()) return false;
 		System->RequestCompile(false);
 		if (IsRunningCommandlet())
 		{
@@ -5215,11 +5307,17 @@ bool FUExplorerAssetImporter::ImportWorldFromJson(const FString& WorldJsonPath)
 		}
 		else if (Type == TEXT("Decal"))
 		{
-			if (ADecalActor* DecalActor = EditorWorld->SpawnActor<ADecalActor>(ADecalActor::StaticClass(), SpawnTransform, SpawnParams))
+			// ADecalActor's constructor gives its root UDecalComponent RelativeRotation=(-90,0,0), which
+			// AActor::PostSpawnInitialize multiplies onto SpawnTransform unless OverrideRootScale is used.
+			FActorSpawnParameters DecalSpawnParams = SpawnParams;
+			DecalSpawnParams.TransformScaleMethod = ESpawnActorScaleMethod::OverrideRootScale;
+			if (ADecalActor* DecalActor = EditorWorld->SpawnActor<ADecalActor>(ADecalActor::StaticClass(), SpawnTransform, DecalSpawnParams))
 			{
 				DecalActor->SetActorLabel(Name);
+				DecalActor->SetActorTransform(SpawnTransform, false, nullptr, ETeleportType::TeleportPhysics);
 				if (UDecalComponent* DC = DecalActor->GetDecal())
 				{
+					DC->SetWorldTransform(SpawnTransform, false, nullptr, ETeleportType::TeleportPhysics);
 					const TArray<TSharedPtr<FJsonValue>>* SizeArr = nullptr;
 					if (AObj->TryGetArrayField(TEXT("DecalSize"), SizeArr) && SizeArr && SizeArr->Num() >= 3)
 					{

@@ -213,16 +213,24 @@ public sealed partial class MaterialAsset
         }
 
         // Direct UObject fallback in case _parent Lazy failed to resolve through MaterialCache
+        // (also handles pre-UE 4.25 materials whose inline shader maps are parsed on demand by LegacyMaterialShaderReader)
         if (_cookedStrong is not null && _provider is not null)
         {
             var currentObj = _cookedStrong;
             for (var depth = 0; depth < 16 && currentObj is not null; depth++)
             {
-                if (currentObj.LoadedMaterialResources is { Count: > 0 })
+                if (currentObj.LoadedMaterialResources is { Count: > 0 } ||
+                    (_provider.ReadShaderMaps && _provider.Versions.Game < EGame.GAME_UE4_25 && currentObj is UMaterial))
                 {
                     var resolved = GetOrResolveCookedShaders(currentObj, _provider, validateOnDevice);
 
-                    if (resolved.Any(x => x.Shaders.Count > 0 && x.UniformSet is not null))
+                    if (resolved.Any(x => x.Shaders.Count > 0 && (x.UniformSet is not null || x.LegacyUniforms is not null)))
+                    {
+                        if (validateOnDevice)
+                            _nativeShaders = resolved;
+                        return resolved;
+                    }
+                    if (resolved.Any(x => x.Shaders.Count > 0))
                     {
                         if (validateOnDevice)
                             _nativeShaders = resolved;
@@ -766,7 +774,48 @@ public sealed partial class MaterialAsset
     public NativeMaterialUniforms.Result? BuildNativeMaterialBuffer(NativeMaterialShaders set)
     {
         if (set.UniformSet is not { } uniforms)
+        {
+            if (set.LegacyUniforms is { } legacy)
+            {
+                return legacy.Evaluate(
+                    (name, assoc, paramIdx, defaultVal) =>
+                    {
+                        if (!string.IsNullOrEmpty(name) && name != "None")
+                        {
+                            if (TryGetScalarOverride(name, out var edited)) return edited;
+                            if (TryGetScalarByInfo(out var s, name, assoc, paramIdx)) return s;
+                        }
+                        return defaultVal ?? 0f;
+                    },
+                    (name, assoc, paramIdx, defaultVal) =>
+                    {
+                        if (!string.IsNullOrEmpty(name) && name != "None")
+                        {
+                            if (TryGetVectorOverride(name, out var edited)) return edited;
+                            if (TryGetVectorByInfo(out var v, name, assoc, paramIdx)) return new Vector4(v.R, v.G, v.B, v.A);
+                        }
+                        return defaultVal ?? Vector4.Zero;
+                    },
+                    (name, assoc, paramIdx, texIdx) =>
+                    {
+                        UTexture? tex = null;
+                        var hasExplicitNullOverride = false;
+                        if (!string.IsNullOrEmpty(name) && name != "None")
+                        {
+                            if (TryResolveTextureOverride(name, _provider, out tex))
+                                hasExplicitNullOverride = tex is null;
+                            else
+                                tex = ResolveTextureParameterByInfo(name, assoc, paramIdx, _provider);
+                        }
+                        if (!hasExplicitNullOverride)
+                            tex ??= ResolveTextureAtIndexInChain(texIdx);
+                        if (tex?.PlatformData is { SizeX: > 0, SizeY: > 0 } pd)
+                            return new Vector3(pd.SizeX, pd.SizeY, Math.Max((int) (pd.PackedData & 0x1FFFFFFFu), 1));
+                        return new Vector3(1024f, 1024f, 0f);
+                    });
+            }
             return null;
+        }
 
         return NativeMaterialUniforms.Build(
             uniforms,
@@ -978,7 +1027,25 @@ public sealed partial class MaterialAsset
     public (UTexture?[] Textures, ESamplerSourceMode?[] SamplerSources) ResolveNativeMaterialResourceLayout(NativeMaterialShaders set, IFileProvider? providerOverride)
     {
         if (set.UniformSet is not { UniformBufferLayoutInitializer.Resources: { } resources } uniforms)
+        {
+            if (set.LegacyUniforms is { } legacy)
+            {
+                UTexture? ResolveLegacyByIdx(int texIdx) =>
+                    ResolveTextureAtIndexInChain(texIdx) ??
+                    (texIdx >= 0 && texIdx < legacy.FallbackTextures.Count && legacy.FallbackTextures[texIdx].TryLoad<UTexture>(out var ft) ? ft : null);
+                var (lt, ls, _) = legacy.ResolveResourceLayout(
+                    ResolveLegacyByIdx,
+                    (name, assoc, paramIdx, texIdx) =>
+                    {
+                        UTexture? tex = null;
+                        if (!TryResolveTextureOverride(name, providerOverride, out tex))
+                            tex = ResolveTextureParameterByInfo(name, assoc, paramIdx, providerOverride);
+                        return tex ?? ResolveLegacyByIdx(texIdx);
+                    });
+                return (lt, ls);
+            }
             return ([], []);
+        }
 
         var textures = new UTexture?[resources.Length];
         var samplers = new ESamplerSourceMode?[resources.Length];

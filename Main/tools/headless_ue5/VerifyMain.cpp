@@ -557,6 +557,7 @@ static void DumpGraphJson(const UMaterial& Mat, const wchar_t* OutPath) {
         else if (auto* Df = dynamic_cast<const UMaterialExpressionDepthFade*>(E)) ss << L", \"op\": " << Df->OpacityDefault << L", \"fd\": " << Df->FadeDistanceDefault;
         else if (auto* St = dynamic_cast<const UMaterialExpressionSceneTexture*>(E)) ss << L", \"stid\": " << (int)St->SceneTextureId << L", \"filt\": " << (St->bFiltered ? L"true" : L"false");
         else if (auto* VP = dynamic_cast<const UMaterialExpressionViewProperty*>(E)) ss << L", \"prop\": " << (int)VP->Property;
+        else if (auto* WP = dynamic_cast<const UMaterialExpressionWorldPosition*>(E)) ss << L", \"wpt\": " << (int)WP->WorldPositionShaderOffset;
         else if (auto* Cust = dynamic_cast<const UMaterialExpressionCustom*>(E)) ss << L", \"outtype\": " << (int)Cust->OutputType << L", \"desc\": \"" << JsonEscape(Cust->Description).Data << L"\", \"code\": \"" << JsonEscape(Cust->Code).Data << L"\"";
         else if (auto* Slw = dynamic_cast<const UMaterialExpressionSingleLayerWaterMaterialOutput*>(E)) ss << L", \"slw\": true";
         else if (auto* SkyDir = dynamic_cast<const UMaterialExpressionSkyAtmosphereLightDirection*>(E)) ss << L", \"lidx\": " << SkyDir->LightIndex;

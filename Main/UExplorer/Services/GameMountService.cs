@@ -16,7 +16,8 @@ public sealed record MountResult(
     string GameSummary,
     TimeSpan Elapsed,
     string? Error,
-    string? ResolvedMappingsPath = null);
+    string? ResolvedMappingsPath = null,
+    IReadOnlyList<string>? Warnings = null);
 
 public sealed class StreamedUsmapTypeMappingsProvider : UsmapTypeMappingsProvider
 {
@@ -69,12 +70,12 @@ public sealed class GameMountService : IDisposable
             return new MountResult(null, 0, "Mount service disposed.", TimeSpan.Zero, "Mount service disposed.");
 
         // Snapshot manifest inputs on caller thread before entering ThreadPool work
-        var gameDirectory = manifest.GameDirectory;
+        var gameDirectory = CleanInput(manifest.GameDirectory);
         var engineVersion = manifest.EngineVersion;
         var readShaderMaps = manifest.ReadShaderMaps;
-        var mainAesKey = manifest.MainAesKey;
-        var dynamicKeys = manifest.DynamicKeys.Select(d => (d.Guid, d.Key)).ToList();
-        var mappingsPathSpec = manifest.MappingsPath;
+        var mainAesKey = CleanInput(manifest.MainAesKey);
+        var dynamicKeys = manifest.DynamicKeys.Select(d => (CleanInput(d.Guid), CleanInput(d.Key))).ToList();
+        var mappingsPathSpec = CleanInput(manifest.MappingsPath);
         var useMappings = manifest.UseMappings;
 
         var myCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -139,32 +140,40 @@ public sealed class GameMountService : IDisposable
                 myCts.Token.ThrowIfCancellationRequested();
                 Report("Decrypting archives (SubmitKeys)...", 0.45f);
 
+                var warnings = new List<string>();
                 var keys = new Dictionary<FGuid, FAesKey>();
                 var guidlessKeys = new List<FAesKey>();
                 if (!string.IsNullOrWhiteSpace(mainAesKey))
                 {
-                    try { keys[new FGuid()] = new FAesKey(mainAesKey.Trim()); }
-                    catch { }
+                    if (TryParseAesKey(mainAesKey, out var mainKey, out var keyErr))
+                        keys[new FGuid()] = mainKey!;
+                    else
+                        warnings.Add($"Invalid Main AES key ignored: {keyErr}");
                 }
 
                 foreach (var (guid, key) in dynamicKeys)
                 {
                     if (string.IsNullOrWhiteSpace(key))
                         continue;
-                    try
+                    if (!TryParseAesKey(key, out var aesKey, out var keyErr))
                     {
-                        var aesKey = new FAesKey(key.Trim());
-                        if (string.IsNullOrWhiteSpace(guid))
-                        {
-                            guidlessKeys.Add(aesKey);
-                        }
-                        else
-                        {
-                            keys[new FGuid(guid.Trim().Replace("-", ""))] = aesKey;
-                        }
+                        warnings.Add($"Invalid dynamic AES key ignored: {keyErr}");
+                        continue;
                     }
-                    catch
+                    if (string.IsNullOrWhiteSpace(guid))
                     {
+                        guidlessKeys.Add(aesKey!);
+                    }
+                    else
+                    {
+                        try
+                        {
+                            keys[new FGuid(guid.Trim().Replace("-", ""))] = aesKey!;
+                        }
+                        catch (Exception ex)
+                        {
+                            warnings.Add($"Invalid dynamic AES GUID '{guid}': {ex.Message}");
+                        }
                     }
                 }
 
@@ -216,6 +225,8 @@ public sealed class GameMountService : IDisposable
                 else
                 {
                     Report("Loading type mappings (.usmap)...", 0.90f);
+                    if (useMappings && !string.IsNullOrWhiteSpace(mappingsPathSpec) && !File.Exists(mappingsPathSpec))
+                        warnings.Add($"Mappings file not found: '{mappingsPathSpec}'");
                     if (useMappings && (string.IsNullOrWhiteSpace(resolvedMappingsPath) || !File.Exists(resolvedMappingsPath)))
                     {
                         if (Directory.Exists(AppContext.BaseDirectory))
@@ -248,6 +259,19 @@ public sealed class GameMountService : IDisposable
                     }
                 }
 
+                // Repair known broken .usmap schemas (e.g. Fortnite 21.51 UExPakings dumps
+                // MaterialCachedParameterEntry.ParameterInfoSet as ByteProperty instead of SetProperty<MaterialParameterInfo>)
+                if (provider.MappingsContainer?.MappingsForGame?.Types is { } mappingTypes &&
+                    mappingTypes.TryGetValue("MaterialCachedParameterEntry", out var cachedParamEntry) &&
+                    cachedParamEntry.Properties.TryGetValue(0, out var paramInfoSetProp) &&
+                    paramInfoSetProp.Name == "ParameterInfoSet" &&
+                    paramInfoSetProp.MappingType.Type == "ByteProperty")
+                {
+                    paramInfoSetProp.MappingType = new CUE4Parse.MappingsProvider.PropertyType(
+                        "SetProperty",
+                        innerType: new CUE4Parse.MappingsProvider.PropertyType("StructProperty", structType: "MaterialParameterInfo"));
+                }
+
                 myCts.Token.ThrowIfCancellationRequested();
                 if (_disposed)
                 {
@@ -268,7 +292,7 @@ public sealed class GameMountService : IDisposable
 
                 _status = summary;
                 Report(summary, 1.0f);
-                return new MountResult(mounted, fileCount, summary, sw.Elapsed, null, resolvedMappingsPath);
+                return new MountResult(mounted, fileCount, summary, sw.Elapsed, null, resolvedMappingsPath, warnings.Count > 0 ? warnings : null);
             }
             catch (OperationCanceledException)
             {
@@ -306,6 +330,34 @@ public sealed class GameMountService : IDisposable
                 }
             }
         }, CancellationToken.None).ConfigureAwait(false);
+    }
+
+    private static string CleanInput(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+        var s = raw.Trim();
+        if (s.Length >= 2 && ((s[0] == '"' && s[^1] == '"') || (s[0] == '\'' && s[^1] == '\'')))
+            s = s[1..^1].Trim();
+        return s;
+    }
+
+    private static bool TryParseAesKey(string raw, out FAesKey? key, out string? error)
+    {
+        key = null;
+        error = null;
+        var clean = CleanInput(raw);
+        if (clean.StartsWith("0X", StringComparison.Ordinal))
+            clean = "0x" + clean[2..];
+        try
+        {
+            key = new FAesKey(clean);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            error = $"{ex.Message} (expected 0x + 64 hex chars or 64 hex chars)";
+            return false;
+        }
     }
 
     public void Dispose()

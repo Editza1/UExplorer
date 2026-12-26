@@ -997,7 +997,14 @@ public static class WorldLoader
     internal static void ApplyTransform(SceneObject obj, UObject component)
     {
         var loc = UnrealSpace.GetInherited(component, "RelativeLocation", FVector.ZeroVector);
-        var rot = UnrealSpace.GetInherited(component, "RelativeRotation", FRotator.ZeroRotator);
+        // ADecalActor's constructor sets NewDecalComponent's default RelativeRotation to (-90, 0, 0) (projecting straight down),
+        // so cooked floor decals omit RelativeRotation when unchanged.
+        var defaultRot = obj is SceneDecal &&
+            (component.Name.Equals("NewDecalComponent", StringComparison.OrdinalIgnoreCase) ||
+             component.Outer?.Class?.Name.Text.Contains("DecalActor", StringComparison.OrdinalIgnoreCase) == true)
+            ? new FRotator(-90f, 0f, 0f)
+            : FRotator.ZeroRotator;
+        var rot = UnrealSpace.GetInherited(component, "RelativeRotation", defaultRot);
         var scl = UnrealSpace.GetInherited(component, "RelativeScale3D", FVector.OneVector);
         obj.LocationCm = new Vector3(loc.X, loc.Y, loc.Z);
         obj.SetRotationFromUnreal(rot);

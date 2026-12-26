@@ -1420,6 +1420,7 @@ public sealed class NiagaraMeshEmitterDesc
     public Vector3 LockedAxis { get; init; } = Vector3.UnitZ;
     public uint LockedAxisSpace { get; init; }
     public NiagaraEmitterVmSimulation? VmSimulation { get; init; }
+    public bool IsGpuCompute { get; init; }
     public bool Enabled { get; set; } = true;
 
     public float VerticalTravel
@@ -1543,6 +1544,12 @@ public sealed class NiagaraLightEmitterDesc
     public bool Enabled { get; set; } = true;
 }
 
+public sealed class NiagaraEmptyEmitterDesc
+{
+    public string EmitterName { get; init; } = "Emitter";
+    public bool Enabled { get; init; }
+}
+
 public class NiagaraAsset
 {
     public static float GlobalTimeScale = 1.0f;
@@ -1553,7 +1560,9 @@ public class NiagaraAsset
     public List<NiagaraMeshEmitterDesc> MeshEmitters { get; } = [];
     public List<NiagaraSpriteEmitterDesc> SpriteEmitters { get; } = [];
     public List<NiagaraLightEmitterDesc> LightEmitters { get; } = [];
+    public List<NiagaraEmptyEmitterDesc> EmptyEmitters { get; } = [];
     public List<string> DiscoveredEmitters { get; } = [];
+    public List<string> UnsupportedRenderers { get; } = [];
     public bool IsVisible { get; set; } = true;
 
     public NiagaraAsset(UObject component)
@@ -1719,6 +1728,7 @@ public class NiagaraAsset
                 if (!isEnabled)
                 {
                     disabledEmitters.Add(emitterName);
+                    EmptyEmitters.Add(new NiagaraEmptyEmitterDesc { EmitterName = emitterName, Enabled = false });
                     continue;
                 }
 
@@ -1760,6 +1770,12 @@ public class NiagaraAsset
 
                     var createdSims = new List<NiagaraEmitterVmSimulation>();
                     ParseEmitterObject(emitterObj, emitterName, seenRenderers, emitterParams, disabledRenderers, createdSims);
+                    if (!SpriteEmitters.Any(x => x.EmitterName.Equals(emitterName, StringComparison.OrdinalIgnoreCase)) &&
+                        !MeshEmitters.Any(x => x.EmitterName.Equals(emitterName, StringComparison.OrdinalIgnoreCase)) &&
+                        !LightEmitters.Any(x => x.EmitterName.Equals(emitterName, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        EmptyEmitters.Add(new NiagaraEmptyEmitterDesc { EmitterName = emitterName, Enabled = true });
+                    }
                     if (createdSims.Count > 0)
                     {
                         foreach (var sim in createdSims)
@@ -2272,10 +2288,25 @@ public class NiagaraAsset
 
         var renderers = emitterObj.GetOrDefault<FPackageIndex[]>("RendererProperties", []) ?? [];
         FStructFallback? activeVersionData = null;
+        // VersionData order is not a version selector. Across UE4/UE5 it can
+        // contain disabled, deprecated, or editor-only versions in any order.
+        // Prefer the explicitly exposed VersionGuid when available, then use
+        // the last record only as the legacy fallback used by old packages.
         if (emitterObj.TryGetValue(out FStructFallback[] vdArr, "VersionData") && vdArr is { Length: > 0 })
-            activeVersionData = vdArr[^1];
+        {
+            var exposed = emitterObj.GetOrDefault<FGuid>("ExposedVersion");
+            if (!exposed.Equals(default(FGuid)))
+            {
+                activeVersionData = vdArr.FirstOrDefault(v =>
+                    v.GetOrDefault<FGuid>("Version").Equals(exposed) ||
+                    v.GetOrDefault<FGuid>("VersionGuid").Equals(exposed));
+            }
+            activeVersionData ??= vdArr[^1];
+        }
         else if (emitterObj.TryGetValue(out FStructFallback[] vedArr, "VersionedEmitterData") && vedArr is { Length: > 0 })
-            activeVersionData = vedArr[0];
+        {
+            activeVersionData = vedArr[^1];
+        }
         if (activeVersionData is not null)
         {
             if (renderers.Length == 0)
@@ -2361,6 +2392,10 @@ public class NiagaraAsset
             else if (exportType.Contains("NiagaraLightRendererProperties", StringComparison.OrdinalIgnoreCase))
             {
                 ParseLightRenderer(rendererObj, uniqueName, emitterParams);
+            }
+            else
+            {
+                UnsupportedRenderers.Add($"{uniqueName}/{rendererObj.Name} ({exportType})");
             }
         }
     }
@@ -2558,6 +2593,7 @@ public class NiagaraAsset
                 LockedAxis = lockedAxis,
                 LockedAxisSpace = lockedAxisSpace,
                 VmSimulation = vmSim.HasVmPrograms ? vmSim : null,
+                IsGpuCompute = (ep?.IsGpuSim == true) || (ep?.DataSetLayout?.IsGpuSim == true),
                 Enabled = true
             });
         }

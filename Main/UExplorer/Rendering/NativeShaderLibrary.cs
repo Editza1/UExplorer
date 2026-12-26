@@ -186,7 +186,38 @@ public sealed class NativeShaderLibrary
         hashes = [];
         entries = [];
         codeBase = 0;
-        if (data.Length < 8 || version is not (1 or 2)) return false;
+        if (data.Length < 8) return false;
+
+        // UE 4.18 headerless v0: {u32 Count} followed by Count * {20B FSHAHash, u64 Offset, u32 Size, u32 UncompressedSize, u8 Frequency} (37 bytes/entry)
+        if (version is not (1 or 2))
+        {
+            var count0 = (int) version;
+            if (count0 <= 0) return false;
+            var tableEnd0 = 4L + (long) count0 * 37;
+            if (tableEnd0 > data.Length) return false;
+            var tmpHashes0 = new FSHAHash[count0];
+            var tmpEntries0 = new FShaderCodeEntry[count0];
+            long maxEnd0 = 0;
+            for (var i = 0; i < count0; i++)
+            {
+                var o = 4 + i * 37;
+                var off0 = BitConverter.ToUInt64(data, o + 20);
+                var sz0 = BitConverter.ToUInt32(data, o + 28);
+                var usz0 = BitConverter.ToUInt32(data, o + 32);
+                var freq0 = data[o + 36];
+                if (freq0 > 15 || sz0 == 0 || usz0 < sz0) return false;
+                var end0 = (long) off0 + sz0;
+                if (end0 > maxEnd0) maxEnd0 = end0;
+                if (tableEnd0 + end0 > data.Length) return false;
+                tmpHashes0[i] = new FSHAHash(data.AsSpan(o, 20).ToArray());
+                tmpEntries0[i] = MakeShaderCodeEntry(off0, sz0, usz0, freq0);
+            }
+            if (tableEnd0 + maxEnd0 != data.Length) return false;
+            hashes = tmpHashes0;
+            entries = tmpEntries0;
+            codeBase = (int) tableEnd0;
+            return true;
+        }
 
         var count = BitConverter.ToInt32(data, 4);
         if (count <= 0) return false;

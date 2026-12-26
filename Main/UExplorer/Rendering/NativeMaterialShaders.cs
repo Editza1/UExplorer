@@ -75,18 +75,25 @@ public readonly record struct NativeConstantBuffer(string Name, int Size, IReadO
 /// </summary>
 public sealed class NativeMaterialShaders
 {
-    public string Platform { get; private init; } = string.Empty;
-    public string Source { get; private init; } = string.Empty;
-    public IReadOnlyList<NativeShaderEntry> Shaders { get; private init; } = [];
+    public string Platform { get; internal init; } = string.Empty;
+    public string Source { get; internal init; } = string.Empty;
+    public IReadOnlyList<NativeShaderEntry> Shaders { get; internal init; } = [];
     public string? Problem { get; private init; }
     public string? Warning { get; private init; }
-    public string? UniformsReport { get; private init; }
-    public FUniformExpressionSet? UniformSet { get; private init; }
+    public string? UniformsReport { get; internal init; }
+    public FUniformExpressionSet? UniformSet { get; internal init; }
+    public LegacyMaterialShaderReader.LegacyUniformData? LegacyUniforms { get; internal init; }
 
     public static IReadOnlyList<NativeMaterialShaders> Resolve(UMaterialInterface material, IFileProvider provider)
     {
         if (material.LoadedMaterialResources is not { Count: > 0 } resources)
         {
+            if (provider.ReadShaderMaps && provider.Versions.Game < CUE4Parse.UE4.Versions.EGame.GAME_UE4_25 &&
+                material is UMaterial legacyRoot &&
+                LegacyMaterialShaderReader.TryResolve(legacyRoot, provider, out var legacySets))
+            {
+                return legacySets;
+            }
             var hint = provider.ReadShaderMaps
                 ? "This material has no inline shader maps in its package (it may inherit them from its parent, or the game strips them)."
                 : "Shader maps were not read: set ReadShaderMaps = true on the file provider before loading packages.";

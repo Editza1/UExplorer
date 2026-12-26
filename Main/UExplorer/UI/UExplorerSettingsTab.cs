@@ -222,15 +222,23 @@ public sealed class UExplorerSettingsTab(
         if (idx >= 0) _selectedVersionIdx = idx;
     }
 
+    private static string TrimAndStripQuotes(string raw)
+    {
+        var s = raw.Trim();
+        if (s.Length >= 2 && ((s[0] == '"' && s[^1] == '"') || (s[0] == '\'' && s[^1] == '\'')))
+            s = s[1..^1].Trim();
+        return s;
+    }
+
     public void ApplyToManifest(UexManifest m)
     {
         m.Name = _name.Trim();
-        m.GameDirectory = _gameDir.Trim();
-        m.MainAesKey = _mainKey.Trim();
-        m.MappingsPath = _mappingsPath.Trim();
+        m.GameDirectory = TrimAndStripQuotes(_gameDir);
+        m.MainAesKey = TrimAndStripQuotes(_mainKey);
+        m.MappingsPath = TrimAndStripQuotes(_mappingsPath);
         m.UseMappings = _useMappings;
         m.ReadShaderMaps = _readShaderMaps;
-        m.OutputDirectory = _outputDir.Trim();
+        m.OutputDirectory = TrimAndStripQuotes(_outputDir);
         m.EngineVersion = CommonVersions[Math.Clamp(_selectedVersionIdx, 0, CommonVersions.Length - 1)];
     }
 
@@ -524,6 +532,11 @@ public sealed class UExplorerSettingsTab(
             if (ImGui.Button(_pakingsLoading ? "Loading UExPakings..." : "Load Versions from UExPakings"))
                 StartFetchPakingsCatalog();
             ImGui.EndDisabled();
+            if (!_pakingsLoading && _status.Contains("failed", StringComparison.OrdinalIgnoreCase))
+            {
+                ImGui.SameLine();
+                ImGui.TextWrapped(_status);
+            }
         }
 
         ImGui.Separator();

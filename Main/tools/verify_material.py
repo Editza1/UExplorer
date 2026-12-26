@@ -174,9 +174,30 @@ def parse_asm(lines: List[str]):
 class DxbcVM:
     def __init__(self, mat: dict, input_sig: dict, insts: list, is_vs: bool = False):
         self.mat = mat
-        self.prim_stride = 44 if (mat and mat.get("_is_ue5")) else 36
         self.input_sig = input_sig
         self.insts = insts
+        self.prim_stride = 44 if (mat and mat.get("_is_ue5")) else 36
+        if self.prim_stride == 36:
+            # Prefer the exact GPUScene stride constant emitted in the shader before falling back to EngineVersion
+            for _op, _sat, _args, _raw in self.insts:
+                if _op in ("imul", "imad") and len(_args) >= 4:
+                    _toks = []
+                    for _a in _args[2:]:
+                        _a = _a.strip()
+                        if _a.startswith("l(") and _a.endswith(")"):
+                            _toks.extend(t.strip() for t in _a[2:-1].split(","))
+                    _hit = next((int(t) for t in _toks if t in ("37", "41", "44")), None)
+                    if _hit is not None:
+                        self.prim_stride = _hit
+                        break
+            if self.prim_stride == 36:
+                _eng = str(mat.get("EngineVersion", "")) if mat else ""
+                if "UE5_0" in _eng:
+                    self.prim_stride = 37
+                elif "UE5_1" in _eng or "UE5_2" in _eng:
+                    self.prim_stride = 41
+                elif any(v in _eng for v in ("UE5_3", "UE5_4", "UE5_5", "UE5_6", "UE5_7", "UE5_8", "UE5_9")):
+                    self.prim_stride = 44
         self.is_vs = is_vs
         if is_vs:
             self.mat_cb = f"cb{mat.get('VsMaterialCbSlot', 2)}"
@@ -466,8 +487,8 @@ class DxbcVM:
                 return _to_u32_vec([1.0, 1.0, 1.0, 1.0])
             if base.startswith("cb0[") and self.mat_cb != "cb0" and self.view_cb != "cb0" and "MD_DeferredDecal" in str(self.mat.get("MaterialDomain", "")):
                 slot = _eval_cb_slot(base[4:-1])
-                if slot == 0: return _to_u32_vec([0.0, 0.0, 2.0, 0.0])
-                if slot == 1: return _to_u32_vec([0.0, 2.0, 0.0, 0.0])
+                if slot == 0: return _to_u32_vec([0.0, 0.0, 2.0 / 1920.0, 0.0])
+                if slot == 1: return _to_u32_vec([0.0, 2.0 / 1080.0, 0.0, 0.0])
                 if slot == 2: return _to_u32_vec([0.0, 0.0, 0.0, 0.0])
                 if slot == 3: return _to_u32_vec([0.0, -1.0, -1.0, 1.0])
                 if slot == 4: return _to_u32_vec([1.0, 0.0, 0.0, 0.0])
@@ -880,7 +901,7 @@ class DxbcVM:
                     set_op_u(args[0], uvec)
                     ip += 1
                     continue
-                if "(uint" in raw or off_val == 26 or (self.prim_stride == 44 and off_val in (0, 27)):
+                if "(uint" in raw or (self.prim_stride in (37, 41, 44) and off_val in (0, 27)):
                     uvec = [0, 0, 0, 0]
                     if byte_off > 0 and byte_off < 4:
                         uvec = uvec[byte_off:] + uvec[:byte_off]
@@ -889,8 +910,8 @@ class DxbcVM:
                         while len(uvec) < 4: uvec.append(uvec[-1])
                     set_op_u(args[0], uvec)
                 else:
-                    if self.prim_stride == 44:
-                        # UE5 GPUScene FPrimitiveSceneData (SceneData.ush:374-487, stride=44)
+                    if self.prim_stride in (41, 44):
+                        # UE5 GPUScene FPrimitiveSceneData (SceneData.ush, stride=41/44)
                         if off_val in (2, 3, 4):
                             ax = off_val - 2
                             vec = [0.0, 0.0, 0.0, env["obj_pos"][ax]]
@@ -912,6 +933,20 @@ class DxbcVM:
                         elif off_val in (24, 26):
                             vec = [-100.0, -100.0, -100.0, 0.0]
                         elif off_val in (25, 27):
+                            vec = [100.0, 100.0, 100.0, 0.0]
+                        else:
+                            vec = [0.0, 0.0, 0.0, 0.0]
+                    elif self.prim_stride == 37:
+                        # UE 5.0 GPUScene FPrimitiveSceneData (stride=37): row 1 = PositionHigh, row 19 = PositionLow
+                        if off_val == 1:
+                            vec = [0.0, 0.0, 0.0, 0.0]
+                        elif off_val == 18:
+                            vec = [0.0, 0.0, 0.0, 100.0]
+                        elif off_val == 19:
+                            vec = env["obj_pos"] + [0.0]
+                        elif off_val == 25:
+                            vec = [-100.0, -100.0, -100.0, 0.0]
+                        elif off_val == 26:
                             vec = [100.0, 100.0, 100.0, 0.0]
                         else:
                             vec = [0.0, 0.0, 0.0, 0.0]
@@ -1156,7 +1191,7 @@ def make_test_envs(mat: dict, input_sig: dict = None):
                 elif sem == "TEXCOORD":
                     inputs[reg] = [u, v, 0.0, 0.0]
                 elif sem.upper() == "SV_POSITION":
-                    if 'MD_PostProcess' in str(mat.get('MaterialDomain', '')):
+                    if 'MD_PostProcess' in str(mat.get('MaterialDomain', '')) or is_decal_dom:
                         inputs[reg] = [math.floor(u * 1920) + 0.5, math.floor(v * 1080) + 0.5, 0.0, 1.0]
                     else:
                         inputs[reg] = [twpos[0], twpos[1], twpos[2], 1.0]
@@ -1218,6 +1253,7 @@ def make_test_envs(mat: dict, input_sig: dict = None):
                 229: [0.0, 0.0, 0.0, 1.0],
                 230: [RawU32(1), RawU32(1), RawU32(1), RawU32(1)],
                 232: [RawU32(0xFFFFFFFF), RawU32(0), RawU32(0), RawU32(0)],
+                358: [65504.0, 65504.0, 65504.0, 65504.0],
             },
             "obj_pos": opos,
             "obj_scale": oscale,
@@ -1946,7 +1982,16 @@ def eval_cpp_graph(graph: dict, mat: dict, env: dict, prop_key: str = "EmissiveC
         elif c in ("UMaterialExpressionObjectPositionWS", "UMaterialExpressionActorPositionWS"):
             res = list(env["obj_pos"]) + [0.0]; ch = 3
         elif c == "UMaterialExpressionObjectRadius":
-            res = [1.0, 1.0, 1.0, 1.0]; ch = 1
+            res = [100.0, 100.0, 100.0, 100.0]; ch = 1
+        elif c == "UMaterialExpressionViewProperty":
+            prop_id = int(n.get("prop", 0))
+            if prop_id in (0, 3):
+                res = [1920.0, 1080.0, 0.0, 0.0]; ch = 2
+            elif prop_id == 19:
+                v142 = env["view_cb"].get(142, [0.0, 0.0, 0.0, 0.0])
+                res = [float(v142[0])] * 4; ch = 1
+            else:
+                res = [1.0, 1.0, 0.0, 0.0]; ch = 1
         elif c == "UMaterialExpressionTime":
             res = [env["time"]]*4; ch = 1
         elif c == "UMaterialExpressionTwoSidedSign":
@@ -2177,40 +2222,119 @@ def eval_vs_wpo(mat: dict, env: dict) -> Optional[List[float]]:
     has_attr0 = any(sem == "ATTRIBUTE" and idx == 0 for sem, idx in vs_sig.values())
     if not has_attr0 or (vs_sig.get("v0", ("", -1))[0] == "SV_VertexID" and vs_sig.get("v1", ("", -1))[0] == "SV_InstanceID"):
         return None
-    vs_inputs = dict(env["inputs"])
+    vs_inputs = {}
     local_pos = [(env["wpos"][i] - env["obj_pos"][i]) / env["obj_scale"][i] for i in range(3)] + [1.0]
     has_ism_xform = all(any(sem == "ATTRIBUTE" and idx == k for sem, idx in vs_sig.values()) for k in (8, 9, 10))
-    if has_ism_xform:
-        # Build InstancedStaticMeshVF inputs from vs_sig instead of leaking PS signature registers
-        vs_inputs = {}
-        op = env["obj_pos"]
-        os_ = env["obj_scale"]
-        for reg, (sem, idx) in vs_sig.items():
-            if sem == "ATTRIBUTE" and idx == 0: vs_inputs[reg] = local_pos
-            elif sem == "ATTRIBUTE" and idx == 1: vs_inputs[reg] = [1.0, 0.0, 0.0, 0.0]
-            elif sem == "ATTRIBUTE" and idx == 2: vs_inputs[reg] = [0.0, 0.0, 1.0, 1.0]
-            elif sem == "ATTRIBUTE" and idx == 3: vs_inputs[reg] = list(env["vcol"])
-            elif sem == "ATTRIBUTE" and idx == 4: vs_inputs[reg] = [env["uv0"][0], env["uv0"][1], 0.0, 0.0]
-            elif sem == "ATTRIBUTE" and idx == 8: vs_inputs[reg] = [os_[0], 0.0, 0.0, op[0]]
-            elif sem == "ATTRIBUTE" and idx == 9: vs_inputs[reg] = [0.0, os_[1], 0.0, op[1]]
-            elif sem == "ATTRIBUTE" and idx == 10: vs_inputs[reg] = [0.0, 0.0, os_[2], op[2]]
-            elif sem == "ATTRIBUTE" and idx == 13: vs_inputs[reg] = [0.0, 1.0, 0.0, 0.0]
-            else: vs_inputs[reg] = [0.0, 0.0, 0.0, 0.0]
-    else:
+    op = env["obj_pos"]
+    os_ = env["obj_scale"]
+    for reg, (sem, idx) in vs_sig.items():
+        if sem == "ATTRIBUTE" and idx == 0: vs_inputs[reg] = local_pos
+        elif sem == "ATTRIBUTE" and idx == 1: vs_inputs[reg] = [1.0, 0.0, 0.0, 0.0]
+        elif sem == "ATTRIBUTE" and idx == 2: vs_inputs[reg] = [0.0, 0.0, 1.0, 1.0]
+        elif sem == "ATTRIBUTE" and idx == 3: vs_inputs[reg] = list(env["vcol"])
+        elif sem == "ATTRIBUTE" and idx == 4: vs_inputs[reg] = [env["uv0"][0], env["uv0"][1], 0.0, 0.0]
+        elif sem == "ATTRIBUTE" and idx == 5: vs_inputs[reg] = [env["uv0"][0] * 0.5, env["uv0"][1] * 0.5, 0.0, 0.0]
+        elif sem == "ATTRIBUTE" and idx == 6: vs_inputs[reg] = [env["uv0"][0] * 0.25, env["uv0"][1] * 0.25, 0.0, 0.0]
+        elif has_ism_xform and sem == "ATTRIBUTE" and idx == 8: vs_inputs[reg] = [os_[0], 0.0, 0.0, op[0]]
+        elif has_ism_xform and sem == "ATTRIBUTE" and idx == 9: vs_inputs[reg] = [0.0, os_[1], 0.0, op[1]]
+        elif has_ism_xform and sem == "ATTRIBUTE" and idx == 10: vs_inputs[reg] = [0.0, 0.0, os_[2], op[2]]
+        elif sem == "ATTRIBUTE" and idx == 13: vs_inputs[reg] = [RawU32(0), RawU32(0), RawU32(0), RawU32(0)]
+        elif sem == "ATTRIBUTE" and idx == 14: vs_inputs[reg] = list(local_pos)
+        elif sem in ("SV_InstanceID", "SV_VertexID"): vs_inputs[reg] = [RawU32(0), RawU32(0), RawU32(0), RawU32(0)]
+        else: vs_inputs[reg] = [0.0, 0.0, 0.0, 0.0]
+    if not has_ism_xform and "v0" not in vs_inputs:
         vs_inputs["v0"] = local_pos
-        vs_inputs["v1"] = [0.0, 0.0, 0.0, 0.0]
-        vs_inputs["v2"] = [0.0, 0.0, 0.0, 0.0]
     vs_env["inputs"] = vs_inputs
     vs_vcb = dict(env["view_cb"])
     vs_vcb[0] = [1, 0, 0, 0]
     vs_vcb[1] = [0, 1, 0, 0]
     vs_vcb[2] = [0, 0, 1, 0]
     vs_vcb[3] = [0, 0, 0, 1]
+    eng_v = str(mat.get("EngineVersion", "")) if mat else ""
+    dcl_s4 = re.findall(r"dcl_resource_structured\s+(t\d+)\s*,\s*4\b", vs_asm)
+    dcl_s16 = re.findall(r"dcl_resource_structured\s+(t\d+)\s*,\s*16\b", vs_asm)
+    if dcl_s4 and dcl_s16 and ("UE5_" in eng_v or "l(37)" in vs_asm or "l(41)" in vs_asm or "l(44)" in vs_asm):
+        op_v = env["obj_pos"]
+        os_v = env["obj_scale"]
+        # Identify PrimitiveSceneData vs InstanceSceneData slots dynamically across UE 5.0 / 5.1 / 5.7 layouts
+        prim_counts = {}
+        va_lines = vs_asm.splitlines()
+        for li_p, ln_p in enumerate(va_lines):
+            m_p = re.search(r"\b(i(?:mul|mad))\b[^\n]*\bl\((?:37|41|44)\)", ln_p)
+            if not m_p:
+                continue
+            parts_p = m_p.group(0).split(",")
+            dst_tok = (parts_p[1] if m_p.group(1) == "imul" else parts_p[0]).strip().split()[-1]
+            dst_b, dst_m = split_reg_swizzle(dst_tok)
+            refs = {f"{dst_b}.{lc}" for lc in (dst_m or "x")}
+            for ln_n in va_lines[li_p + 1 : li_p + 8]:
+                m_ld = re.search(r"ld_structured_indexable[^\n]*,\s*(r\d+\.[xyzw]+)\s*,\s*l\(\d+\)\s*,\s*(t\d+)\.", ln_n)
+                if m_ld and m_ld.group(1) in refs:
+                    tn = m_ld.group(2)
+                    prim_counts[tn] = prim_counts.get(tn, 0) + 1
+                    break
+        prim_reg = max(prim_counts, key=prim_counts.get) if prim_counts else dcl_s16[0]
+        inst_reg = next((r for r in dcl_s16 if r != prim_reg), dcl_s16[1] if len(dcl_s16) > 1 else dcl_s16[0])
+        id_reg = dcl_s4[0]
+        vs_sb = dict(vs_env.get("struct_buffers") or {})
+        vs_sb.setdefault(id_reg, {0: [RawU32(0), RawU32(0), RawU32(0), RawU32(0)]})
+        if "0xf8800000" in vs_asm:
+            # UE 5.1+ compressed FInstanceSceneData: identity rotation + quantized scale + translation
+            max_sc = max(abs(os_v[0]), abs(os_v[1]), abs(os_v[2]), 1e-4)
+            k_exp = math.ceil(math.log2(max_sc / 32767.0))
+            step = 2.0 ** k_exp
+            exp_bits = max(0, min(255, 127 + 15 + k_exp))
+            qs = [max(0, min(65535, 32768 + int(round(os_v[c] / step)))) for c in range(3)]
+            vs_sb.setdefault(inst_reg, {
+                0: [RawU32(0), RawU32(0), RawU32(0), RawU32(0)],
+                1: [RawU32(0x80008000), RawU32(0x80004000), RawU32((qs[1] << 16) | qs[0]), RawU32((exp_bits << 16) | qs[2])],
+                2: [op_v[0], op_v[1], op_v[2], 0.0],
+                3: [RawU32(0x80008000), RawU32(0x80004000), RawU32((qs[1] << 16) | qs[0]), RawU32((exp_bits << 16) | qs[2])],
+                4: [op_v[0], op_v[1], op_v[2], 0.0],
+            })
+        else:
+            vs_sb.setdefault(inst_reg, {
+                0: [RawU32(0), RawU32(0), RawU32(0), RawU32(0)],
+                1: [os_v[0], 0.0, 0.0, op_v[0]],
+                2: [0.0, os_v[1], 0.0, op_v[1]],
+                3: [0.0, 0.0, os_v[2], op_v[2]],
+                4: [os_v[0], 0.0, 0.0, op_v[0]],
+                5: [0.0, os_v[1], 0.0, op_v[1]],
+                6: [0.0, 0.0, os_v[2], op_v[2]],
+            })
+        vs_env["struct_buffers"] = vs_sb
+        soa_slots = {int(s) for s in re.findall(r"\b(?:iadd|ishl|imad)\b[^\n]*cb0\[(\d+)\]\.x", vs_asm) if int(s) >= 250}
+        if not soa_slots:
+            soa_slots = {272}
+        for s_idx in soa_slots:
+            vs_vcb[s_idx] = [RawU32(1), RawU32(0), RawU32(0), RawU32(0)]
+        if "2097152.000000" in vs_asm:
+            vs_vcb[60] = [0.0, 0.0, 0.0, 0.0]
+            vs_vcb[64] = [0.0, 0.0, 0.0, 0.0]
+            vs_vcb[125] = [0.0, 0.0, 0.0, 0.0]
+            if "UE5_0" in eng_v:
+                vs_vcb[72] = list(env["view_cb"][70])
+            elif "UE5_1" in eng_v or "UE5_2" in eng_v:
+                vs_vcb[76] = list(env["view_cb"][70])
+            elif "UE5_7" in eng_v or "UE5_8" in eng_v:
+                vs_vcb[128] = [0.0, 0.0, 0.0, 0.0]
     vs_env["view_cb"] = vs_vcb
-    out = DxbcVM(mat, vs_sig, vs_insts, is_vs=True).run(vs_env)
+    vs_vm = DxbcVM(mat, vs_sig, vs_insts, is_vs=True)
+    for m_pg in re.finditer(r"ushr\b[^\n]*\b(cb\d+)\[(\d+)\]\.x", vs_asm):
+        pg_cb, pg_idx = m_pg.group(1), int(m_pg.group(2))
+        if re.search(rf"and\b[^\n]*\b{pg_cb}\[{pg_idx}\]\.y", vs_asm) and re.search(rf"imad\b[^\n]*\b{pg_cb}\[{pg_idx}\]\.z", vs_asm):
+            rows = list(vs_vm.mpc_cbs.get(pg_cb, []))
+            while len(rows) <= pg_idx:
+                rows.append([RawU32(0), RawU32(0), RawU32(0), RawU32(0)])
+            rows[pg_idx] = [RawU32(0), RawU32(0), RawU32(1), RawU32(0)]
+            vs_vm.mpc_cbs[pg_cb] = rows
+    out = vs_vm.run(vs_env)
     sv = out.get(sv_reg, [0.0, 0.0, 0.0, 1.0])
     if sv[:3] == [0.0, 0.0, 0.0]:
         return None
+    if ("UE5_7" in eng_v or "UE5_8" in eng_v) and dcl_s4 and dcl_s16:
+        # UE 5.7/5.8 GPUScene VS uses zeroed Primitive.PositionHigh + ViewTileOffset in this fixture (no PreViewTranslation added)
+        return [sv[i] - env["wpos"][i] for i in range(3)]
     pre_view = env["view_cb"][70]
     twpos = [env["wpos"][i] + pre_view[i] for i in range(3)]
     return [sv[i] - twpos[i] for i in range(3)]

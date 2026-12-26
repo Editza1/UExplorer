@@ -148,10 +148,15 @@ public static class HostExports
             _fullTreeFlat = null;
             // exports stay on disk only; the plugin imports them in-process (no queue file / HTTP ping)
             UnrealBridgeExporter.QueueForBridge = false;
+            var warnings = new List<string>();
+            if (!string.IsNullOrWhiteSpace(_pakingsWarning)) warnings.Add(_pakingsWarning);
+            if (result.Warnings is { Count: > 0 }) warnings.AddRange(result.Warnings);
+            var combinedWarning = warnings.Count > 0 ? string.Join(" | ", warnings) : null;
             return new JsonObject
             {
                 ["ok"] = true, ["files"] = _provider.Files.Count, ["game"] = _game, ["elapsedMs"] = result.Elapsed.TotalMilliseconds,
-                ["gameRoot"] = DetectGameRoot(_provider), ["mappings"] = result.ResolvedMappingsPath
+                ["gameRoot"] = DetectGameRoot(_provider), ["mappings"] = result.ResolvedMappingsPath,
+                ["pakings"] = _pakingsLabel, ["pakingsWarning"] = combinedWarning
             };
         }
     }
@@ -160,7 +165,17 @@ public static class HostExports
     private static UexManifest? BuildManifest(JsonObject req, out string? error)
     {
         error = null;
-        string? S(string key) => req[key]?.GetValue<string>() is { Length: > 0 } v ? v : null;
+        _pakingsLabel = null;
+        _pakingsWarning = null;
+        string? Clean(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+            var s = raw.Trim();
+            if (s.Length >= 2 && ((s[0] == '"' && s[^1] == '"') || (s[0] == '\'' && s[^1] == '\'')))
+                s = s[1..^1].Trim();
+            return s.Length > 0 ? s : null;
+        }
+        string? S(string key) => Clean(req[key]?.GetValue<string>());
         UexManifest manifest;
         if (S("manifest") is { } legacy)
             manifest = UexManifest.LoadFromFile(legacy) ?? new UexManifest();
@@ -178,6 +193,19 @@ public static class HostExports
                 manifest.EngineVersion = game;
             }
             if (S("mainAesKey") is { } key) manifest.MainAesKey = key;
+            if (req["dynamicAesKeys"] is JsonArray dynArr)
+            {
+                foreach (var item in dynArr)
+                {
+                    var entry = Clean(item?.GetValue<string>());
+                    if (entry is null) continue;
+                    var colon = entry.IndexOf(':');
+                    if (colon > 0)
+                        manifest.DynamicKeys.Add(new DynamicAesEntry { Guid = entry[..colon].Trim(), Key = entry[(colon + 1)..].Trim() });
+                    else
+                        manifest.DynamicKeys.Add(new DynamicAesEntry { Guid = string.Empty, Key = entry });
+                }
+            }
             if (S("mappings") is { } map) manifest.MappingsPath = map;
         }
 
@@ -193,29 +221,36 @@ public static class HostExports
             {
                 var catalog = UExPakingsService.FetchCatalogAsync().GetAwaiter().GetResult();
                 var wanted = S("pakingsVersion");
-                var idx = -1;
-                if (wanted is not null)
-                    idx = catalog.Versions.ToList().FindIndex(v => v.DisplayLabel.Equals(wanted, StringComparison.OrdinalIgnoreCase) ||
-                                                              $"{v.Game} {v.Version}".Equals(wanted, StringComparison.OrdinalIgnoreCase));
+                var idx = wanted is not null ? UExPakingsService.TryFindVersionIndex(wanted, catalog.Versions) : -1;
                 if (idx < 0) idx = UExPakingsService.TryMatchVersionIndex(manifest.GameDirectory, catalog.Versions);
                 if (idx >= 0)
                 {
                     var entry = catalog.Versions[idx];
                     var aes = UExPakingsService.FetchAesAsync(entry.AesUrl).GetAwaiter().GetResult();
                     if (string.IsNullOrWhiteSpace(manifest.MainAesKey)) manifest.MainAesKey = aes.MainKey;
-                    manifest.DynamicKeys = aes.DynamicKeys;
+                    foreach (var dk in aes.DynamicKeys)
+                    {
+                        if (!manifest.DynamicKeys.Any(existing =>
+                                string.Equals(existing.Guid, dk.Guid, StringComparison.OrdinalIgnoreCase) &&
+                                string.Equals(existing.Key, dk.Key, StringComparison.OrdinalIgnoreCase)))
+                            manifest.DynamicKeys.Add(dk);
+                    }
                     if (string.IsNullOrWhiteSpace(manifest.MappingsPath) && entry.MappingUrl is { } mapUrl)
                         manifest.MappingsPath = mapUrl; // streamed by GameMountService
                     _pakingsLabel = entry.DisplayLabel;
                 }
                 else
                 {
-                    _pakingsLabel = "no UExPakings build matched the game directory";
+                    _pakingsWarning = wanted is not null
+                        ? $"UExPakings build '{wanted}' was not found and the game directory did not match a known version."
+                        : "No UExPakings build matched the game directory name — select Pakings Version in Project Settings > Plugins > UExplorer.";
+                    _pakingsLabel = _pakingsWarning;
                 }
             }
             catch (Exception e)
             {
-                _pakingsLabel = "UExPakings unavailable: " + e.Message;
+                _pakingsWarning = "UExPakings unavailable: " + e.Message;
+                _pakingsLabel = _pakingsWarning;
             }
         }
         manifest.UseMappings = !string.IsNullOrWhiteSpace(manifest.MappingsPath);
@@ -223,6 +258,7 @@ public static class HostExports
     }
 
     private static string? _pakingsLabel;
+    private static string? _pakingsWarning;
 
     private static string DetectGameRoot(IFileProvider provider)
     {

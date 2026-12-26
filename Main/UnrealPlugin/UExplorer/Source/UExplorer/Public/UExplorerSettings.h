@@ -32,11 +32,19 @@ public:
 	UPROPERTY(config, EditAnywhere, Category = "Keys & Mappings", meta = (EditCondition = "bUseUExPakings", GetOptions = "GetPakingsVersionOptions"))
 	FString PakingsVersion;
 
-	/** Main AES key override (0x...). Used when UExPakings is off or has no key. */
+	/** Status of the last UExPakings version fetch (or .NET 10 host error). */
+	UPROPERTY(VisibleAnywhere, Transient, Category = "Keys & Mappings", meta = (DisplayName = "UExPakings Status"))
+	FString UExPakingsStatus;
+
+	/** Manual main AES key (0x... or 64 hex chars). Always editable; used when UExPakings is off or overrides its main key. */
 	UPROPERTY(config, EditAnywhere, Category = "Keys & Mappings")
 	FString MainAesKey;
 
-	/** .usmap file or URL override. Empty = UExPakings mapping (if enabled). */
+	/** Additional manual dynamic AES keys. Each entry may be "0xKEY" (GUID auto-detected) or "GUID:0xKEY". */
+	UPROPERTY(config, EditAnywhere, Category = "Keys & Mappings")
+	TArray<FString> DynamicAesKeys;
+
+	/** Local .usmap file path or http(s) URL override. Always editable; empty = UExPakings mapping when enabled. */
 	UPROPERTY(config, EditAnywhere, Category = "Keys & Mappings")
 	FString MappingsOverride;
 
