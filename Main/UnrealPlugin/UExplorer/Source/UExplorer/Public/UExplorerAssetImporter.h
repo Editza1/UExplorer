@@ -48,6 +48,7 @@ public:
 	static bool DecodeAudioFileToPcm(const FString& AudioFilePath, const FString& Format, TArray<uint8>& OutPcmData, int32& OutSampleRate, int32& OutNumChannels);
 	static FString SanitizeAssetName(const FString& InName);
 	static FString PackagePathToDestFolder(const FString& RawPkgPath, const FString& FallbackFolder);
+	static void FocusAssetInContentBrowser(const FString& PackageName, const FString& AssetName);
 	static TSharedPtr<FJsonObject> LoadJsonObjectFromFile(const FString& FilePath);
 
 	/** Route every import into the content plugin <PluginName> (pak layout). PluginPakContentRoots: pak plugin name -> pak content root. */

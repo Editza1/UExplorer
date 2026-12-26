@@ -597,13 +597,13 @@ public static class NiagaraMotionBaker
             }
             else if (medSpd > 1f)
             {
-                // Incoherent tumbling across particles: use gentle speed along dominant median axis direction instead of inflated diagonal.
+                // Incoherent/oscillating axes: do NOT inflate tiny residual median noise up to full medSpd (prevents fake cartwheels).
                 var xs = meshOmegaDeg.Select(x => x.X).OrderBy(x => x).ToArray();
                 var ys = meshOmegaDeg.Select(x => x.Y).OrderBy(x => x).ToArray();
                 var zs = meshOmegaDeg.Select(x => x.Z).OrderBy(x => x).ToArray();
                 var medVec = new Vector3(xs[xs.Length / 2], ys[ys.Length / 2], zs[zs.Length / 2]);
-                if (medVec.LengthSquared() > 1e-3f)
-                    angVelDeg = Vector3.Normalize(medVec) * medSpd;
+                if (medVec.Length() > 5f)
+                    angVelDeg = medVec;
             }
         }
         var sprRotRateDeg = 0f;

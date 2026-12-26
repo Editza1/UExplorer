@@ -84,6 +84,11 @@
 #include "LandscapeLayerInfoObject.h"
 #include "WorldPartition/WorldPartitionConverter.h"
 #include "Components/StaticMeshComponent.h"
+#include "Components/SplineMeshComponent.h"
+#include "VT/RuntimeVirtualTexture.h"
+#include "VT/RuntimeVirtualTextureVolume.h"
+#include "Components/RuntimeVirtualTextureComponent.h"
+#include "Materials/MaterialExpressionRuntimeVirtualTextureSample.h"
 #include "Engine/Blueprint.h"
 #include "Engine/BlueprintGeneratedClass.h"
 #include "Engine/SimpleConstructionScript.h"
@@ -108,6 +113,9 @@
 #include "UObject/SavePackage.h"
 
 #include "HAL/IConsoleManager.h"
+#include "ContentBrowserModule.h"
+#include "IContentBrowserSingleton.h"
+#include "Containers/Ticker.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogUExplorerImporter, Log, All);
 
@@ -1545,7 +1553,7 @@ UMaterialInterface* FUExplorerAssetImporter::ImportMaterialFromJson(const FStrin
 			|| FParse::Param(FCommandLine::Get(), TEXT("UExplorerHlslLifter"));
 		const bool bTranslated = bUseHlslLifter
 			? FUExplorerShaderTranslator::TranslateMaterialShaderCustomHlsl(NewMat, PixelShaderAsm, MatObj, ImportedTextures)
-			: FUExplorerShaderTranslator::TranslateMaterialShader(NewMat, PixelShaderAsm, MatObj, ImportedTextures);
+			: FUExplorerShaderTranslator::TranslateMaterialShader(NewMat, PixelShaderAsm, MatObj, ImportedTextures, &ImportedAnyTextures);
 		if (bTranslated)
 		{
 			UMaterialEditingLibrary::RecompileMaterial(NewMat);
@@ -5215,6 +5223,99 @@ bool FUExplorerAssetImporter::ImportWorldFromJson(const FString& WorldJsonPath)
 				}
 			}
 		}
+		else if (Type == TEXT("SplineMesh"))
+		{
+			FString MeshJson;
+			if (AObj->TryGetStringField(TEXT("MeshJson"), MeshJson) && !MeshJson.IsEmpty())
+			{
+				if (UStaticMesh* SM = ImportStaticMeshFromJson(MeshJson))
+				{
+					if (AActor* SplineActor = EditorWorld->SpawnActor<AActor>(AActor::StaticClass(), SpawnTransform, SpawnParams))
+					{
+						SplineActor->SetActorLabel(Name);
+						USplineMeshComponent* SMC = NewObject<USplineMeshComponent>(SplineActor, TEXT("SplineMeshComponent"));
+						SMC->SetMobility(EComponentMobility::Static);
+						SplineActor->SetRootComponent(SMC);
+						SMC->SetStaticMesh(SM);
+						SMC->RegisterComponent();
+						SplineActor->SetActorTransform(SpawnTransform, false, nullptr, ETeleportType::TeleportPhysics);
+
+						const TSharedPtr<FJsonObject>* SpObj = nullptr;
+						if (AObj->TryGetObjectField(TEXT("SplineParams"), SpObj) && SpObj && SpObj->IsValid())
+						{
+							auto ReadVec3 = [&](const TCHAR* Key, const FVector& DefaultVal) -> FVector
+							{
+								const TArray<TSharedPtr<FJsonValue>>* A = nullptr;
+								if ((*SpObj)->TryGetArrayField(Key, A) && A && A->Num() >= 3)
+									return FVector((*A)[0]->AsNumber(), (*A)[1]->AsNumber(), (*A)[2]->AsNumber());
+								return DefaultVal;
+							};
+							auto ReadVec2 = [&](const TCHAR* Key, const FVector2D& DefaultVal) -> FVector2D
+							{
+								const TArray<TSharedPtr<FJsonValue>>* A = nullptr;
+								if ((*SpObj)->TryGetArrayField(Key, A) && A && A->Num() >= 2)
+									return FVector2D((*A)[0]->AsNumber(), (*A)[1]->AsNumber());
+								return DefaultVal;
+							};
+							const FVector StartPos = ReadVec3(TEXT("StartPos"), FVector::ZeroVector);
+							const FVector StartTan = ReadVec3(TEXT("StartTangent"), FVector(100, 0, 0));
+							const FVector EndPos = ReadVec3(TEXT("EndPos"), FVector(100, 0, 0));
+							const FVector EndTan = ReadVec3(TEXT("EndTangent"), FVector(100, 0, 0));
+							SMC->SetStartAndEnd(StartPos, StartTan, EndPos, EndTan, false);
+							SMC->SetStartScale(ReadVec2(TEXT("StartScale"), FVector2D(1.0, 1.0)), false);
+							SMC->SetEndScale(ReadVec2(TEXT("EndScale"), FVector2D(1.0, 1.0)), false);
+							double RollVal = 0.0;
+							if ((*SpObj)->TryGetNumberField(TEXT("StartRoll"), RollVal)) SMC->SetStartRoll(static_cast<float>(RollVal), false);
+							if ((*SpObj)->TryGetNumberField(TEXT("EndRoll"), RollVal)) SMC->SetEndRoll(static_cast<float>(RollVal), false);
+							SMC->SetStartOffset(ReadVec2(TEXT("StartOffset"), FVector2D::ZeroVector), false);
+							SMC->SetEndOffset(ReadVec2(TEXT("EndOffset"), FVector2D::ZeroVector), false);
+						}
+
+						FString FwdStr;
+						if (AObj->TryGetStringField(TEXT("ForwardAxis"), FwdStr))
+						{
+							if (FwdStr.Contains(TEXT("::Y")) || FwdStr.Equals(TEXT("Y"), ESearchCase::IgnoreCase))
+								SMC->SetForwardAxis(ESplineMeshAxis::Y, false);
+							else if (FwdStr.Contains(TEXT("::Z")) || FwdStr.Equals(TEXT("Z"), ESearchCase::IgnoreCase))
+								SMC->SetForwardAxis(ESplineMeshAxis::Z, false);
+							else
+								SMC->SetForwardAxis(ESplineMeshAxis::X, false);
+						}
+
+						const TArray<TSharedPtr<FJsonValue>>* UpArr = nullptr;
+						if (AObj->TryGetArrayField(TEXT("SplineUpDir"), UpArr) && UpArr && UpArr->Num() >= 3)
+						{
+							SMC->SetSplineUpDir(FVector((*UpArr)[0]->AsNumber(), (*UpArr)[1]->AsNumber(), (*UpArr)[2]->AsNumber()), false);
+						}
+
+						double BoundVal = 0.0;
+						if (AObj->TryGetNumberField(TEXT("SplineBoundaryMin"), BoundVal))
+							SMC->SetBoundaryMin(static_cast<float>(BoundVal), false);
+						if (AObj->TryGetNumberField(TEXT("SplineBoundaryMax"), BoundVal))
+							SMC->SetBoundaryMax(static_cast<float>(BoundVal), false);
+						bool bSmooth = false;
+						if (AObj->TryGetBoolField(TEXT("bSmoothInterpRollScale"), bSmooth))
+							SMC->bSmoothInterpRollScale = bSmooth;
+
+						const TArray<TSharedPtr<FJsonValue>>* OverrideMats = nullptr;
+						if (AObj->TryGetArrayField(TEXT("Materials"), OverrideMats) && OverrideMats)
+						{
+							for (int32 MatIdx = 0; MatIdx < OverrideMats->Num(); ++MatIdx)
+							{
+								FString OverrideMatJson;
+								if ((*OverrideMats)[MatIdx].IsValid() && (*OverrideMats)[MatIdx]->TryGetString(OverrideMatJson) && !OverrideMatJson.IsEmpty())
+								{
+									if (UMaterialInterface* Mat = ImportMaterialFromJson(OverrideMatJson))
+										SMC->SetMaterial(ResolveStaticMeshSlotIndex(SM, MatIdx), Mat);
+								}
+							}
+						}
+						SMC->UpdateMesh();
+						ApplyWorldPartitionMeta(SplineActor, AObj);
+					}
+				}
+			}
+		}
 		else if (Type == TEXT("Niagara"))
 		{
 			FString NiagaraJson;
@@ -5340,8 +5441,90 @@ bool FUExplorerAssetImporter::ImportWorldFromJson(const FString& WorldJsonPath)
 		}
 	}
 
-	// Import Landscapes ("LND1" heightmap + weightmaps + layer info assets + material)
+	// Import Landscapes ("LND1" heightmap + weightmaps + layer info assets + material + shared RVT assets & volumes)
 	int32 ImportedLandscapeCount = 0;
+	TMap<FString, URuntimeVirtualTexture*> SharedRvtsByName;
+	TMap<FString, FBox> RvtBoundsByName;
+	TSet<UMaterialInterface*> PatchedRvtMaterials;
+
+	auto ParseRvtMatType = [](const FString& MtStr) -> ERuntimeVirtualTextureMaterialType
+	{
+		if (MtStr.Contains(TEXT("WorldHeight"), ESearchCase::IgnoreCase)) return ERuntimeVirtualTextureMaterialType::WorldHeight;
+		if (MtStr.Contains(TEXT("Mask4"), ESearchCase::IgnoreCase)) return ERuntimeVirtualTextureMaterialType::Mask4;
+		if (MtStr.Contains(TEXT("Displacement"), ESearchCase::IgnoreCase)) return ERuntimeVirtualTextureMaterialType::Displacement;
+		if (MtStr.Contains(TEXT("BaseColor_Normal_Specular_Mask_YCoCg"), ESearchCase::IgnoreCase)) return ERuntimeVirtualTextureMaterialType::BaseColor_Normal_Specular_Mask_YCoCg;
+		if (MtStr.Contains(TEXT("BaseColor_Normal_Specular_YCoCg"), ESearchCase::IgnoreCase)) return ERuntimeVirtualTextureMaterialType::BaseColor_Normal_Specular_YCoCg;
+		if (MtStr.Contains(TEXT("BaseColor_Normal_Roughness"), ESearchCase::IgnoreCase)) return ERuntimeVirtualTextureMaterialType::BaseColor_Normal_Roughness;
+		if (MtStr.Contains(TEXT("BaseColor_Normal_Specular"), ESearchCase::IgnoreCase)) return ERuntimeVirtualTextureMaterialType::BaseColor_Normal_Specular;
+		return ERuntimeVirtualTextureMaterialType::BaseColor;
+	};
+
+	auto GetOrCreateSharedRvt = [&](const TSharedPtr<FJsonObject>& RvtObj) -> URuntimeVirtualTexture*
+	{
+		FString RawRvtName;
+		if (!RvtObj.IsValid() || !RvtObj->TryGetStringField(TEXT("Name"), RawRvtName) || RawRvtName.IsEmpty())
+			return nullptr;
+		const FString SafeRvtName = SanitizeAssetName(RawRvtName);
+		if (URuntimeVirtualTexture** Found = SharedRvtsByName.Find(SafeRvtName))
+			return *Found;
+
+		FString RvtPkgPath;
+		RvtObj->TryGetStringField(TEXT("PackagePath"), RvtPkgPath);
+		const FString RvtFolder = PackagePathToDestFolder(RvtPkgPath, MapDestFolder + TEXT("/VirtualTextures"));
+		const FString FullPkg = FString::Printf(TEXT("%s/%s"), *RvtFolder, *SafeRvtName);
+		const FString FullObj = FString::Printf(TEXT("%s.%s"), *FullPkg, *SafeRvtName);
+		URuntimeVirtualTexture* Rvt = LoadObject<URuntimeVirtualTexture>(nullptr, *FullObj);
+		bool bCreated = false;
+		if (!Rvt)
+		{
+			if (UPackage* Pkg = CreatePackage(*FullPkg))
+			{
+				Rvt = NewObject<URuntimeVirtualTexture>(Pkg, FName(*SafeRvtName), RF_Public | RF_Standalone | RF_Transactional);
+				bCreated = (Rvt != nullptr);
+			}
+		}
+		if (Rvt)
+		{
+			FString MtStr;
+			RvtObj->TryGetStringField(TEXT("MaterialType"), MtStr);
+			const uint8 MtVal = static_cast<uint8>(ParseRvtMatType(MtStr));
+			if (FProperty* MtProp = FindFProperty<FProperty>(URuntimeVirtualTexture::StaticClass(), TEXT("MaterialType")))
+				*MtProp->ContainerPtrToValuePtr<uint8>(Rvt) = MtVal;
+			double Num = 0.0;
+			if (RvtObj->TryGetNumberField(TEXT("TileCount"), Num))
+				if (FIntProperty* P = FindFProperty<FIntProperty>(URuntimeVirtualTexture::StaticClass(), TEXT("TileCount")))
+					P->SetPropertyValue_InContainer(Rvt, FMath::Clamp(static_cast<int32>(Num), 0, 12));
+			if (RvtObj->TryGetNumberField(TEXT("TileSize"), Num))
+				if (FIntProperty* P = FindFProperty<FIntProperty>(URuntimeVirtualTexture::StaticClass(), TEXT("TileSize")))
+					P->SetPropertyValue_InContainer(Rvt, FMath::Clamp(static_cast<int32>(Num), 0, 4));
+			if (RvtObj->TryGetNumberField(TEXT("TileBorderSize"), Num))
+				if (FIntProperty* P = FindFProperty<FIntProperty>(URuntimeVirtualTexture::StaticClass(), TEXT("TileBorderSize")))
+					P->SetPropertyValue_InContainer(Rvt, FMath::Clamp(static_cast<int32>(Num), 0, 4));
+			bool bFlag = false;
+			if (RvtObj->TryGetBoolField(TEXT("bCompressTextures"), bFlag))
+				if (FBoolProperty* P = FindFProperty<FBoolProperty>(URuntimeVirtualTexture::StaticClass(), TEXT("bCompressTextures")))
+					P->SetPropertyValue_InContainer(Rvt, bFlag);
+			if (RvtObj->TryGetBoolField(TEXT("bClearTextures"), bFlag))
+				if (FBoolProperty* P = FindFProperty<FBoolProperty>(URuntimeVirtualTexture::StaticClass(), TEXT("bClearTextures")))
+					P->SetPropertyValue_InContainer(Rvt, bFlag);
+			if (RvtObj->TryGetBoolField(TEXT("bSinglePhysicalSpace"), bFlag))
+				if (FBoolProperty* P = FindFProperty<FBoolProperty>(URuntimeVirtualTexture::StaticClass(), TEXT("bSinglePhysicalSpace")))
+					P->SetPropertyValue_InContainer(Rvt, bFlag);
+			if (RvtObj->TryGetBoolField(TEXT("bAdaptive"), bFlag))
+				if (FBoolProperty* P = FindFProperty<FBoolProperty>(URuntimeVirtualTexture::StaticClass(), TEXT("bAdaptive")))
+					P->SetPropertyValue_InContainer(Rvt, bFlag);
+			Rvt->PostEditChange();
+			Rvt->MarkPackageDirty();
+			if (bCreated)
+			{
+				FAssetRegistryModule::AssetCreated(Rvt);
+				UEditorLoadingAndSavingUtils::SavePackages({ Rvt->GetOutermost() }, false);
+			}
+			SharedRvtsByName.Add(SafeRvtName, Rvt);
+		}
+		return Rvt;
+	};
+
 	const TArray<TSharedPtr<FJsonValue>>* LandscapesArr = nullptr;
 	if (WObj->TryGetArrayField(TEXT("Landscapes"), LandscapesArr) && LandscapesArr)
 	{
@@ -5408,6 +5591,9 @@ bool FUExplorerAssetImporter::ImportWorldFromJson(const FString& WorldJsonPath)
 			HeightData.SetNumUninitialized(static_cast<int32>(SampleCount));
 			FMemory::Memcpy(HeightData.GetData(), Ptr + Cursor, static_cast<size_t>(SampleCount * 2));
 			Cursor += static_cast<int32>(SampleCount * 2);
+
+			uint16 MinH = 65535, MaxH = 0;
+			for (uint16 H : HeightData) { MinH = FMath::Min(MinH, H); MaxH = FMath::Max(MaxH, H); }
 
 			FString LandName = SanitizeAssetName(LObj->GetStringField(TEXT("Name")));
 			if (LandName.IsEmpty()) LandName = TEXT("ImportedLandscape");
@@ -5499,9 +5685,96 @@ bool FUExplorerAssetImporter::ImportWorldFromJson(const FString& WorldJsonPath)
 			{
 				LandInfo->UpdateLayerInfoMap(Landscape);
 			}
+
+			const FBox LandWorldBox(
+				Loc + FVector(MinX * Scale.X, MinY * Scale.Y, (static_cast<double>(MinH) - 32768.0) * (1.0 / 128.0) * Scale.Z),
+				Loc + FVector(MaxX * Scale.X, MaxY * Scale.Y, (static_cast<double>(MaxH) - 32768.0) * (1.0 / 128.0) * Scale.Z));
+			const TArray<TSharedPtr<FJsonValue>>* RvtArr = nullptr;
+			if (LObj->TryGetArrayField(TEXT("RuntimeVirtualTextures"), RvtArr) && RvtArr)
+			{
+				for (const TSharedPtr<FJsonValue>& RVal : *RvtArr)
+				{
+					const TSharedPtr<FJsonObject> RObj = RVal.IsValid() ? RVal->AsObject() : nullptr;
+					if (URuntimeVirtualTexture* Rvt = GetOrCreateSharedRvt(RObj))
+					{
+						Landscape->RuntimeVirtualTextures.AddUnique(Rvt);
+						const FString Key = Rvt->GetName();
+						if (FBox* ExistingBox = RvtBoundsByName.Find(Key))
+							*ExistingBox += LandWorldBox;
+						else
+							RvtBoundsByName.Add(Key, LandWorldBox);
+					}
+				}
+				if (Landscape->RuntimeVirtualTextures.Num() > 0)
+				{
+					Landscape->VirtualTextureRenderPassType = ERuntimeVirtualTextureMainPassType::Always;
+				}
+			}
+
+			if (Landscape->LandscapeMaterial && Landscape->RuntimeVirtualTextures.Num() > 0 && !PatchedRvtMaterials.Contains(Landscape->LandscapeMaterial))
+			{
+				PatchedRvtMaterials.Add(Landscape->LandscapeMaterial);
+				if (UMaterial* BaseMat = Landscape->LandscapeMaterial->GetMaterial())
+				{
+					bool bRebindChanged = false;
+					for (UMaterialExpression* Expr : BaseMat->GetExpressions())
+					{
+						if (UMaterialExpressionRuntimeVirtualTextureSample* RvtSample = Cast<UMaterialExpressionRuntimeVirtualTextureSample>(Expr))
+						{
+							if (!RvtSample->VirtualTexture || RvtSample->VirtualTexture->GetName().StartsWith(TEXT("DefaultRVT")))
+							{
+								const bool bWantHeight = (RvtSample->MaterialType == ERuntimeVirtualTextureMaterialType::WorldHeight ||
+								                          RvtSample->MaterialType == ERuntimeVirtualTextureMaterialType::BaseColor);
+								for (URuntimeVirtualTexture* Cand : Landscape->RuntimeVirtualTextures)
+								{
+									if (!Cand) continue;
+									if (Cand->GetMaterialType() == RvtSample->MaterialType ||
+									    (bWantHeight && Cand->GetMaterialType() == ERuntimeVirtualTextureMaterialType::WorldHeight) ||
+									    (!bWantHeight && Cand->GetMaterialType() != ERuntimeVirtualTextureMaterialType::WorldHeight))
+									{
+										RvtSample->VirtualTexture = Cand;
+										bRebindChanged = true;
+										break;
+									}
+								}
+							}
+						}
+					}
+					if (bRebindChanged)
+					{
+						BaseMat->PostEditChange();
+						BaseMat->MarkPackageDirty();
+					}
+				}
+			}
+
 			Landscape->RecreateComponentsState();
 			++ImportedLandscapeCount;
-			UE_LOG(LogUExplorerImporter, Display, TEXT("Imported Landscape '%s' (%dx%d, %d layers)"), *LandName, Width, Height, LayerCount);
+			UE_LOG(LogUExplorerImporter, Display, TEXT("Imported Landscape '%s' (%dx%d, %d layers, %d RVTs)"), *LandName, Width, Height, LayerCount, Landscape->RuntimeVirtualTextures.Num());
+		}
+
+		for (const auto& Pair : SharedRvtsByName)
+		{
+			URuntimeVirtualTexture* Rvt = Pair.Value;
+			if (!Rvt) continue;
+			const FBox* Bounds = RvtBoundsByName.Find(Pair.Key);
+			if (!Bounds || !Bounds->IsValid) continue;
+			FVector BMin = Bounds->Min;
+			FVector BMax = Bounds->Max;
+			BMin.Z -= 5000.0;
+			BMax.Z += 5000.0;
+			const FVector BSize = (BMax - BMin).ComponentMax(FVector(1000.0, 1000.0, 10000.0));
+			FActorSpawnParameters VSpawn;
+			VSpawn.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+			if (ARuntimeVirtualTextureVolume* Vol = EditorWorld->SpawnActor<ARuntimeVirtualTextureVolume>(ARuntimeVirtualTextureVolume::StaticClass(), FTransform(FRotator::ZeroRotator, BMin, BSize), VSpawn))
+			{
+				Vol->SetActorLabel(TEXT("RVTVolume_") + Pair.Key);
+				if (Vol->VirtualTextureComponent)
+				{
+					Vol->VirtualTextureComponent->SetVirtualTexture(Rvt);
+				}
+				UE_LOG(LogUExplorerImporter, Display, TEXT("Spawned RVT Volume '%s' min=%s size=%s"), *Pair.Key, *BMin.ToString(), *BSize.ToString());
+			}
 		}
 	}
 
@@ -5531,7 +5804,28 @@ bool FUExplorerAssetImporter::ImportWorldFromJson(const FString& WorldJsonPath)
 	}
 
 	UE_LOG(LogUExplorerImporter, Display, TEXT("Saved imported world to new map '%s' (%d actors, %d landscapes, WP=%d)"), *MapAssetPath, Actors->Num(), ImportedLandscapeCount, bConvertedWp ? 1 : 0);
+	FocusAssetInContentBrowser(MapAssetPath, SafeWorldName);
 	return true;
+}
+
+void FUExplorerAssetImporter::FocusAssetInContentBrowser(const FString& PackageName, const FString& AssetName)
+{
+	if (PackageName.IsEmpty() || AssetName.IsEmpty()) return;
+	const FString CleanPkg = PackageName.Contains(TEXT(".")) ? PackageName.Left(PackageName.Find(TEXT("."))) : PackageName;
+	const FString SoftPathStr = FString::Printf(TEXT("%s.%s"), *CleanPkg, *AssetName);
+	FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda([SoftPathStr](float)
+	{
+		if (!FModuleManager::Get().IsModuleLoaded(TEXT("ContentBrowser")))
+			return false;
+		IAssetRegistry& Registry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry")).Get();
+		const FAssetData Data = Registry.GetAssetByObjectPath(FSoftObjectPath(SoftPathStr));
+		if (Data.IsValid())
+		{
+			FContentBrowserModule& CB = FModuleManager::LoadModuleChecked<FContentBrowserModule>(TEXT("ContentBrowser"));
+			CB.Get().SyncBrowserToAssets({ Data }, /*bAllowLockedBrowsers=*/false, /*bFocusContentBrowser=*/true);
+		}
+		return false;
+	}), 0.05f);
 }
 
 namespace

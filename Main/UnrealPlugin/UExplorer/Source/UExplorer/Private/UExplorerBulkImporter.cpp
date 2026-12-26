@@ -5,11 +5,14 @@
 #include "UExplorerDotNetHost.h"
 #include "UExplorerSettings.h"
 
+#include "AssetRegistry/AssetRegistryModule.h"
 #include "Async/Async.h"
+#include "ContentBrowserModule.h"
 #include "Dom/JsonObject.h"
 #include "FileHelpers.h"
 #include "Framework/Notifications/NotificationManager.h"
 #include "HAL/FileManager.h"
+#include "IContentBrowserSingleton.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
 #include "UObject/UObjectGlobals.h"
@@ -40,17 +43,27 @@ void FUExplorerBulkImporter::Start()
 {
 	OverridePrefixes.Reset();
 	bIgnoreJournal = false;
-	StartFolder(FString(), false);
+	StartFolders({}, false);
 }
 
 void FUExplorerBulkImporter::StartFolder(const FString& PakFolderPrefix, bool bForceReimport)
 {
+	TArray<FString> Prefixes;
+	if (!PakFolderPrefix.IsEmpty())
+	{
+		Prefixes.Add(PakFolderPrefix);
+	}
+	StartFolders(Prefixes, bForceReimport);
+}
+
+void FUExplorerBulkImporter::StartFolders(const TArray<FString>& PakFolderPrefixes, bool bForceReimport)
+{
 	if (bRunning) return;
 	if (!FUExplorerPakSession::IsMounted())
 	{
-		FUExplorerPakSession::MountAsync([this, PakFolderPrefix, bForceReimport](TSharedPtr<FJsonObject> Res)
+		FUExplorerPakSession::MountAsync([this, PakFolderPrefixes, bForceReimport](TSharedPtr<FJsonObject> Res)
 		{
-			if (Res.IsValid() && Res->GetBoolField(TEXT("ok"))) StartFolder(PakFolderPrefix, bForceReimport);
+			if (Res.IsValid() && Res->GetBoolField(TEXT("ok"))) StartFolders(PakFolderPrefixes, bForceReimport);
 		});
 		return;
 	}
@@ -60,11 +73,10 @@ void FUExplorerBulkImporter::StartFolder(const FString& PakFolderPrefix, bool bF
 		return;
 	}
 
-	OverridePrefixes.Reset();
-	if (!PakFolderPrefix.IsEmpty())
-	{
-		OverridePrefixes.Add(PakFolderPrefix);
-	}
+	OverridePrefixes = PakFolderPrefixes;
+	bExplicitItemsMode = false;
+	ImportedWorldPackages.Reset();
+	LastImportedPackagePath.Reset();
 	bIgnoreJournal = bForceReimport;
 
 	bRunning = true;
@@ -83,9 +95,11 @@ void FUExplorerBulkImporter::StartFolder(const FString& PakFolderPrefix, bool bF
 		Journal.Reset();
 	}
 
-	const FString Title = PakFolderPrefix.IsEmpty()
+	const FString Title = PakFolderPrefixes.Num() == 0
 		? TEXT("UExplorer: importing paks...")
-		: FString::Printf(TEXT("UExplorer: exporting folder %s..."), *PakFolderPrefix);
+		: (PakFolderPrefixes.Num() == 1
+			? FString::Printf(TEXT("UExplorer: exporting folder %s..."), *PakFolderPrefixes[0])
+			: FString::Printf(TEXT("UExplorer: exporting %d folders..."), PakFolderPrefixes.Num()));
 	FNotificationInfo Info(FText::FromString(Title));
 	Info.bFireAndForget = false;
 	Info.bUseThrobber = true;
@@ -94,8 +108,75 @@ void FUExplorerBulkImporter::StartFolder(const FString& PakFolderPrefix, bool bF
 	if (Notification.IsValid()) Notification->SetCompletionState(SNotificationItem::CS_Pending);
 
 	TickHandle = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateRaw(this, &FUExplorerBulkImporter::Tick), 0.0f);
-	UE_LOG(LogUExplorerBulk, Display, TEXT("Bulk import into /%s/ started (prefix='%s', journal=%d)"),
-		*FUExplorerAssetImporter::OutputPluginName, *PakFolderPrefix, Journal.Num());
+	UE_LOG(LogUExplorerBulk, Display, TEXT("Bulk import into /%s/ started (prefixes=%d, journal=%d)"),
+		*FUExplorerAssetImporter::OutputPluginName, PakFolderPrefixes.Num(), Journal.Num());
+}
+
+void FUExplorerBulkImporter::StartItems(const TArray<FUExplorerBulkItem>& Items, bool bForceReimport)
+{
+	if (bRunning || Items.Num() == 0) return;
+	if (!FUExplorerPakSession::IsMounted())
+	{
+		FUExplorerPakSession::MountAsync([this, Items, bForceReimport](TSharedPtr<FJsonObject> Res)
+		{
+			if (Res.IsValid() && Res->GetBoolField(TEXT("ok"))) StartItems(Items, bForceReimport);
+		});
+		return;
+	}
+	if (FUExplorerAssetImporter::OutputPluginName.IsEmpty())
+	{
+		UE_LOG(LogUExplorerBulk, Error, TEXT("No output plugin set (mount failed?)"));
+		return;
+	}
+
+	OverridePrefixes.Reset();
+	bExplicitItemsMode = true;
+	ImportedWorldPackages.Reset();
+	LastImportedPackagePath.Reset();
+	bIgnoreJournal = bForceReimport;
+
+	bRunning = true;
+	bPaused = false;
+	bExportInFlight = bPageInFlight = false;
+	NextOffset = Done = Imported = Skipped = Failed = SinceSave = 0;
+	Queue.Reset();
+	StartTime = FPlatformTime::Seconds();
+	JournalPath = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("UExplorer"), FString::Printf(TEXT("ImportJournal_%s.txt"), *FUExplorerAssetImporter::OutputPluginName));
+	if (!bIgnoreJournal)
+	{
+		LoadJournal();
+	}
+	else
+	{
+		Journal.Reset();
+	}
+
+	TSet<FString> SeenPaths;
+	for (const FUExplorerBulkItem& It : Items)
+	{
+		if (It.Path.IsEmpty() || SeenPaths.Contains(It.Path)) continue;
+		SeenPaths.Add(It.Path);
+		if (!bIgnoreJournal && Journal.Contains(It.Path)) { ++Done; ++Skipped; continue; }
+		Queue.Add(It);
+	}
+	Total = Done + Queue.Num();
+	if (Queue.Num() == 0)
+	{
+		Stop(TEXT("nothing to import"));
+		return;
+	}
+
+	const FString Title = FString::Printf(TEXT("UExplorer: bulk importing %d selected assets..."), Total);
+	FNotificationInfo Info(FText::FromString(Title));
+	Info.bFireAndForget = false;
+	Info.bUseThrobber = true;
+	Info.ExpireDuration = 0.0f;
+	Notification = FSlateNotificationManager::Get().AddNotification(Info);
+	if (Notification.IsValid()) Notification->SetCompletionState(SNotificationItem::CS_Pending);
+
+	TickHandle = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateRaw(this, &FUExplorerBulkImporter::Tick), 0.0f);
+	UE_LOG(LogUExplorerBulk, Display, TEXT("Bulk import selected into /%s/ started (%d items, force=%d)"),
+		*FUExplorerAssetImporter::OutputPluginName, Queue.Num(), bForceReimport ? 1 : 0);
 }
 
 void FUExplorerBulkImporter::TogglePause()
@@ -222,7 +303,22 @@ void FUExplorerBulkImporter::FinishCurrent(const TSharedPtr<FJsonObject>& Res)
 	}
 	const bool bOk = FUExplorerAssetImporter::ImportManifestFile(Res->GetStringField(TEXT("manifest")));
 	AppendJournal(bOk ? TEXT("ok") : TEXT("failed"), Current.Path, bOk ? Current.Kind : TEXT("import failed (see log)"));
-	if (bOk) ++Imported; else ++Failed;
+	if (bOk)
+	{
+		++Imported;
+		const FString DestFolder = FUExplorerAssetImporter::PackagePathToDestFolder(Current.Path, TEXT("/Game/UExplorer"));
+		const FString SafeName = FUExplorerAssetImporter::SanitizeAssetName(Current.Name);
+		const FString ObjPath = FString::Printf(TEXT("%s/%s.%s"), *DestFolder, *SafeName, *SafeName);
+		LastImportedPackagePath = ObjPath;
+		if (Current.Kind.Equals(TEXT("World"), ESearchCase::IgnoreCase))
+		{
+			ImportedWorldPackages.Add(ObjPath);
+		}
+	}
+	else
+	{
+		++Failed;
+	}
 
 	if (++SinceSave >= 25)
 	{
@@ -246,6 +342,7 @@ bool FUExplorerBulkImporter::Tick(float)
 	if (!bPaused && !bExportInFlight)
 	{
 		if (Queue.Num() > 0) BeginNext();
+		else if (bExplicitItemsMode) { Stop(TEXT("finished")); return false; }
 		else if (!bPageInFlight)
 		{
 			if (Total > 0 && NextOffset >= Total) { Stop(TEXT("finished")); return false; }
@@ -271,6 +368,18 @@ void FUExplorerBulkImporter::Stop(const FString& Reason)
 	UEditorLoadingAndSavingUtils::SaveDirtyPackages(true, true);
 	if (TickHandle.IsValid()) { FTSTicker::GetCoreTicker().RemoveTicker(TickHandle); TickHandle.Reset(); }
 	UE_LOG(LogUExplorerBulk, Display, TEXT("Bulk import %s: %d imported, %d skipped, %d failed of %d"), *Reason, Imported, Skipped, Failed, Total);
+	if (Imported > 0 && Reason != TEXT("cancelled"))
+	{
+		const FString FocusTarget = ImportedWorldPackages.Num() > 0 ? ImportedWorldPackages.Last() : LastImportedPackagePath;
+		if (!FocusTarget.IsEmpty())
+		{
+			FString PkgPath, AssetName;
+			if (FocusTarget.Split(TEXT("."), &PkgPath, &AssetName))
+			{
+				FUExplorerAssetImporter::FocusAssetInContentBrowser(PkgPath, AssetName);
+			}
+		}
+	}
 	if (Notification.IsValid())
 	{
 		UpdateNotification();

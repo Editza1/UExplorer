@@ -5,6 +5,7 @@
 
 class UMaterial;
 class UMaterialFunction;
+class UTexture;
 class UTexture2D;
 
 /**
@@ -24,7 +25,8 @@ public:
 		UMaterial* TargetMaterial,
 		const FString& PixelShaderAsm,
 		const TSharedPtr<FJsonObject>& MatObj,
-		const TMap<FString, UTexture2D*>& ImportedTextures);
+		const TMap<FString, UTexture2D*>& ImportedTextures,
+		const TMap<FString, UTexture*>* ImportedAnyTextures = nullptr);
 
 	/**
 	 * Side-by-side experimental backend: lifts cooked DXBC PS (+ VS WPO) instructions verbatim into a

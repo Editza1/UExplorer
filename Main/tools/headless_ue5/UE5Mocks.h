@@ -548,6 +548,12 @@ public:
         else SamplerType = SAMPLERTYPE_Color;
     }
 };
+class UMaterialExpressionTextureSampleParameterVolume : public UMaterialExpressionTextureSampleParameter2D {
+public:
+    FString FallbackTexName;
+    static UObject* StaticClass() { static UMaterialExpressionTextureSampleParameterVolume P; return &P; }
+    const wchar_t* GetClassName() const override { return L"UMaterialExpressionTextureSampleParameterVolume"; }
+};
 
 enum class ERuntimeVirtualTextureMaterialType : uint8 {
     BaseColor = 0,
@@ -782,6 +788,7 @@ inline UClass* StaticLoadClass(UClass*, UObject*, const wchar_t* Path) {
     if (Path && std::wcsstr(Path, L"MaterialExpressionParticleMacroUV")) return UMaterialExpressionParticleMacroUV::StaticClass();
     if (Path && std::wcsstr(Path, L"MaterialExpressionRuntimeVirtualTextureSampleParameter")) return UMaterialExpressionRuntimeVirtualTextureSampleParameter::StaticClass();
     if (Path && std::wcsstr(Path, L"MaterialExpressionRuntimeVirtualTextureSample")) return UMaterialExpressionRuntimeVirtualTextureSample::StaticClass();
+    if (Path && std::wcsstr(Path, L"MaterialExpressionTextureSampleParameterVolume")) return UMaterialExpressionTextureSampleParameterVolume::StaticClass();
     return nullptr;
 }
 
@@ -957,6 +964,7 @@ struct UMaterialEditingLibrary {
         else if (Cls == UMaterialExpressionCollectionParameter::StaticClass()) E = new UMaterialExpressionCollectionParameter();
         else if (Cls == UMaterialExpressionTextureSample::StaticClass()) E = new UMaterialExpressionTextureSample();
         else if (Cls == UMaterialExpressionTextureSampleParameter2D::StaticClass()) E = new UMaterialExpressionTextureSampleParameter2D();
+        else if (Cls == UMaterialExpressionTextureSampleParameterVolume::StaticClass()) E = new UMaterialExpressionTextureSampleParameterVolume();
         else if (Cls == UMaterialExpressionRuntimeVirtualTextureSample::StaticClass()) E = new UMaterialExpressionRuntimeVirtualTextureSample();
         else if (Cls == UMaterialExpressionRuntimeVirtualTextureSampleParameter::StaticClass()) E = new UMaterialExpressionRuntimeVirtualTextureSampleParameter();
         else if (Cls == UMaterialExpressionTextureCoordinate::StaticClass()) E = new UMaterialExpressionTextureCoordinate();

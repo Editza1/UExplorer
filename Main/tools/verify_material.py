@@ -450,9 +450,16 @@ class DxbcVM:
                     return [0, 0, 0, 0]
                 return _to_u32_vec([1.0, 1.0, 1.0, 1.0])
             if base.startswith("cb2[") and self.mat_cb != "cb2":
+                slot = _eval_cb_slot(base[4:-1])
+                if slot == 114:
+                    return [0, 0, 0, 0]
+                if slot in (4, 5, 11) and self.mat_cb == "cb3" and "Niagara" in str(self.mat.get("PsVertexFactory", "")):
+                    return _to_u32_vec([RawU32(0xFFFFFFFF)] * 4)
                 return _to_u32_vec([1.0, 1.0, 1.0, 1.0])
             if base.startswith("cb3[") and self.mat_cb != "cb3":
                 slot = _eval_cb_slot(base[4:-1])
+                if slot == 114:
+                    return [0, 0, 0, 0]
                 if slot in (4, 5, 11) and "Niagara" in str(self.mat.get("PsVertexFactory", "")):
                     return _to_u32_vec([RawU32(0xFFFFFFFF)] * 4)
                 return _to_u32_vec([0.25, 0.25, 0.25, 0.25] if slot == 24 else [1.0, 1.0, 1.0, 1.0])
@@ -482,7 +489,7 @@ class DxbcVM:
                     return _to_u32_vec([1920.0, 1080.0, 1.0 / 1920.0, 1.0 / 1080.0])
             if base.startswith("cb0[") and self.mat_cb != "cb0" and self.view_cb != "cb0" and "MD_UI" in str(self.mat.get("MaterialDomain", "")):
                 slot = _eval_cb_slot(base[4:-1])
-                if slot == 3:
+                if slot in (3, 5):
                     return _to_u32_vec([0.0, 0.0, 0.0, 0.0])
                 return _to_u32_vec([1.0, 1.0, 1.0, 1.0])
             if base.startswith("cb0[") and self.mat_cb != "cb0" and self.view_cb != "cb0" and "MD_DeferredDecal" in str(self.mat.get("MaterialDomain", "")):
@@ -1180,18 +1187,20 @@ def make_test_envs(mat: dict, input_sig: dict = None):
                     inputs[reg] = [twpos[0], twpos[1], twpos[2], 1.0]
                 elif sem == "TEXCOORD" and idx in (7, 8):
                     inputs[reg] = [0.0, 0.0, 0.0, 1.0]
-                elif sem == "PARTICLE_RANDOM":
+                elif sem in ("PARTICLE_RANDOM", "PARTICLE_TIME"):
                     inputs[reg] = [0.5, 0.5, 0.5, 0.5]
                 elif sem == "PARTICLE_SUBUVS":
                     inputs[reg] = [u, v, u * 0.5, v * 0.5]
                 elif sem == "PARTICLE_DYNAMIC_PARAM":
                     inputs[reg] = [1.0, 1.0, 1.0, 1.0]
-                elif sem == "TEXCOORD" and idx in (12, 13):
+                elif sem == "TEXCOORD" and idx == 12:
                     inputs[reg] = [u, u, u, 0.0]
+                elif sem == "TEXCOORD" and idx == 13:
+                    inputs[reg] = [0.0, 0.0, 0.0, 0.0]
                 elif sem == "TEXCOORD":
                     inputs[reg] = [u, v, 0.0, 0.0]
                 elif sem.upper() == "SV_POSITION":
-                    if 'MD_PostProcess' in str(mat.get('MaterialDomain', '')) or is_decal_dom:
+                    if 'MD_PostProcess' in str(mat.get('MaterialDomain', '')) or 'MD_LightFunction' in str(mat.get('MaterialDomain', '')) or is_decal_dom:
                         inputs[reg] = [math.floor(u * 1920) + 0.5, math.floor(v * 1080) + 0.5, 0.0, 1.0]
                     else:
                         inputs[reg] = [twpos[0], twpos[1], twpos[2], 1.0]
@@ -2274,7 +2283,11 @@ def eval_vs_wpo(mat: dict, env: dict) -> Optional[List[float]]:
                     prim_counts[tn] = prim_counts.get(tn, 0) + 1
                     break
         prim_reg = max(prim_counts, key=prim_counts.get) if prim_counts else dcl_s16[0]
-        inst_reg = next((r for r in dcl_s16 if r != prim_reg), dcl_s16[1] if len(dcl_s16) > 1 else dcl_s16[0])
+        m_inst_pg = re.search(r"imad\b[^\n]*\b(cb\d+)\[(\d+)\]\.z[^\n]*\n(?:[^\n]*\n){0,2}?[^\n]*ld_structured_indexable[^\n]*,\s*(t\d+)\.", vs_asm)
+        if m_inst_pg and m_inst_pg.group(3) in dcl_s16 and m_inst_pg.group(3) != prim_reg:
+            inst_reg = m_inst_pg.group(3)
+        else:
+            inst_reg = next((r for r in dcl_s16 if r != prim_reg), dcl_s16[1] if len(dcl_s16) > 1 else dcl_s16[0])
         id_reg = dcl_s4[0]
         vs_sb = dict(vs_env.get("struct_buffers") or {})
         vs_sb.setdefault(id_reg, {0: [RawU32(0), RawU32(0), RawU32(0), RawU32(0)]})

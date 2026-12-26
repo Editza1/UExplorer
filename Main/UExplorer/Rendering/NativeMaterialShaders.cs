@@ -170,7 +170,15 @@ public sealed class NativeMaterialShaders
             });
         }
 
-        return results;
+        return results
+            .OrderBy(r => r.Platform.Contains("SM5", StringComparison.OrdinalIgnoreCase) &&
+                          !r.Platform.Contains("ES3", StringComparison.OrdinalIgnoreCase) &&
+                          !r.Platform.Contains("Mobile", StringComparison.OrdinalIgnoreCase) ? 0
+                : r.Platform.Contains("SM6", StringComparison.OrdinalIgnoreCase) ? 1
+                : r.Platform.Contains("DXBC", StringComparison.OrdinalIgnoreCase) &&
+                  !r.Platform.Contains("ES3", StringComparison.OrdinalIgnoreCase) ? 2
+                : 3)
+            .ToList();
     }
 
     private static void Collect(FShaderMapContent content, string vertexFactory, string _, Func<int, byte[]?> load, List<NativeShaderEntry> entries)

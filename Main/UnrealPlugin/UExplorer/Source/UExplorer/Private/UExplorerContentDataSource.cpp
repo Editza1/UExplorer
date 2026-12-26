@@ -1436,7 +1436,11 @@ bool UUExplorerContentDataSource::EditItem(const FContentBrowserItemData& InItem
 			if (UObject* Obj = Data.GetAsset())
 			{
 				if (UWorld* World = Cast<UWorld>(Obj))
-					FEditorFileUtils::LoadMap(World->GetOutermost()->GetName(), false, true);
+				{
+					const FString WorldPkg = World->GetOutermost()->GetName();
+					FEditorFileUtils::LoadMap(WorldPkg, false, true);
+					FUExplorerAssetImporter::FocusAssetInContentBrowser(WorldPkg, World->GetName());
+				}
 				else if (GEditor)
 					if (UAssetEditorSubsystem* Eds = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>())
 						Eds->OpenEditorForAsset(Obj);
@@ -1513,7 +1517,11 @@ bool UUExplorerContentDataSource::EditItem(const FContentBrowserItemData& InItem
 					if (UObject* Obj = Data.GetAsset())
 					{
 						if (UWorld* World = Cast<UWorld>(Obj))
-							FEditorFileUtils::LoadMap(World->GetOutermost()->GetName(), false, true);
+						{
+							const FString WorldPkg = World->GetOutermost()->GetName();
+							FEditorFileUtils::LoadMap(WorldPkg, false, true);
+							FUExplorerAssetImporter::FocusAssetInContentBrowser(WorldPkg, World->GetName());
+						}
 						else if (USoundBase* Sound = Cast<USoundBase>(Obj))
 						{
 							if (GEditor) GEditor->PlayPreviewSound(Sound);
@@ -1666,46 +1674,53 @@ void UUExplorerContentDataSource::RegisterContextMenus()
 			UUExplorerContentDataSource* Self = WeakThis.Get();
 			if (!Self || !Self->bMounted) return;
 
-			FString PakFolderPath;
+			TArray<FString> PakFolderPaths;
+			TSet<FString> SeenFolders;
 			if (const UContentBrowserDataMenuContext_FolderMenu* FolderCtx = InSection.FindContext<UContentBrowserDataMenuContext_FolderMenu>())
 			{
 				for (const FContentBrowserItem& Item : FolderCtx->SelectedItems)
 				{
 					const FString Candidate = Self->VirtualToPakPath(Item.GetVirtualPath());
-					if (Self->StaticFolders.Contains(Candidate))
+					if (Self->StaticFolders.Contains(Candidate) && !SeenFolders.Contains(Candidate))
 					{
-						PakFolderPath = Candidate;
-						break;
+						SeenFolders.Add(Candidate);
+						PakFolderPaths.Add(Candidate);
 					}
 				}
 			}
-			if (PakFolderPath.IsEmpty())
+			if (PakFolderPaths.Num() == 0)
 			{
 				if (const UContentBrowserFolderContext* LegacyFolderCtx = InSection.FindContext<UContentBrowserFolderContext>())
 				{
 					for (const FString& PathStr : LegacyFolderCtx->SelectedPackagePaths)
 					{
 						const FString Candidate = Self->VirtualToPakPath(FName(*PathStr));
-						if (Self->StaticFolders.Contains(Candidate))
+						if (Self->StaticFolders.Contains(Candidate) && !SeenFolders.Contains(Candidate))
 						{
-							PakFolderPath = Candidate;
-							break;
+							SeenFolders.Add(Candidate);
+							PakFolderPaths.Add(Candidate);
 						}
 					}
 				}
 			}
 
-			if (!PakFolderPath.IsEmpty())
+			if (PakFolderPaths.Num() > 0)
 			{
+				const FString Label = PakFolderPaths.Num() == 1
+					? TEXT("Export Folder from Pak")
+					: FString::Printf(TEXT("[UExplorer]Bulk Import Selected Folders (%d)"), PakFolderPaths.Num());
+				const FString Tooltip = PakFolderPaths.Num() == 1
+					? FString::Printf(TEXT("Export and import all supported assets under '%s' (including subfolders) into the project."), *PakFolderPaths[0])
+					: FString::Printf(TEXT("Export and import all supported assets under %d selected pak folders (including subfolders)."), PakFolderPaths.Num());
 				InSection.AddMenuEntry(
 					"UExplorerExportFolderFromPak",
-					FText::FromString(TEXT("Export Folder from Pak")),
-					FText::FromString(FString::Printf(TEXT("Export and import all supported assets under '%s' (including subfolders) into the project."), *PakFolderPath)),
+					FText::FromString(Label),
+					FText::FromString(Tooltip),
 					FSlateIcon(FAppStyle::GetAppStyleSetName(), "Icons.Import"),
 					FUIAction(
-						FExecuteAction::CreateLambda([PakFolderPath]()
+						FExecuteAction::CreateLambda([PakFolderPaths]()
 						{
-							FUExplorerBulkImporter::Get().StartFolder(PakFolderPath, /*bForceReimport=*/true);
+							FUExplorerBulkImporter::Get().StartFolders(PakFolderPaths, /*bForceReimport=*/true);
 						}),
 						FCanExecuteAction::CreateLambda([]()
 						{
@@ -1730,6 +1745,8 @@ void UUExplorerContentDataSource::RegisterContextMenus()
 			FString AnyPakPath;
 			FString SoundPakPath;
 			FString SoundName;
+			TArray<FUExplorerBulkImporter::FUExplorerBulkItem> SelectedItems;
+			TSet<FString> SeenPakPaths;
 			for (const FContentBrowserItem& Item : Context->SelectedItems)
 			{
 				const FContentBrowserItemDataAttributeValue PathAttr = Item.GetItemAttribute(FName(TEXT("UExplorerPakPath")));
@@ -1738,11 +1755,36 @@ void UUExplorerContentDataSource::RegisterContextMenus()
 				if (AnyPakPath.IsEmpty()) AnyPakPath = PakPath;
 
 				const FContentBrowserItemDataAttributeValue TypeAttr = Item.GetItemAttribute(ContentBrowserItemAttributes::ItemTypeName);
-				if (SoundPakPath.IsEmpty() && TypeAttr.IsValid() && TypeAttr.GetValue<FString>() == TEXT("Sound"))
+				const FString ItemKind = TypeAttr.IsValid() ? TypeAttr.GetValue<FString>() : FString();
+				const FString ItemName = Item.GetItemName().ToString();
+				if (SoundPakPath.IsEmpty() && ItemKind == TEXT("Sound"))
 				{
 					SoundPakPath = PakPath;
-					SoundName = Item.GetItemName().ToString();
+					SoundName = ItemName;
 				}
+				if (IsMaterializable(ItemKind) && !SeenPakPaths.Contains(PakPath))
+				{
+					SeenPakPaths.Add(PakPath);
+					SelectedItems.Add(FUExplorerBulkImporter::FUExplorerBulkItem{ ItemName, PakPath, ItemKind });
+				}
+			}
+
+			if (SelectedItems.Num() > 0)
+			{
+				InSection.AddMenuEntry(
+					"UExplorerBulkImportSelected",
+					FText::FromString(TEXT("[UExplorer]Bulk Import Selected")),
+					FText::FromString(FString::Printf(TEXT("Export and import %d selected asset(s) from the mounted game paks into the project."), SelectedItems.Num())),
+					FSlateIcon(FAppStyle::GetAppStyleSetName(), "Icons.Import"),
+					FUIAction(
+						FExecuteAction::CreateLambda([SelectedItems]()
+						{
+							FUExplorerBulkImporter::Get().StartItems(SelectedItems, /*bForceReimport=*/true);
+						}),
+						FCanExecuteAction::CreateLambda([]()
+						{
+							return !FUExplorerBulkImporter::Get().IsRunning();
+						})));
 			}
 
 			if (!AnyPakPath.IsEmpty())

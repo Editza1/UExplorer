@@ -644,6 +644,7 @@ public static class WorldLoader
         Collect("InstanceComponents");
         Collect("BlueprintCreatedComponents");
         Collect("NiagaraComponent");
+        Collect("ParticleSystemComponent");
         Collect("LightComponent");
         Collect("StaticMeshComponent");
         Collect("LandscapeComponents");
@@ -814,6 +815,15 @@ public static class WorldLoader
                 fog.FogInscatteringColor = new Vector3(fogCol.R, fogCol.G, fogCol.B);
             if (level is not null) level.HeightFog ??= fog;
             node = fog;
+        }
+        else if (compObj.ExportType.Contains("ParticleSystemComponent", StringComparison.OrdinalIgnoreCase))
+        {
+            if (UnrealSpace.TryGetInherited(compObj, "Template", out FPackageIndex psIdx) && UnrealSpace.Load(psIdx) is { } psObj)
+            {
+                var psNode = new SceneNiagara { Name = compObj.Name, ClassName = compObj.ExportType, Path = compObj.GetPathName(), SourceObject = compObj, Asset = new NiagaraAsset(psObj) };
+                level?.Niagaras.Add(psNode);
+                node = psNode;
+            }
         }
         else if (compObj.ExportType.Contains("Niagara", StringComparison.OrdinalIgnoreCase))
         {

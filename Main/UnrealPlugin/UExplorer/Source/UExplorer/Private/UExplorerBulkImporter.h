@@ -15,8 +15,17 @@ class FUExplorerBulkImporter
 public:
 	static FUExplorerBulkImporter& Get();
 
+	struct FUExplorerBulkItem
+	{
+		FString Name;
+		FString Path;
+		FString Kind;
+	};
+
 	void Start();          // mounts first if needed
 	void StartFolder(const FString& PakFolderPrefix, bool bForceReimport = true);
+	void StartFolders(const TArray<FString>& PakFolderPrefixes, bool bForceReimport = true);
+	void StartItems(const TArray<FUExplorerBulkItem>& Items, bool bForceReimport = true);
 	void TogglePause();
 	void Cancel();
 	void ResetJournal();
@@ -34,14 +43,17 @@ private:
 	void Stop(const FString& Reason);
 	bool IsKindEnabled(const FString& Kind) const;
 
-	struct FItem { FString Name, Path, Kind; };
+	using FItem = FUExplorerBulkItem;
 
 	bool bRunning = false;
 	bool bPaused = false;
 	bool bExportInFlight = false;
 	bool bPageInFlight = false;
 	bool bIgnoreJournal = false;
+	bool bExplicitItemsMode = false;
 	TArray<FString> OverridePrefixes;
+	TArray<FString> ImportedWorldPackages;
+	FString LastImportedPackagePath;
 	int32 Total = 0;
 	int32 NextOffset = 0;
 	int32 Done = 0, Imported = 0, Skipped = 0, Failed = 0, SinceSave = 0;

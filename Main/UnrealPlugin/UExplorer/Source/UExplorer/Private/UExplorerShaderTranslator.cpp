@@ -78,6 +78,8 @@
 #include "Materials/MaterialExpressionParticleSize.h"
 #include "Materials/MaterialExpressionParticleDirection.h"
 #include "Materials/MaterialExpressionParticleSpeed.h"
+#include "Materials/MaterialExpressionRuntimeVirtualTextureOutput.h"
+#include "Materials/MaterialExpressionTextureSampleParameterVolume.h"
 #endif
 #include "Materials/MaterialExpressionTransform.h"
 #include "Materials/MaterialExpressionTwoSidedSign.h"
@@ -415,6 +417,7 @@ namespace
 		TArray<TPair<FString, FLinearColor>> VectorParams;
 		TArray<TPair<FString, UTexture2D*>> OrderedTextures;
 		TMap<FString, UTexture2D*> TextureByName;
+		TMap<FString, UTexture*> AnyTextureByName;
 		TMap<FString, FString> PsTextureSlots;
 		// Texture registers bound as loose shader parameters (not in any uniform buffer): PostProcessInput_N in post process shaders
 		TSet<FString> PsLooseTextureRegs;
@@ -729,6 +732,8 @@ namespace
 		FExprPin CapturedRoughnessPin;
 		FExprPin CapturedPixelDepthOffsetPin;
 		bool bIsDeferredGBuffer = false;
+		FString PsShaderType;
+		bool bIsRvtOutputShader = false;
 
 		void SetActiveInst(const FDxbcInstruction& ActiveInst)
 		{
@@ -945,14 +950,14 @@ namespace
 						FExprPin PPin = ResolveOperand(Inst.Args[1]);
 						if (PPin.IsValid() && !PPin.bIsBoilerplate)
 						{
-							PPin = BroadcastPinChannels(PPin, 3);
+							PPin = PPin.NumChannels > 3 ? ApplyMask(PPin, TEXT("xyz"), true) : BroadcastPinChannels(PPin, 3);
 							const int32 D = FMath::Max(0, PPin.Depth - 1);
 							UMaterialExpressionCustom* Cust = Spawn<UMaterialExpressionCustom>(D);
 							if (Cust)
 							{
 								Cust->Description = TEXT("Rand3DPCG16");
 								Cust->OutputType = CMOT_Float3;
-								Cust->Code = TEXT("uint3 v = uint3(int3(p));\nv = v * 1664525u + 1013904223u;\nv.x += v.y * v.z;\nv.y += v.z * v.x;\nv.z += v.x * v.y;\nv.x += v.y * v.z;\nv.y += v.z * v.x;\nv.z += v.x * v.y;\nreturn float3(v >> 16u);");
+								Cust->Code = TEXT("uint3 v = uint3(int3(p.xyz));\nv = v * 1664525u + 1013904223u;\nv.x += v.y * v.z;\nv.y += v.z * v.x;\nv.z += v.x * v.y;\nv.x += v.y * v.z;\nv.y += v.z * v.x;\nv.z += v.x * v.y;\nreturn float3(v >> 16u);");
 								FCustomInput InP;
 								InP.InputName = TEXT("p");
 								Cust->Inputs.Add(InP);
@@ -1035,9 +1040,13 @@ namespace
 		int32 NodeCounter = 0;
 		TMap<int32, int32> DepthRowCounters;
 
-		FDxbcTranslatorContext(UMaterial* InMat, const TSharedPtr<FJsonObject>& MatObj, const TMap<FString, UTexture2D*>& InTextures)
+		FDxbcTranslatorContext(UMaterial* InMat, const TSharedPtr<FJsonObject>& MatObj, const TMap<FString, UTexture2D*>& InTextures, const TMap<FString, UTexture*>* InAnyTextures = nullptr)
 			: Material(InMat)
 		{
+			if (InAnyTextures)
+			{
+				AnyTextureByName = *InAnyTextures;
+			}
 			for (const auto& Pair : InTextures)
 			{
 				OrderedTextures.Add(TPair<FString, UTexture2D*>(Pair.Key, Pair.Value));
@@ -1072,9 +1081,23 @@ namespace
 						}
 					}
 				}
+				if (ViewCbRemap.Num() == 0)
+				{
+					FString EngVer;
+					if (MatObj->TryGetStringField(TEXT("EngineVersion"), EngVer) && EngVer.Equals(TEXT("GAME_UE4_23"), ESearchCase::IgnoreCase))
+					{
+						ViewCbRemap.Add(40, 44); ViewCbRemap.Add(41, 45); ViewCbRemap.Add(42, 46); ViewCbRemap.Add(43, 47);
+						ViewCbRemap.Add(62, 70);
+						ViewCbRemap.Add(121, 126); ViewCbRemap.Add(122, 129);
+						ViewCbRemap.Add(126, 136); ViewCbRemap.Add(127, 137); ViewCbRemap.Add(128, 138);
+						ViewCbRemap.Add(130, 140); ViewCbRemap.Add(135, 145);
+					}
+				}
 				if (MatObj->TryGetNumberField(TEXT("VsMpcCbSlot"), NumVal))
 					VsMpcCbSlot = static_cast<int32>(NumVal);
 				MatObj->TryGetStringField(TEXT("PsVertexFactory"), PsVertexFactory);
+				MatObj->TryGetStringField(TEXT("PsShaderType"), PsShaderType);
+				bIsRvtOutputShader = PsShaderType.StartsWith(TEXT("TVirtualTexturePSBaseColorNormalSpecular"), ESearchCase::IgnoreCase);
 
 				const TSharedPtr<FJsonObject>* TexSlotsObj = nullptr;
 				if (MatObj->TryGetObjectField(TEXT("PsTextureSlots"), TexSlotsObj) && TexSlotsObj)
@@ -2441,6 +2464,7 @@ namespace
 					FExprPin P2C = *Prefix2;
 					if (ExtractLaneFromStored(Base, Eff[2], Extra, false))
 					{
+						if (Extra.IsValid() && !Extra.bIsBoilerplate && Extra.NumChannels > 1) Extra = ApplyMask(Extra, TEXT("x"), true);
 						OutPin = CombinePins(P2C, Extra);
 						bool bAsc = SwizzleCharToIndex(Eff[0]) < SwizzleCharToIndex(Eff[1]) && SwizzleCharToIndex(Eff[1]) < SwizzleCharToIndex(Eff[2]);
 						if (bAsc) RegValues.Add(Base + TEXT(".") + Eff, OutPin);
@@ -2452,6 +2476,7 @@ namespace
 					FExprPin S2C = *Suffix2;
 					if (ExtractLaneFromStored(Base, Eff[0], Extra, false))
 					{
+						if (Extra.IsValid() && !Extra.bIsBoilerplate && Extra.NumChannels > 1) Extra = ApplyMask(Extra, TEXT("x"), true);
 						OutPin = CombinePins(Extra, S2C);
 						bool bAsc = SwizzleCharToIndex(Eff[0]) < SwizzleCharToIndex(Eff[1]) && SwizzleCharToIndex(Eff[1]) < SwizzleCharToIndex(Eff[2]);
 						if (bAsc) RegValues.Add(Base + TEXT(".") + Eff, OutPin);
@@ -2472,6 +2497,7 @@ namespace
 					bAllFound = false;
 					break;
 				}
+				if (LanePin.IsValid() && !LanePin.bIsBoilerplate && LanePin.NumChannels > 1) LanePin = ApplyMask(LanePin, TEXT("x"), true);
 				if (LanePin.IsValid()) bAnyValid = true;
 				AssembledLanes.Add(LanePin);
 			}
@@ -3038,6 +3064,16 @@ namespace
 							if (C4) C4->Constant = FLinearColor(0.0f, 0.0f, 0.0f, 0.0f);
 							Result = ApplyMask({ C4, TEXT(""), 4, 7, false }, Eff, true);
 						}
+					}
+					else if (bIsRvtOutputShader && Base.Equals(ViewCbPrefix + TEXT("[223]")))
+					{
+						// Neutral virtual texture LOD / feedback scale during material evaluation
+						Result = (Eff.Len() == 1) ? MakeConst(1.0f, 7) : MakeConstVec(1.0f, 1.0f, 1.0f, 1.0f, Eff.Len(), 7);
+					}
+					else if (bIsRvtOutputShader && Base.Equals(ViewCbPrefix + TEXT("[225]")))
+					{
+						// Neutral virtual texture debug overlay weight (0 = real terrain color)
+						Result = (Eff.Len() == 1) ? MakeConst(0.0f, 7) : MakeConstVec(0.0f, 0.0f, 0.0f, 0.0f, Eff.Len(), 7);
 					}
 					else if (Base.Equals(ViewCbPrefix + TEXT("[138]")))
 					{
@@ -5861,17 +5897,37 @@ namespace
 				//   add r1.xyzw, r1.xyzw, cb0[47].xyzw
 				//   div r1.xyz, r1.xyzx, r1.wwww
 				//   add r2.xyz, r1.xyzx, -cb0[70].xyzx  (PreViewTranslation) -> WorldPosition!
-				if (Inst.OpCode == TEXT("div") && Inst.Args.Num() >= 3 &&
-					Inst.Args[2].EndsWith(TEXT(".wwww")) &&
+				// Also handles 2D XY-packed variant (e.g. M_Apollo_Roads_Master_1):
+				//   add r0.xyz, r0.xyzx, cb0[47].xywx
+				//   div r0.xy, r0.yxyy, r0.zzzz
+				//   add r1.xyzw, r0.yxyx, -cb0[70].xyxy
+				const bool bDivSvToTw = Inst.OpCode == TEXT("div") && Inst.Args.Num() >= 3 &&
 					i > 0 && Insts[i - 1].OpCode == TEXT("add") && Insts[i - 1].Args.Num() >= 3 &&
-					(Insts[i - 1].Args[1].Contains(ViewCbPrefix + TEXT("[47]")) || Insts[i - 1].Args[2].Contains(ViewCbPrefix + TEXT("[47]"))))
+					(Insts[i - 1].Args[1].Contains(ViewCbPrefix + TEXT("[47]")) || Insts[i - 1].Args[2].Contains(ViewCbPrefix + TEXT("[47]")));
+				const bool bDivByPackedW = bDivSvToTw && Inst.Args[2].EndsWith(TEXT(".zzzz")) &&
+					(Insts[i - 1].Args[1].EndsWith(TEXT(".xywx")) || Insts[i - 1].Args[2].EndsWith(TEXT(".xywx")));
+				if (bDivSvToTw && (Inst.Args[2].EndsWith(TEXT(".wwww")) || bDivByPackedW))
 				{
-					FString Base, Swiz;
+					FString Base, Swiz, S1Base, S1Swiz;
 					SplitRegSwizzle(Inst.Args[0], Base, Swiz);
-					FExprPin Bp; Bp.bIsBoilerplate = true;
-					SetReg(Inst.Args[0], Bp);
+					SplitRegSwizzle(Inst.Args[1], S1Base, S1Swiz);
+					const int32 OutLen = Swiz.IsEmpty() ? 3 : Swiz.Len();
+					const FString NewTwpMask = (bDivByPackedW && S1Swiz.Len() >= OutLen) ? S1Swiz.Left(OutLen) : (Swiz.IsEmpty() ? TEXT("xyz") : Swiz);
+					if (bDivByPackedW)
+					{
+						if (!CachedWorldPos) CachedWorldPos = Spawn<UMaterialExpressionWorldPosition>(8);
+						FExprPin TwPin = MakeDemotedWS(CachedWorldPos, 7);
+						TwPin = ApplyMask(TwPin, NewTwpMask, true);
+						SetReg(Inst.Args[0], TwPin);
+					}
+					else
+					{
+						FExprPin Bp; Bp.bIsBoilerplate = true;
+						SetReg(Inst.Args[0], Bp);
+					}
+					// Must assign AFTER SetReg, because SetReg clears TranslatedWorldPosReg when overwriting Base!
 					TranslatedWorldPosReg = Base;
-					TranslatedWorldPosMask = Swiz.IsEmpty() ? TEXT("xyz") : Swiz;
+					TranslatedWorldPosMask = NewTwpMask;
 					continue;
 				}
 				if (Inst.OpCode == TEXT("add") && Inst.Args.Num() >= 3 &&
@@ -5887,7 +5943,9 @@ namespace
 						FExprPin WPosPin = MakeDemotedWS(CachedWorldPos, 7);
 						FString B70, S70;
 						SplitRegSwizzle(Inst.Args[2], B70, S70);
-						FString Eff70 = RemapSwizzleThroughMask(ComputeEffectiveSwizzle(S70, false), TranslatedWorldPosMask);
+						FString Eff70 = (TranslatedWorldPosMask.Len() < 3 && !Src1Swiz.IsEmpty())
+							? RemapSwizzleThroughMask(ComputeEffectiveSwizzle(Src1Swiz, false), TranslatedWorldPosMask)
+							: RemapSwizzleThroughMask(ComputeEffectiveSwizzle(S70, false), TranslatedWorldPosMask);
 						if (!Eff70.IsEmpty() && !Eff70.Equals(TEXT("xyz")))
 							WPosPin = ApplyMask(WPosPin, Eff70, true);
 						SetReg(Inst.Args[0], WPosPin);
@@ -8380,6 +8438,36 @@ namespace
 						AddTrackedReg(SceneDepthRegs, Inst.Args[0]);
 						continue;
 					}
+					if (!bInSceneDepth && IsTrackedReg(PixelDepthRegs, Inst.Args[3]) && !IsTrackedReg(SceneDepthRegs, Inst.Args[1]) && !IsTrackedReg(SceneDepthRegs, Inst.Args[2]) && A.IsValid() && B.IsValid())
+					{
+						MatchBinaryChannels(A, B);
+						const int32 DOff = FMath::Max(0, FMath::Min(A.Depth, B.Depth) - 1);
+						UMaterialExpressionMultiply* OffMul = Spawn<UMaterialExpressionMultiply>(DOff);
+						ConnectSmart(A.Expr, A.OutputPin, OffMul, TEXT("A"));
+						ConnectSmart(B.Expr, B.OutputPin, OffMul, TEXT("B"));
+						FExprPin OffPin = { OffMul, TEXT(""), FMath::Max(A.NumChannels, B.NumChannels), DOff, false };
+						FExprPin PrevOff;
+						FString PdB, PdS; SplitRegSwizzle(Inst.Args[3], PdB, PdS);
+						const FString PdEff = ComputeEffectiveSwizzle(PdS, false);
+						bool bHasPrev = false;
+						if (const FExprPin* Found = PixelDepthOffsetPins.Find(PdB)) { PrevOff = *Found; bHasPrev = PrevOff.IsValid(); }
+						else if (!PdEff.IsEmpty()) { if (const FExprPin* FoundE = PixelDepthOffsetPins.Find(FString::Printf(TEXT("%s.%c"), *PdB, PdEff[0]))) { PrevOff = *FoundE; bHasPrev = PrevOff.IsValid(); } }
+						if (bHasPrev)
+						{
+							const int32 DSum = FMath::Max(0, FMath::Min(PrevOff.Depth, OffPin.Depth) - 1);
+							UMaterialExpressionAdd* SumN = Spawn<UMaterialExpressionAdd>(DSum);
+							ConnectSmart(PrevOff.Expr, PrevOff.OutputPin, SumN, TEXT("A"));
+							ConnectSmart(OffPin.Expr, OffPin.OutputPin, SumN, TEXT("B"));
+							OffPin = { SumN, TEXT(""), 1, DSum, false };
+						}
+						FExprPin Bp; Bp.bIsBoilerplate = true;
+						SetReg(Inst.Args[0], Bp);
+						AddTrackedReg(PixelDepthRegs, Inst.Args[0]);
+						FString DstB, DstM; SplitRegSwizzle(Inst.Args[0], DstB, DstM);
+						if (DstM.IsEmpty()) PixelDepthOffsetPins.Add(DstB, OffPin);
+						else for (int32 k = 0; k < DstM.Len(); ++k) PixelDepthOffsetPins.Add(FString::Printf(TEXT("%s.%c"), *DstB, NormalizeSwizzleChar(DstM[k])), OffPin);
+						continue;
+					}
 					if (bInSceneDepth)
 					{
 						if ((A.bIsBoilerplate || B.bIsBoilerplate) && C.bIsBoilerplate)
@@ -9140,6 +9228,28 @@ namespace
 					const int32 D = FMath::Max(1, UV.Depth - 1);
 					FString DstBase, DstMask;
 					SplitRegSwizzle(Inst.Args[0], DstBase, DstMask);
+					auto ResolveAnyTexture = [&]() -> UTexture*
+					{
+						if (UTexture** FoundAny = AnyTextureByName.Find(ResolvedTexName))
+							return *FoundAny;
+						if (!ResolvedTexName.IsEmpty())
+						{
+							const FString SanitizedExact = FUExplorerAssetImporter::SanitizeAssetName(ResolvedTexName);
+							for (const auto& Pair : AnyTextureByName)
+							{
+								if (Pair.Key.Equals(ResolvedTexName, ESearchCase::IgnoreCase) ||
+								    FUExplorerAssetImporter::SanitizeAssetName(Pair.Key).Equals(SanitizedExact, ESearchCase::IgnoreCase))
+								{
+									return Pair.Value;
+								}
+							}
+						}
+#if !defined(UEXPLORER_HEADLESS)
+						return ResolvedTex;
+#else
+						return nullptr;
+#endif
+					};
 					if (Inst.bIsTexCube)
 					{
 						UMaterialExpression* CubeNode = SpawnByClassPath(TEXT("/Script/Engine.MaterialExpressionTextureSampleParameterCube"), D);
@@ -9154,10 +9264,66 @@ namespace
 									*ParamProp->ContainerPtrToValuePtr<FName>(CubeNode) = FName(*FinalParamName);
 								}
 							}
+							if (UTexture* AnyCube = ResolveAnyTexture())
+							{
+								if (FObjectPropertyBase* TexProp = FindFProperty<FObjectPropertyBase>(CubeNode->GetClass(), TEXT("Texture")))
+								{
+									TexProp->SetObjectPropertyValue_InContainer(CubeNode, AnyCube);
+								}
+								if (UMaterialExpressionTextureBase* TB = Cast<UMaterialExpressionTextureBase>(CubeNode))
+									TB->AutoSetSampleType();
+							}
 #endif
 							if (UV.IsValid())
 								ConnectSmart(UV.Expr, UV.OutputPin, CubeNode, TEXT("UVs"));
 							OutPin = ExtractTexSamplePin(CubeNode, DstMask, TexSwiz, D);
+						}
+					}
+					else if (Inst.bIsTex3D)
+					{
+						UMaterialExpression* VolNode = SpawnByClassPath(TEXT("/Script/Engine.MaterialExpressionTextureSampleParameterVolume"), D);
+						if (VolNode)
+						{
+							const FString& FinalParamName = !ResolvedParamName.IsEmpty() ? ResolvedParamName : ResolvedTexName;
+#if !defined(UEXPLORER_HEADLESS)
+							if (UMaterialExpressionTextureSampleParameterVolume* VP = Cast<UMaterialExpressionTextureSampleParameterVolume>(VolNode))
+							{
+								if (!FinalParamName.IsEmpty())
+									VP->ParameterName = FName(*FinalParamName);
+								if (UTexture* AnyVol = ResolveAnyTexture())
+								{
+									VP->Texture = AnyVol;
+									VP->AutoSetSampleType();
+								}
+								if (const FString* Source = PsSamplerSources.Find(TexBase))
+								{
+									if (*Source == TEXT("SSM_Clamp_WorldGroupSettings")) VP->SamplerSource = SSM_Clamp_WorldGroupSettings;
+									else if (*Source == TEXT("SSM_Wrap_WorldGroupSettings")) VP->SamplerSource = SSM_Wrap_WorldGroupSettings;
+								}
+							}
+#else
+							if (UMaterialExpressionTextureSampleParameterVolume* VP = Cast<UMaterialExpressionTextureSampleParameterVolume>(VolNode))
+							{
+								if (!FinalParamName.IsEmpty())
+									VP->ParameterName = FName(*FinalParamName);
+								if (UTexture2D* As2D = ResolvedTex)
+								{
+									VP->Texture = As2D;
+									VP->AutoSetSampleType();
+								}
+								else if (!ResolvedTexName.IsEmpty())
+								{
+									VP->ParameterName = FName(*FinalParamName);
+									VP->FallbackTexName = ResolvedTexName;
+								}
+							}
+#endif
+							if (UV.IsValid())
+							{
+								FExprPin SafeUV = UV.NumChannels > 3 ? ApplyMask(UV, TEXT("xyz"), true) : UV;
+								ConnectSmart(SafeUV.Expr, SafeUV.OutputPin, VolNode, TEXT("UVs"));
+							}
+							OutPin = ExtractTexSamplePin(VolNode, DstMask, TexSwiz, D);
 						}
 					}
 					else
@@ -9338,6 +9504,106 @@ namespace
 				{
 					Material->BlendMode = BLEND_Translucent;
 				}
+			}
+			else if (bIsRvtOutputShader)
+			{
+				FExprPin RvtBaseColor = FindOut(TEXT("o0"), TEXT("xyz"));
+				FExprPin RvtAlpha;
+				ResolveReg(TEXT("o0"), TEXT("w"), RvtAlpha);
+				FExprPin RvtSpec, RvtRough, RvtNormXY, RvtNormZ, RvtWorldNormal;
+				ResolveReg(TEXT("o2"), TEXT("x"), RvtSpec);
+				ResolveReg(TEXT("o2"), TEXT("y"), RvtRough);
+				ResolveReg(TEXT("o1"), TEXT("xy"), RvtNormXY);
+				ResolveReg(TEXT("o2"), TEXT("z"), RvtNormZ);
+
+				bool bHasVarAlpha = false;
+				if (RvtAlpha.IsValid() && !RvtAlpha.bIsBoilerplate)
+				{
+					if (const UMaterialExpressionConstant* AC = Cast<UMaterialExpressionConstant>(RvtAlpha.Expr))
+						bHasVarAlpha = !FMath::IsNearlyEqual(AC->R, 1.0f, 1e-4f);
+					else
+						bHasVarAlpha = true;
+				}
+				FExprPin SafeAlpha;
+				if (bHasVarAlpha)
+				{
+					const int32 DA = FMath::Max(0, RvtAlpha.Depth - 1);
+					UMaterialExpressionMax* MaxA = Spawn<UMaterialExpressionMax>(DA);
+					ConnectSmart(RvtAlpha.Expr, RvtAlpha.OutputPin, MaxA, TEXT("A"));
+					FExprPin Eps = MakeConst(1e-4f, DA);
+					ConnectSmart(Eps.Expr, Eps.OutputPin, MaxA, TEXT("B"));
+					SafeAlpha = { MaxA, TEXT(""), 1, DA, false };
+
+					auto Unpremul = [&](FExprPin& P)
+					{
+						if (!P.IsValid() || P.bIsBoilerplate) return;
+						const int32 DP = FMath::Max(0, FMath::Min(P.Depth, SafeAlpha.Depth) - 1);
+						UMaterialExpressionDivide* Div = Spawn<UMaterialExpressionDivide>(DP);
+						ConnectSmart(P.Expr, P.OutputPin, Div, TEXT("A"));
+						ConnectSmart(SafeAlpha.Expr, SafeAlpha.OutputPin, Div, TEXT("B"));
+						P = { Div, TEXT(""), P.NumChannels, DP, false };
+					};
+					Unpremul(RvtBaseColor);
+					Unpremul(RvtSpec);
+					Unpremul(RvtRough);
+					Unpremul(RvtNormXY);
+					Unpremul(RvtNormZ);
+				}
+
+				if (RvtNormXY.IsValid() && !RvtNormXY.bIsBoilerplate && RvtNormZ.IsValid() && !RvtNormZ.bIsBoilerplate)
+				{
+					const int32 DN = FMath::Max(0, FMath::Min(RvtNormXY.Depth, RvtNormZ.Depth) - 1);
+					UMaterialExpressionAppendVector* PackN = Spawn<UMaterialExpressionAppendVector>(DN + 2);
+					ConnectSmart(RvtNormXY.Expr, RvtNormXY.OutputPin, PackN, TEXT("A"));
+					ConnectSmart(RvtNormZ.Expr, RvtNormZ.OutputPin, PackN, TEXT("B"));
+					UMaterialExpressionMultiply* MulN = Spawn<UMaterialExpressionMultiply>(DN + 1);
+					ConnectSmart(PackN, TEXT(""), MulN, TEXT("A"));
+					FExprPin ScaleN = MakeConst(255.0f / 127.0f, DN + 1);
+					ConnectSmart(ScaleN.Expr, ScaleN.OutputPin, MulN, TEXT("B"));
+					UMaterialExpressionAdd* BiasN = Spawn<UMaterialExpressionAdd>(DN);
+					ConnectSmart(MulN, TEXT(""), BiasN, TEXT("A"));
+					FExprPin OffN = MakeConst(-1.0f, DN);
+					ConnectSmart(OffN.Expr, OffN.OutputPin, BiasN, TEXT("B"));
+					RvtWorldNormal = { BiasN, TEXT(""), 3, DN, false };
+				}
+				if (RvtBaseColor.IsValid() && !RvtBaseColor.bIsBoilerplate)
+					ConnectToRootSmart(RvtBaseColor.Expr, RvtBaseColor.OutputPin, MP_BaseColor);
+				if (RvtSpec.IsValid() && !RvtSpec.bIsBoilerplate)
+					ConnectToRootSmart(RvtSpec.Expr, RvtSpec.OutputPin, MP_Specular);
+				if (RvtRough.IsValid() && !RvtRough.bIsBoilerplate)
+					ConnectToRootSmart(RvtRough.Expr, RvtRough.OutputPin, MP_Roughness);
+				if (RvtWorldNormal.IsValid())
+				{
+					if (Material) Material->bTangentSpaceNormal = false;
+					ConnectToRootSmart(RvtWorldNormal.Expr, RvtWorldNormal.OutputPin, MP_Normal);
+				}
+#if !defined(UEXPLORER_HEADLESS)
+				// Also emit RuntimeVirtualTextureOutput so the landscape populates its shared RVT assets directly
+				// (eliminating the empty (0,0,0,0) YCoCg -> cobalt blue feedback loop!).
+				if (UMaterialExpressionRuntimeVirtualTextureOutput* RvtOut = Spawn<UMaterialExpressionRuntimeVirtualTextureOutput>(0))
+				{
+					if (RvtBaseColor.IsValid() && !RvtBaseColor.bIsBoilerplate)
+						ConnectSmart(RvtBaseColor.Expr, RvtBaseColor.OutputPin, RvtOut, TEXT("BaseColor"));
+					if (RvtSpec.IsValid() && !RvtSpec.bIsBoilerplate)
+						ConnectSmart(RvtSpec.Expr, RvtSpec.OutputPin, RvtOut, TEXT("Specular"));
+					if (RvtRough.IsValid() && !RvtRough.bIsBoilerplate)
+						ConnectSmart(RvtRough.Expr, RvtRough.OutputPin, RvtOut, TEXT("Roughness"));
+					if (RvtWorldNormal.IsValid())
+						ConnectSmart(RvtWorldNormal.Expr, RvtWorldNormal.OutputPin, RvtOut, TEXT("Normal"));
+					if (bHasVarAlpha)
+						ConnectSmart(RvtAlpha.Expr, RvtAlpha.OutputPin, RvtOut, TEXT("Opacity"));
+					if (UMaterialExpressionWorldPosition* Wp = Spawn<UMaterialExpressionWorldPosition>(1))
+					{
+						UMaterialExpressionComponentMask* WpZ = Spawn<UMaterialExpressionComponentMask>(1);
+						if (WpZ)
+						{
+							WpZ->R = 0; WpZ->G = 0; WpZ->B = 1; WpZ->A = 0;
+							ConnectSmart(Wp, TEXT(""), WpZ, TEXT("Input"));
+							ConnectSmart(WpZ, TEXT(""), RvtOut, TEXT("WorldHeight"));
+						}
+					}
+				}
+#endif
 			}
 			else if (bIsDeferredGBuffer && !bIsAdditiveOrUnlit)
 			{
@@ -12532,8 +12798,29 @@ namespace
 		CollectRootOutputSlots(Mat, RootSlots);
 		if (RootSlots.Num() == 0) return 0;
 
-		// 1. BFS backwards from connected material root outputs to find all reachable expressions
-		//    and compute each node's OutputMask (which final material outputs it contributes to).
+		auto Snap16 = [](int32 V) -> int32
+		{
+			return (V >= 0) ? ((V + 8) / 16) * 16 : ((V - 8) / 16) * 16;
+		};
+
+		auto CountBits = [](uint32 M) -> int32
+		{
+			int32 C = 0;
+			while (M) { C += (M & 1u); M >>= 1; }
+			return C;
+		};
+
+		auto HasAnyConnectedInput = [](UMaterialExpression* E) -> bool
+		{
+			if (!E) return false;
+			for (FExpressionInputIterator It(E); It; ++It)
+			{
+				if (It.Input && It.Input->Expression) return true;
+			}
+			return false;
+		};
+
+		// 1. BFS backwards from connected material root outputs and custom output expressions
 		TSet<UMaterialExpression*> Reachable;
 		TMap<UMaterialExpression*, uint32> OutputMask;
 		for (int32 SlotIdx = 0; SlotIdx < RootSlots.Num(); ++SlotIdx)
@@ -12562,10 +12849,13 @@ namespace
 			}
 		}
 
-		// Seed BFS from any CustomOutput expressions (e.g. UMaterialExpressionSingleLayerWaterMaterialOutput)
 		for (UMaterialExpression* E : Mat->GetExpressions())
 		{
-			if (E && Cast<UMaterialExpressionSingleLayerWaterMaterialOutput>(E))
+			bool bIsCustomOut = (E && Cast<UMaterialExpressionSingleLayerWaterMaterialOutput>(E) != nullptr);
+#if !defined(UEXPLORER_HEADLESS)
+			bIsCustomOut = bIsCustomOut || (E && Cast<UMaterialExpressionRuntimeVirtualTextureOutput>(E) != nullptr);
+#endif
+			if (bIsCustomOut)
 			{
 				const uint32 CustomBit = (RootSlots.Num() < 31) ? (1u << RootSlots.Num()) : (1u << 30);
 				TSet<UMaterialExpression*> VisitedCustom;
@@ -12589,7 +12879,7 @@ namespace
 			}
 		}
 
-		// 2. Remove unreachable dead expressions
+		// 2. Remove unreachable dead expressions and clear prior comments
 		TArray<UMaterialExpression*> DeadExprs;
 		for (UMaterialExpression* E : Mat->GetExpressions())
 		{
@@ -12600,27 +12890,48 @@ namespace
 		{
 			Mat->GetExpressionCollection().RemoveExpression(Dead);
 		}
-
-		// Clear any prior generated comments before rebuilding clean groups/layers
 		Mat->GetExpressionCollection().EditorComments.Empty();
 
-		// 3. Output-only Named Reroutes:
-		//    Create a Named Reroute Declaration + Usage ONLY for each connected final Material Root
-		//    output pin (BaseColor, EmissiveColor, Opacity, Normal, WPO, etc.) — no reroute clutter
-		//    on intermediate or ungrouped nodes.
+		// Helper: unique named reroute identifiers
 		TSet<FString> UsedRerouteNames;
 		auto MakeUniqueRerouteName = [&](const FString& Desired) -> FName
 		{
-			FString Candidate = Desired;
+			FString Base = Desired.IsEmpty() ? TEXT("Shared") : Desired;
+			FString Candidate = Base;
 			int32 Suffix = 2;
 			while (UsedRerouteNames.Contains(Candidate))
 			{
-				Candidate = FString::Printf(TEXT("%s_%d"), *Desired, Suffix++);
+				Candidate = FString::Printf(TEXT("%s_%d"), *Base, Suffix++);
 			}
 			UsedRerouteNames.Add(Candidate);
 			return FName(*Candidate);
 		};
 
+		auto MakeFriendlySharedName = [&](UMaterialExpression* E, int32 OutIdx, int32 SharedSeq) -> FString
+		{
+			if (const UMaterialExpressionScalarParameter* SP = Cast<UMaterialExpressionScalarParameter>(E))
+				return SP->ParameterName.ToString();
+			if (const UMaterialExpressionVectorParameter* VP = Cast<UMaterialExpressionVectorParameter>(E))
+				return VP->ParameterName.ToString();
+			if (const UMaterialExpressionTextureSampleParameter2D* TP = Cast<UMaterialExpressionTextureSampleParameter2D>(E))
+				return TP->ParameterName.ToString();
+			if (const UMaterialExpressionTextureBase* TB = Cast<UMaterialExpressionTextureBase>(E))
+				return TB->Texture ? TB->Texture->GetName() : FString::Printf(TEXT("Tex_%d"), SharedSeq);
+			if (const UMaterialExpressionTextureCoordinate* TC = Cast<UMaterialExpressionTextureCoordinate>(E))
+				return FString::Printf(TEXT("UV%d"), TC->CoordinateIndex);
+			if (Cast<UMaterialExpressionTime>(E)) return TEXT("Time");
+			if (Cast<UMaterialExpressionWorldPosition>(E)) return TEXT("WorldPos");
+			if (Cast<UMaterialExpressionCameraVectorWS>(E)) return TEXT("CamVec");
+			if (Cast<UMaterialExpressionCameraPositionWS>(E)) return TEXT("CamPos");
+			if (Cast<UMaterialExpressionVertexNormalWS>(E)) return TEXT("VertexNormal");
+			if (Cast<UMaterialExpressionPixelNormalWS>(E)) return TEXT("PixelNormal");
+			if (Cast<UMaterialExpressionVertexColor>(E)) return TEXT("VertexColor");
+			if (Cast<UMaterialExpressionConstant>(E)) return FString::Printf(TEXT("Val_%d"), SharedSeq);
+			if (OutIdx > 0) return FString::Printf(TEXT("Shared_%d_O%d"), SharedSeq, OutIdx);
+			return FString::Printf(TEXT("Shared_%d"), SharedSeq);
+		};
+
+		// 3a. Root Output Named Reroutes right beside the Material Root node
 		TArray<UMaterialExpressionNamedRerouteDeclaration*> RootDecls;
 		TArray<UMaterialExpressionNamedRerouteUsage*> RootUsages;
 		RootDecls.SetNumZeroed(RootSlots.Num());
@@ -12663,36 +12974,136 @@ namespace
 			RootUsages[SlotIdx] = Usage;
 		}
 
-		// Build global consumer map for barycenter Y alignment across layers and common/shared nodes
-		TMap<UMaterialExpression*, TArray<UMaterialExpression*>> AllConsumers;
+		// Group IDs:
+		//   0..RootSlots.Num()-1 = Exclusive output layers
+		//   GroupSharedLogic     = Nodes feeding >= 2 layers that have inputs
+		//   GroupSharedInputs    = Inputless shared nodes (parameters, UVs, Time, WorldPos, standalone textures)
+		const int32 GroupSharedLogic = RootSlots.Num();
+		const int32 GroupSharedInputs = RootSlots.Num() + 1;
+		const int32 NumGroups = RootSlots.Num() + 2;
+
+		TMap<UMaterialExpression*, int32> NodeGroup;
+		auto ComputeNodeGroup = [&](UMaterialExpression* E) -> int32
+		{
+			const uint32 Mask = OutputMask.FindRef(E);
+			if (CountBits(Mask) == 1)
+			{
+				for (int32 s = 0; s < RootSlots.Num(); ++s)
+					if (Mask & (1u << s)) return s;
+			}
+			return HasAnyConnectedInput(E) ? GroupSharedLogic : GroupSharedInputs;
+		};
+
+		TSet<UMaterialExpression*> RootUsageSet;
+		for (UMaterialExpressionNamedRerouteUsage* U : RootUsages)
+			if (U) RootUsageSet.Add(U);
+
 		for (UMaterialExpression* E : Reachable)
 		{
-			if (!E) continue;
+			if (!E || RootUsageSet.Contains(E)) continue;
+			NodeGroup.Add(E, ComputeNodeGroup(E));
+		}
+
+		// 3b. Promote cross-group edges to clean Named Reroutes (one Declaration per (Producer, OutputIndex)
+		//     and one local Usage per (Declaration, ConsumerGroup)). Keeps consumer Input.Mask untouched
+		//     so multi-channel textures and custom pins remain 100% mathematically identical!
+		TMap<UMaterialExpression*, TArray<TPair<UMaterialExpression*, FExpressionInput*>>> EdgeConsumers;
+		for (UMaterialExpression* E : Reachable)
+		{
+			if (!E || RootUsageSet.Contains(E)) continue;
 			for (FExpressionInputIterator It(E); It; ++It)
 			{
-				if (It.Input && It.Input->Expression && Reachable.Contains(It.Input->Expression))
+				if (It.Input && It.Input->Expression && NodeGroup.Contains(It.Input->Expression))
 				{
-					AllConsumers.FindOrAdd(It.Input->Expression).AddUnique(E);
+					EdgeConsumers.FindOrAdd(It.Input->Expression).Add(TPair<UMaterialExpression*, FExpressionInput*>(E, It.Input));
 				}
 			}
 		}
 
-		// 4. Layered Output Layout + Barycenter-Aligned Common/Shared Nodes:
-		//    - RootUsages sit cleanly right beside the Material Root (X = -280).
-		//    - Exclusive Output Layers (nodes feeding exactly 1 output) are stacked vertically in ONE
-		//      full unified Comment box per output (no "(Part N)" splitting).
-		//    - Common / Shared nodes (feeding >= 2 outputs or shared inputs) are arranged to the left
-		//      based on the average Y of the nodes they connect to, with anti-overlap spacing.
-		auto CountBits = [](uint32 M) -> int32
-		{
-			int32 C = 0;
-			while (M) { C += (M & 1u); M >>= 1; }
-			return C;
-		};
+		TMap<uint64, UMaterialExpressionNamedRerouteDeclaration*> SharedDeclsByKey;
+		TMap<uint64, UMaterialExpressionNamedRerouteUsage*> LocalUsagesByDeclAndGroup;
+		int32 SharedSeq = 1;
+		TArray<UMaterialExpression*> NewSharedExprs;
 
+		for (auto& Pair : EdgeConsumers)
+		{
+			UMaterialExpression* Prod = Pair.Key;
+			if (!Prod || Cast<UMaterialExpressionNamedRerouteBase>(Prod)) continue;
+			const int32 ProdGroup = NodeGroup.FindRef(Prod);
+
+			bool bNeedsCrossGroupReroute = false;
+			for (const auto& Edge : Pair.Value)
+			{
+				if (NodeGroup.FindRef(Edge.Key) != ProdGroup)
+				{
+					bNeedsCrossGroupReroute = true;
+					break;
+				}
+			}
+			if (!bNeedsCrossGroupReroute) continue;
+
+			for (const auto& Edge : Pair.Value)
+			{
+				UMaterialExpression* Cons = Edge.Key;
+				FExpressionInput* InPin = Edge.Value;
+				const int32 ConsGroup = NodeGroup.FindRef(Cons);
+				if (ConsGroup == ProdGroup) continue;
+
+				const int32 OutIdx = InPin->OutputIndex;
+				const uint64 DeclKey = (static_cast<uint64>(reinterpret_cast<uintptr_t>(Prod)) ^ (static_cast<uint64>(OutIdx) * 0x9e3779b97f4a7c15ULL));
+				UMaterialExpressionNamedRerouteDeclaration* Decl = nullptr;
+				if (UMaterialExpressionNamedRerouteDeclaration** FoundDecl = SharedDeclsByKey.Find(DeclKey))
+				{
+					Decl = *FoundDecl;
+				}
+				else
+				{
+					Decl = NewObject<UMaterialExpressionNamedRerouteDeclaration>(Mat);
+					if (!Decl) continue;
+					Mat->GetExpressionCollection().AddExpression(Decl);
+					Decl->Name = MakeUniqueRerouteName(MakeFriendlySharedName(Prod, OutIdx, SharedSeq++));
+					Decl->VariableGuid = FGuid::NewGuid();
+					Decl->NodeColor = (ProdGroup == GroupSharedInputs)
+						? FLinearColor(0.20f, 0.55f, 0.78f, 1.0f)
+						: FLinearColor(0.55f, 0.42f, 0.80f, 1.0f);
+					Decl->Input.Expression = Prod;
+					Decl->Input.OutputIndex = OutIdx;
+					Decl->Input.SetMask(0, 0, 0, 0, 0);
+					SharedDeclsByKey.Add(DeclKey, Decl);
+					NodeGroup.Add(Decl, ProdGroup);
+					Reachable.Add(Decl);
+					NewSharedExprs.Add(Decl);
+				}
+
+				const uint64 UsageKey = static_cast<uint64>(reinterpret_cast<uintptr_t>(Decl)) ^ (static_cast<uint64>(ConsGroup + 1) * 0xbf58476d1ce4e5b9ULL);
+				UMaterialExpressionNamedRerouteUsage* Usage = nullptr;
+				if (UMaterialExpressionNamedRerouteUsage** FoundU = LocalUsagesByDeclAndGroup.Find(UsageKey))
+				{
+					Usage = *FoundU;
+				}
+				else
+				{
+					Usage = NewObject<UMaterialExpressionNamedRerouteUsage>(Mat);
+					if (!Usage) continue;
+					Mat->GetExpressionCollection().AddExpression(Usage);
+					Usage->Declaration = Decl;
+					Usage->DeclarationGuid = Decl->VariableGuid;
+					LocalUsagesByDeclAndGroup.Add(UsageKey, Usage);
+					NodeGroup.Add(Usage, ConsGroup);
+					Reachable.Add(Usage);
+					NewSharedExprs.Add(Usage);
+				}
+
+				// Redirect consumer pin to local Usage bubble, preserving its exact channel Mask!
+				InPin->Expression = Usage;
+				InPin->OutputIndex = 0;
+			}
+		}
+
+		// 4. Node size estimation matching real UE5 Slate card dimensions
 		auto EstimateNodeSize = [](UMaterialExpression* E, int32& OutW, int32& OutH)
 		{
-			if (!E) { OutW = 220; OutH = 140; return; }
+			if (!E) { OutW = 208; OutH = 128; return; }
 			int32 NumInputs = 0;
 			for (FExpressionInputIterator It(E); It; ++It) { ++NumInputs; }
 			const int32 NumOutputs = E->GetOutputs().Num();
@@ -12700,86 +13111,207 @@ namespace
 
 			if (Cast<UMaterialExpressionTextureBase>(E))
 			{
-				OutW = 280; OutH = 310;
+				OutW = 256; OutH = 272;
 			}
 			else if (Cast<UMaterialExpressionVectorParameter>(E))
 			{
-				OutW = 260; OutH = 260;
+				OutW = 240; OutH = 240;
 			}
 			else if (Cast<UMaterialExpressionMaterialFunctionCall>(E))
 			{
-				OutW = 300; OutH = FMath::Max(200, 95 + MaxPins * 34);
+				OutW = 288; OutH = FMath::Max(176, 80 + MaxPins * 32);
+			}
+			else if (Cast<UMaterialExpressionNamedRerouteBase>(E))
+			{
+				OutW = 192; OutH = 80;
+			}
+			else if (Cast<UMaterialExpressionConstant>(E) || Cast<UMaterialExpressionScalarParameter>(E) ||
+			         Cast<UMaterialExpressionTextureCoordinate>(E) || Cast<UMaterialExpressionTime>(E))
+			{
+				OutW = 192; OutH = 96;
 			}
 			else if (Cast<UMaterialExpressionIf>(E))
 			{
-				OutW = 260; OutH = 225;
+				OutW = 240; OutH = 208;
 			}
 			else if (Cast<UMaterialExpressionLinearInterpolate>(E) || Cast<UMaterialExpressionPanner>(E) ||
 			         Cast<UMaterialExpressionFresnel>(E) || Cast<UMaterialExpressionDesaturation>(E))
 			{
-				OutW = 250; OutH = 195;
-			}
-			else if (Cast<UMaterialExpressionNamedRerouteBase>(E))
-			{
-				OutW = 210; OutH = 95;
+				OutW = 224; OutH = 176;
 			}
 			else
 			{
-				OutW = 220; OutH = FMath::Max(140, 80 + MaxPins * 28);
+				OutW = 208; OutH = FMath::Max(128, 64 + MaxPins * 26);
 			}
 		};
 
-		auto EstimateHeight = [&](UMaterialExpression* E) -> int32
+		// Build group node buckets
+		struct FGroupBox
 		{
-			int32 W = 0, H = 0;
-			EstimateNodeSize(E, W, H);
-			return H + 25;
+			int32 GroupId = -1;
+			FString Title;
+			FLinearColor Color = FLinearColor(0.25f, 0.25f, 0.25f, 1.0f);
+			TArray<UMaterialExpression*> Nodes;
+			int32 Width = 0;
+			int32 Height = 0;
+			int32 MinX = 0, MinY = 0, MaxX = 0, MaxY = 0;
 		};
 
-		TMap<UMaterialExpression*, float> NodeY;
-
-		auto GetDesiredConsumerY = [&](const UMaterialExpression* E, float FallbackY) -> float
+		TArray<FGroupBox> Groups;
+		Groups.SetNum(NumGroups);
+		for (int32 s = 0; s < RootSlots.Num(); ++s)
 		{
-			if (const TArray<UMaterialExpression*>* Cons = AllConsumers.Find(E))
-			{
-				float Sum = 0.0f;
-				int32 Cnt = 0;
-				for (UMaterialExpression* C : *Cons)
-				{
-					if (const float* CY = NodeY.Find(C)) { Sum += *CY; ++Cnt; }
-				}
-				if (Cnt > 0) return Sum / static_cast<float>(Cnt);
-			}
-			return FallbackY;
-		};
+			Groups[s].GroupId = s;
+			Groups[s].Title = RootSlots[s].Name;
+			Groups[s].Color = RootSlots[s].Color;
+		}
+		Groups[GroupSharedLogic].GroupId = GroupSharedLogic;
+		Groups[GroupSharedLogic].Title = TEXT("Shared Logic");
+		Groups[GroupSharedLogic].Color = FLinearColor(0.45f, 0.35f, 0.72f, 1.0f);
+		Groups[GroupSharedInputs].GroupId = GroupSharedInputs;
+		Groups[GroupSharedInputs].Title = TEXT("Shared Inputs");
+		Groups[GroupSharedInputs].Color = FLinearColor(0.18f, 0.48f, 0.68f, 1.0f);
 
-		auto LayoutGroup = [&](const TArray<UMaterialExpression*>& GroupNodes, int32 RightX, int32 StartY,
-		                       const FString& CommentTitle, const FLinearColor& CommentColor, bool bAddComment,
-		                       bool bUseBarycenterY, int32& OutMinX, int32& OutMaxY)
+		for (const auto& P : NodeGroup)
 		{
-			OutMinX = RightX;
-			OutMaxY = StartY;
-			if (GroupNodes.Num() == 0) return;
+			if (P.Key && Groups.IsValidIndex(P.Value))
+				Groups[P.Value].Nodes.Add(P.Key);
+		}
 
+		// Shelf layout for Shared Inputs (compact 3-column grid paired with each node's NamedRerouteDeclaration)
+		auto LayoutSharedInputsShelf = [&](FGroupBox& Box)
+		{
+			if (Box.Nodes.Num() == 0) return;
 			TSet<UMaterialExpression*> GroupSet;
-			for (UMaterialExpression* N : GroupNodes) GroupSet.Add(N);
+			for (UMaterialExpression* N : Box.Nodes) GroupSet.Add(N);
+
+			// Pair each inputless source node with its attached NamedRerouteDeclaration(s)
+			TMap<UMaterialExpression*, TArray<UMaterialExpressionNamedRerouteDeclaration*>> DeclOf;
+			TSet<UMaterialExpression*> PairedDecls;
+			TArray<UMaterialExpression*> Sources;
+			for (UMaterialExpression* N : Box.Nodes)
+			{
+				if (UMaterialExpressionNamedRerouteDeclaration* D = Cast<UMaterialExpressionNamedRerouteDeclaration>(N))
+				{
+					if (D->Input.Expression && GroupSet.Contains(D->Input.Expression))
+					{
+						DeclOf.FindOrAdd(D->Input.Expression).Add(D);
+						PairedDecls.Add(D);
+					}
+				}
+			}
+			for (UMaterialExpression* N : Box.Nodes)
+				if (!PairedDecls.Contains(N)) Sources.Add(N);
+
+			Sources.Sort([](const UMaterialExpression& A, const UMaterialExpression& B)
+			{
+				return A.GetClass()->GetName() < B.GetClass()->GetName();
+			});
+
+			const int32 NumCols = (Sources.Num() <= 3) ? 1 : ((Sources.Num() <= 8) ? 2 : 3);
+			constexpr int32 CellPadX = 64;
+			constexpr int32 CellPadY = 32;
+			constexpr int32 PairGapX = 48;
+			TArray<int32> ColY; ColY.SetNumZeroed(NumCols);
+			TArray<int32> ColW; ColW.SetNumZeroed(NumCols);
+
+			// Pre-measure pair sizes to place in balanced columns (shortest column next)
+			TArray<int32> AssignedCol; AssignedCol.SetNumZeroed(Sources.Num());
+			TArray<int32> PairH; PairH.SetNumZeroed(Sources.Num());
+			TArray<int32> PairW; PairW.SetNumZeroed(Sources.Num());
+			for (int32 i = 0; i < Sources.Num(); ++i)
+			{
+				int32 SW = 0, SH = 0;
+				EstimateNodeSize(Sources[i], SW, SH);
+				int32 TotalW = SW, TotalH = SH;
+				if (const auto* Ds = DeclOf.Find(Sources[i]))
+				{
+					TotalW += PairGapX + 192;
+					TotalH = FMath::Max(TotalH, Ds->Num() * 96);
+				}
+				PairW[i] = Snap16(TotalW);
+				PairH[i] = Snap16(TotalH);
+				int32 BestCol = 0;
+				for (int32 c = 1; c < NumCols; ++c)
+					if (ColY[c] < ColY[BestCol]) BestCol = c;
+				AssignedCol[i] = BestCol;
+				ColY[BestCol] += PairH[i] + CellPadY;
+				ColW[BestCol] = FMath::Max(ColW[BestCol], PairW[i]);
+			}
+
+			TArray<int32> ColX; ColX.SetNumZeroed(NumCols);
+			int32 RunX = 0;
+			for (int32 c = 0; c < NumCols; ++c)
+			{
+				ColX[c] = Snap16(RunX);
+				RunX += ColW[c] + CellPadX;
+				ColY[c] = 0;
+			}
+
+			Box.MinX = INT32_MAX; Box.MinY = INT32_MAX; Box.MaxX = INT32_MIN; Box.MaxY = INT32_MIN;
+			for (int32 i = 0; i < Sources.Num(); ++i)
+			{
+				UMaterialExpression* S = Sources[i];
+				const int32 c = AssignedCol[i];
+				int32 SW = 0, SH = 0;
+				EstimateNodeSize(S, SW, SH);
+				const int32 SX = ColX[c];
+				const int32 SY = Snap16(ColY[c] + (PairH[i] - SH) / 2);
+				S->MaterialExpressionEditorX = SX;
+				S->MaterialExpressionEditorY = SY;
+				Box.MinX = FMath::Min(Box.MinX, SX);
+				Box.MinY = FMath::Min(Box.MinY, SY);
+				Box.MaxX = FMath::Max(Box.MaxX, SX + SW);
+				Box.MaxY = FMath::Max(Box.MaxY, SY + SH);
+
+				if (const auto* Ds = DeclOf.Find(S))
+				{
+					int32 DY = ColY[c];
+					for (UMaterialExpressionNamedRerouteDeclaration* D : *Ds)
+					{
+						const int32 DX = Snap16(SX + SW + PairGapX);
+						const int32 DYS = Snap16(DY + (Ds->Num() == 1 ? (PairH[i] - 80) / 2 : 0));
+						D->MaterialExpressionEditorX = DX;
+						D->MaterialExpressionEditorY = DYS;
+						Box.MinX = FMath::Min(Box.MinX, DX);
+						Box.MinY = FMath::Min(Box.MinY, DYS);
+						Box.MaxX = FMath::Max(Box.MaxX, DX + 192);
+						Box.MaxY = FMath::Max(Box.MaxY, DYS + 80);
+						DY += 96;
+					}
+				}
+				ColY[c] += PairH[i] + CellPadY;
+			}
+			Box.Width = Box.MaxX - Box.MinX;
+			Box.Height = Box.MaxY - Box.MinY;
+		};
+
+		// Consumer-anchored multi-pass Sugiyama layout inside one comment box (compact, level, low crossings!)
+		auto LayoutSugiyamaBox = [&](FGroupBox& Box)
+		{
+			if (Box.Nodes.Num() == 0) return;
+			TSet<UMaterialExpression*> GroupSet;
+			for (UMaterialExpression* N : Box.Nodes) GroupSet.Add(N);
 
 			TMap<UMaterialExpression*, TArray<UMaterialExpression*>> LocalConsumers;
+			TMap<UMaterialExpression*, TArray<UMaterialExpression*>> LocalInputs;
 			TMap<UMaterialExpression*, int32> LocalDepth;
-			for (UMaterialExpression* N : GroupNodes) LocalDepth.Add(N, 0);
+			for (UMaterialExpression* N : Box.Nodes) LocalDepth.Add(N, 0);
 
-			for (UMaterialExpression* N : GroupNodes)
+			for (UMaterialExpression* N : Box.Nodes)
 			{
 				for (FExpressionInputIterator It(N); It; ++It)
 				{
 					if (It.Input && It.Input->Expression && GroupSet.Contains(It.Input->Expression))
 					{
 						LocalConsumers.FindOrAdd(It.Input->Expression).AddUnique(N);
+						LocalInputs.FindOrAdd(N).AddUnique(It.Input->Expression);
 					}
 				}
 			}
 
-			const int32 Iters = FMath::Min(GroupNodes.Num(), 64);
+			// Initial longest-path depth (keeps all edges flowing strictly left->right)
+			const int32 Iters = FMath::Min(Box.Nodes.Num(), 64);
 			for (int32 It = 0; It < Iters; ++It)
 			{
 				bool bChanged = false;
@@ -12787,12 +13319,24 @@ namespace
 				{
 					int32 Best = LocalDepth[P.Key];
 					for (UMaterialExpression* C : P.Value)
-					{
 						if (LocalDepth[C] + 1 > Best) { Best = LocalDepth[C] + 1; bChanged = true; }
-					}
 					LocalDepth[P.Key] = Best;
 				}
 				if (!bChanged) break;
+			}
+
+			// Pull single-consumer inputless leaves & reroute usages RIGHT next to their consumer (no long wires, zero backwards arrows!)
+			for (UMaterialExpression* N : Box.Nodes)
+			{
+				const bool bIsLeaf = !LocalInputs.Contains(N) || LocalInputs[N].Num() == 0;
+				if (!bIsLeaf) continue;
+				if (const auto* Cons = LocalConsumers.Find(N); Cons && Cons->Num() > 0)
+				{
+					int32 MaxConsDepth = 0;
+					for (UMaterialExpression* C : *Cons)
+						MaxConsDepth = FMath::Max(MaxConsDepth, LocalDepth[C]);
+					LocalDepth[N] = MaxConsDepth + 1;
+				}
 			}
 
 			int32 MaxD = 0;
@@ -12803,203 +13347,277 @@ namespace
 				Cols.FindOrAdd(P.Value).Add(P.Key);
 			}
 
-			constexpr int32 ColSpacing = 380;
-			int32 MinX = RightX, MaxX = RightX + 260;
-			int32 MinY = INT32_MAX, MaxY = INT32_MIN;
-
+			// Adaptive column X positions (left-to-right: MaxD on left, depth 0 on right)
+			constexpr int32 ColGapX = 80;
+			constexpr int32 RowGapY = 32;
+			TArray<int32> ColW; ColW.SetNumZeroed(MaxD + 1);
 			for (int32 d = 0; d <= MaxD; ++d)
 			{
-				TArray<UMaterialExpression*>* Col = Cols.Find(d);
-				if (!Col || Col->Num() == 0) continue;
-
-				// Sort each column by the average Y of its already-placed consumers (barycenter ordering)
-				Col->Sort([&](const UMaterialExpression& A, const UMaterialExpression& B)
+				if (auto* Col = Cols.Find(d))
 				{
-					return GetDesiredConsumerY(&A, static_cast<float>(StartY)) < GetDesiredConsumerY(&B, static_cast<float>(StartY));
-				});
-
-				const int32 ColX = RightX - d * ColSpacing;
-				MinX = FMath::Min(MinX, ColX);
-
-				if (bUseBarycenterY)
-				{
-					// Place each ungrouped node as close as possible to the Y of what it connects to,
-					// pushing down only to prevent overlap.
-					int32 PrevBottom = INT32_MIN;
 					for (UMaterialExpression* N : *Col)
 					{
-						const int32 H = EstimateHeight(N);
-						int32 TargetY = FMath::RoundToInt(GetDesiredConsumerY(N, static_cast<float>(StartY)));
-						if (PrevBottom != INT32_MIN && TargetY < PrevBottom)
-						{
-							TargetY = PrevBottom;
-						}
-						N->MaterialExpressionEditorX = ColX;
-						N->MaterialExpressionEditorY = TargetY;
-						NodeY.Add(N, static_cast<float>(TargetY));
-						MinY = FMath::Min(MinY, TargetY);
-						MaxY = FMath::Max(MaxY, TargetY + H);
-						PrevBottom = TargetY + H + 20;
-					}
-				}
-				else
-				{
-					int32 CurY = StartY;
-					for (UMaterialExpression* N : *Col)
-					{
-						const int32 H = EstimateHeight(N);
-						N->MaterialExpressionEditorX = ColX;
-						N->MaterialExpressionEditorY = CurY;
-						NodeY.Add(N, static_cast<float>(CurY));
-						MinY = FMath::Min(MinY, CurY);
-						CurY += H;
-						MaxY = FMath::Max(MaxY, CurY);
+						int32 W = 0, H = 0;
+						EstimateNodeSize(N, W, H);
+						ColW[d] = FMath::Max(ColW[d], W);
 					}
 				}
 			}
+			TArray<int32> ColX; ColX.SetNumZeroed(MaxD + 1);
+			int32 RunX = 0;
+			for (int32 d = MaxD; d >= 0; --d)
+			{
+				if (ColW[d] == 0) continue;
+				ColX[d] = Snap16(RunX);
+				RunX += ColW[d] + ColGapX;
+			}
 
-			if (MinY == INT32_MAX) { MinY = StartY; MaxY = StartY; }
-			OutMinX = MinX;
-			OutMaxY = MaxY;
+			// Initial Y assignment by column
+			TMap<UMaterialExpression*, float> LocalY;
+			for (int32 d = 0; d <= MaxD; ++d)
+			{
+				auto* Col = Cols.Find(d);
+				if (!Col) continue;
+				int32 CurY = 0;
+				for (UMaterialExpression* N : *Col)
+				{
+					int32 W = 0, H = 0;
+					EstimateNodeSize(N, W, H);
+					LocalY.Add(N, static_cast<float>(CurY) + H * 0.5f);
+					CurY += H + RowGapY;
+				}
+			}
+
+			// 4-pass forward + backward barycenter Y ordering & vertical centering
+			auto RelaxColumn = [&](int32 d, bool bUseConsumers)
+			{
+				auto* Col = Cols.Find(d);
+				if (!Col || Col->Num() == 0) return;
+				TMap<UMaterialExpression*, float> Desired;
+				for (UMaterialExpression* N : *Col)
+				{
+					float Sum = 0.0f; int32 Cnt = 0;
+					const auto* Adj = bUseConsumers ? LocalConsumers.Find(N) : LocalInputs.Find(N);
+					if (Adj)
+					{
+						for (UMaterialExpression* Peer : *Adj)
+							if (const float* PY = LocalY.Find(Peer)) { Sum += *PY; ++Cnt; }
+					}
+					Desired.Add(N, Cnt > 0 ? (Sum / static_cast<float>(Cnt)) : LocalY.FindRef(N));
+				}
+				Col->Sort([&](const UMaterialExpression& A, const UMaterialExpression& B)
+				{
+					return Desired.FindRef(const_cast<UMaterialExpression*>(&A)) < Desired.FindRef(const_cast<UMaterialExpression*>(&B));
+				});
+				int32 PrevBottom = INT32_MIN;
+				for (UMaterialExpression* N : *Col)
+				{
+					int32 W = 0, H = 0;
+					EstimateNodeSize(N, W, H);
+					int32 TopY = FMath::RoundToInt(Desired.FindRef(N) - H * 0.5f);
+					if (PrevBottom != INT32_MIN && TopY < PrevBottom) TopY = PrevBottom;
+					LocalY[N] = static_cast<float>(TopY) + H * 0.5f;
+					PrevBottom = TopY + H + RowGapY;
+				}
+			};
+
+			for (int32 Pass = 0; Pass < 4; ++Pass)
+			{
+				for (int32 d = 1; d <= MaxD; ++d) RelaxColumn(d, true);
+				for (int32 d = MaxD - 1; d >= 0; --d) RelaxColumn(d, false);
+			}
+
+			// Commit snapped coordinates normalized to local (0, 0) top-left
+			Box.MinX = INT32_MAX; Box.MinY = INT32_MAX; Box.MaxX = INT32_MIN; Box.MaxY = INT32_MIN;
+			for (int32 d = 0; d <= MaxD; ++d)
+			{
+				auto* Col = Cols.Find(d);
+				if (!Col) continue;
+				for (UMaterialExpression* N : *Col)
+				{
+					int32 W = 0, H = 0;
+					EstimateNodeSize(N, W, H);
+					const int32 X = ColX[d];
+					const int32 Y = Snap16(FMath::RoundToInt(LocalY.FindRef(N) - H * 0.5f));
+					N->MaterialExpressionEditorX = X;
+					N->MaterialExpressionEditorY = Y;
+					Box.MinX = FMath::Min(Box.MinX, X);
+					Box.MinY = FMath::Min(Box.MinY, Y);
+					Box.MaxX = FMath::Max(Box.MaxX, X + W);
+					Box.MaxY = FMath::Max(Box.MaxY, Y + H);
+				}
+			}
+			// Normalize box origin to (0, 0)
+			if (Box.MinX != INT32_MAX && Box.MinY != INT32_MAX)
+			{
+				for (UMaterialExpression* N : Box.Nodes)
+				{
+					N->MaterialExpressionEditorX -= Box.MinX;
+					N->MaterialExpressionEditorY -= Box.MinY;
+				}
+				Box.Width = Box.MaxX - Box.MinX;
+				Box.Height = Box.MaxY - Box.MinY;
+				Box.MinX = 0; Box.MinY = 0; Box.MaxX = Box.Width; Box.MaxY = Box.Height;
+			}
 		};
 
-		// Place RootUsages right beside the Material Root node
-		TSet<UMaterialExpression*> Placed;
+		// Run internal layout for every non-empty group
+		LayoutSharedInputsShelf(Groups[GroupSharedInputs]);
+		LayoutSugiyamaBox(Groups[GroupSharedLogic]);
+		TArray<int32> ActiveLayerIds;
+		for (int32 s = 0; s < RootSlots.Num(); ++s)
 		{
-			int32 RootY = -RootSlots.Num() * 55;
+			if (Groups[s].Nodes.Num() > 0)
+			{
+				LayoutSugiyamaBox(Groups[s]);
+				ActiveLayerIds.Add(s);
+			}
+		}
+
+		auto ShiftBoxTo = [&](FGroupBox& Box, int32 TargetLeftX, int32 TargetTopY)
+		{
+			if (Box.Nodes.Num() == 0) return;
+			const int32 DX = Snap16(TargetLeftX - Box.MinX);
+			const int32 DY = Snap16(TargetTopY - Box.MinY);
+			for (UMaterialExpression* N : Box.Nodes)
+			{
+				N->MaterialExpressionEditorX += DX;
+				N->MaterialExpressionEditorY += DY;
+			}
+			Box.MinX += DX; Box.MaxX += DX;
+			Box.MinY += DY; Box.MaxY += DY;
+		};
+
+		// 5. Place RootUsages cleanly beside the Material Root node (X = -320)
+		{
+			int32 RootY = Snap16(-RootSlots.Num() * 48);
 			for (int32 i = 0; i < RootUsages.Num(); ++i)
 			{
 				if (UMaterialExpressionNamedRerouteUsage* U = RootUsages[i])
 				{
-					U->MaterialExpressionEditorX = -300;
+					U->MaterialExpressionEditorX = -320;
 					U->MaterialExpressionEditorY = RootY;
-					NodeY.Add(U, static_cast<float>(RootY));
-					Placed.Add(U);
-					RootY += 110;
+					RootY += 96;
 				}
 			}
 		}
 
-		// Partition remaining nodes into Common/Shared vs per-output Exclusive Layers
-		TArray<UMaterialExpression*> CommonNodes;
-		TArray<TArray<UMaterialExpression*>> LayerNodes;
-		LayerNodes.SetNum(RootSlots.Num());
+		// 6. Balanced 2-column masonry grid for output layer comment boxes (never one skyscraper or one flat line!)
+		constexpr int32 BoxGapX = 160;
+		constexpr int32 BoxGapY = 160;
+		int32 LayerRightAnchor = -560;
+		int32 LeftMostX = LayerRightAnchor;
 
-		for (UMaterialExpression* E : Reachable)
+		if (ActiveLayerIds.Num() <= 3)
 		{
-			if (!E || Placed.Contains(E)) continue;
-			const uint32 Mask = OutputMask.FindRef(E);
-			const int32 Bits = CountBits(Mask);
-
-			if (Bits != 1)
+			int32 CurY = -384;
+			for (int32 id : ActiveLayerIds)
 			{
-				CommonNodes.Add(E);
+				FGroupBox& B = Groups[id];
+				ShiftBoxTo(B, LayerRightAnchor - B.Width, CurY);
+				LeftMostX = FMath::Min(LeftMostX, B.MinX);
+				CurY = B.MaxY + BoxGapY;
 			}
-			else
+		}
+		else
+		{
+			// Partition active layers into 2 balanced columns (right col next to root, left col beside it)
+			TArray<int32> RightColIds, LeftColIds;
+			int32 RightH = 0, LeftH = 0, RightMaxW = 0, LeftMaxW = 0;
+			for (int32 id : ActiveLayerIds)
 			{
-				bool bMatchedSlot = false;
-				for (int32 SlotIdx = 0; SlotIdx < RootSlots.Num(); ++SlotIdx)
+				const FGroupBox& B = Groups[id];
+				if (RightH <= LeftH)
 				{
-					if (Mask & (1u << SlotIdx))
-					{
-						LayerNodes[SlotIdx].Add(E);
-						bMatchedSlot = true;
-						break;
-					}
+					RightColIds.Add(id);
+					RightH += B.Height + BoxGapY;
+					RightMaxW = FMath::Max(RightMaxW, B.Width);
 				}
-				if (!bMatchedSlot)
+				else
 				{
-					CommonNodes.Add(E);
+					LeftColIds.Add(id);
+					LeftH += B.Height + BoxGapY;
+					LeftMaxW = FMath::Max(LeftMaxW, B.Width);
 				}
 			}
-		}
 
-		// Stack Exclusive Output Layers vertically (BaseColor on top, EmissiveColor below, Opacity, Normal, WPO, etc.)
-		int32 LayerCursorY = -400;
-		int32 GlobalMinX = -760;
-		constexpr int32 LayerRightX = -760;
-		constexpr int32 LayerGapY = 220;
-
-		for (int32 SlotIdx = 0; SlotIdx < RootSlots.Num(); ++SlotIdx)
-		{
-			if (LayerNodes[SlotIdx].Num() == 0) continue;
-			int32 LayerMinX = LayerRightX, LayerMaxY = LayerCursorY;
-			LayoutGroup(LayerNodes[SlotIdx], LayerRightX, LayerCursorY,
-			            RootSlots[SlotIdx].Name, RootSlots[SlotIdx].Color, /*bAddComment=*/false,
-			            /*bUseBarycenterY=*/false, LayerMinX, LayerMaxY);
-			GlobalMinX = FMath::Min(GlobalMinX, LayerMinX);
-			LayerCursorY = LayerMaxY + LayerGapY;
-		}
-
-		// Place ungrouped Common/Shared nodes to the left, vertically aligned to the nodes they connect to
-		if (CommonNodes.Num() > 0)
-		{
-			int32 CommonMinX = 0, CommonMaxY = 0;
-			LayoutGroup(CommonNodes, GlobalMinX - 460, -400, FString(), FLinearColor::White, /*bAddComment=*/false,
-			            /*bUseBarycenterY=*/true, CommonMinX, CommonMaxY);
-		}
-
-		// 5. Strict 2D AABB Non-Overlapping Enforcement Pass across ALL expressions in the material.
-		//    Guarantees no two nodes can ever sit on top of each other regardless of node height/pin count.
-		{
-			TArray<UMaterialExpression*> AllLive;
-			for (UMaterialExpression* E : Mat->GetExpressions())
+			int32 CurRY = -384;
+			for (int32 id : RightColIds)
 			{
-				if (E) AllLive.Add(E);
+				FGroupBox& B = Groups[id];
+				ShiftBoxTo(B, LayerRightAnchor - B.Width, CurRY);
+				LeftMostX = FMath::Min(LeftMostX, B.MinX);
+				CurRY = B.MaxY + BoxGapY;
 			}
 
-			constexpr int32 PadX = 30;
-			constexpr int32 PadY = 30;
-			for (int32 Pass = 0; Pass < 8; ++Pass)
+			const int32 LeftColRightEdge = LayerRightAnchor - RightMaxW - BoxGapX;
+			int32 CurLY = -384;
+			for (int32 id : LeftColIds)
 			{
-				AllLive.Sort([](const UMaterialExpression& A, const UMaterialExpression& B)
+				FGroupBox& B = Groups[id];
+				ShiftBoxTo(B, LeftColRightEdge - B.Width, CurLY);
+				LeftMostX = FMath::Min(LeftMostX, B.MinX);
+				CurLY = B.MaxY + BoxGapY;
+			}
+		}
+
+		// Place Shared Logic and Shared Inputs neatly to the left of the layer grid
+		int32 SharedCursorX = LeftMostX - BoxGapX;
+		if (Groups[GroupSharedLogic].Nodes.Num() > 0)
+		{
+			FGroupBox& SL = Groups[GroupSharedLogic];
+			ShiftBoxTo(SL, SharedCursorX - SL.Width, -384);
+			SharedCursorX = SL.MinX - BoxGapX;
+		}
+		if (Groups[GroupSharedInputs].Nodes.Num() > 0)
+		{
+			FGroupBox& SI = Groups[GroupSharedInputs];
+			ShiftBoxTo(SI, SharedCursorX - SI.Width, -384);
+		}
+
+		// 7. Per-box strict non-overlap enforcement + unified comment boxes around every non-empty group
+		constexpr int32 PadX = 24;
+		constexpr int32 PadY = 24;
+		for (FGroupBox& Box : Groups)
+		{
+			if (Box.Nodes.Num() == 0) continue;
+			for (int32 Pass = 0; Pass < 6; ++Pass)
+			{
+				Box.Nodes.Sort([](const UMaterialExpression& A, const UMaterialExpression& B)
 				{
 					if (A.MaterialExpressionEditorX != B.MaterialExpressionEditorX)
 						return A.MaterialExpressionEditorX < B.MaterialExpressionEditorX;
 					return A.MaterialExpressionEditorY < B.MaterialExpressionEditorY;
 				});
-
-				bool bAnyMoved = false;
-				for (int32 i = 0; i < AllLive.Num(); ++i)
+				bool bMoved = false;
+				for (int32 i = 0; i < Box.Nodes.Num(); ++i)
 				{
-					UMaterialExpression* A = AllLive[i];
+					UMaterialExpression* A = Box.Nodes[i];
 					int32 AW = 0, AH = 0;
 					EstimateNodeSize(A, AW, AH);
-					const int32 AX1 = A->MaterialExpressionEditorX;
-					const int32 AX2 = AX1 + AW + PadX;
-					const int32 AY1 = A->MaterialExpressionEditorY;
-					const int32 AY2 = AY1 + AH + PadY;
-
-					for (int32 j = i + 1; j < AllLive.Num(); ++j)
+					const int32 AX1 = A->MaterialExpressionEditorX, AX2 = AX1 + AW + PadX;
+					const int32 AY1 = A->MaterialExpressionEditorY, AY2 = AY1 + AH + PadY;
+					for (int32 j = i + 1; j < Box.Nodes.Num(); ++j)
 					{
-						UMaterialExpression* B = AllLive[j];
-						if (B->MaterialExpressionEditorX >= AX2) break; // sorted by X, no further overlap possible
+						UMaterialExpression* B = Box.Nodes[j];
+						if (B->MaterialExpressionEditorX >= AX2) break;
 						int32 BW = 0, BH = 0;
 						EstimateNodeSize(B, BW, BH);
-						const int32 BX1 = B->MaterialExpressionEditorX;
-						const int32 BX2 = BX1 + BW + PadX;
-						const int32 BY1 = B->MaterialExpressionEditorY;
-						const int32 BY2 = BY1 + BH + PadY;
-
+						const int32 BX1 = B->MaterialExpressionEditorX, BX2 = BX1 + BW + PadX;
+						const int32 BY1 = B->MaterialExpressionEditorY, BY2 = BY1 + BH + PadY;
 						if (AX1 < BX2 && AX2 > BX1 && AY1 < BY2 && AY2 > BY1)
 						{
-							B->MaterialExpressionEditorY = AY2;
-							bAnyMoved = true;
+							B->MaterialExpressionEditorY = Snap16(AY2);
+							bMoved = true;
 						}
 					}
 				}
-				if (!bAnyMoved) break;
+				if (!bMoved) break;
 			}
-		}
 
-		// 6. Create one full unified Comment box per output layer using the final non-overlapping bounds
-		for (int32 SlotIdx = 0; SlotIdx < RootSlots.Num(); ++SlotIdx)
-		{
-			if (LayerNodes[SlotIdx].Num() == 0) continue;
 			int32 MinX = INT32_MAX, MaxX = INT32_MIN, MinY = INT32_MAX, MaxY = INT32_MIN;
-			for (UMaterialExpression* N : LayerNodes[SlotIdx])
+			for (UMaterialExpression* N : Box.Nodes)
 			{
-				if (!N) continue;
 				int32 NW = 0, NH = 0;
 				EstimateNodeSize(N, NW, NH);
 				MinX = FMath::Min(MinX, N->MaterialExpressionEditorX);
@@ -13011,12 +13629,12 @@ namespace
 			{
 				if (UMaterialExpressionComment* Cmt = NewObject<UMaterialExpressionComment>(Mat))
 				{
-					Cmt->Text = RootSlots[SlotIdx].Name;
-					Cmt->CommentColor = RootSlots[SlotIdx].Color;
-					Cmt->MaterialExpressionEditorX = MinX - 45;
-					Cmt->MaterialExpressionEditorY = MinY - 60;
-					Cmt->SizeX = (MaxX - MinX) + 90;
-					Cmt->SizeY = FMath::Max(160, (MaxY - MinY) + 90);
+					Cmt->Text = Box.Title;
+					Cmt->CommentColor = Box.Color;
+					Cmt->MaterialExpressionEditorX = Snap16(MinX - 48);
+					Cmt->MaterialExpressionEditorY = Snap16(MinY - 64);
+					Cmt->SizeX = Snap16((MaxX - MinX) + 96);
+					Cmt->SizeY = Snap16(FMath::Max(160, (MaxY - MinY) + 104));
 					Mat->GetExpressionCollection().AddComment(Cmt);
 				}
 			}
@@ -13030,14 +13648,15 @@ bool FUExplorerShaderTranslator::TranslateMaterialShader(
 	UMaterial* TargetMaterial,
 	const FString& PixelShaderAsm,
 	const TSharedPtr<FJsonObject>& MatObj,
-	const TMap<FString, UTexture2D*>& ImportedTextures)
+	const TMap<FString, UTexture2D*>& ImportedTextures,
+	const TMap<FString, UTexture*>* ImportedAnyTextures)
 {
 	if (!TargetMaterial || PixelShaderAsm.IsEmpty())
 	{
 		return false;
 	}
 
-	FDxbcTranslatorContext Ctx(TargetMaterial, MatObj, ImportedTextures);
+	FDxbcTranslatorContext Ctx(TargetMaterial, MatObj, ImportedTextures, ImportedAnyTextures);
 	const FString EffectivePsAsm = Ctx.RemapViewCbInAsm(PixelShaderAsm, Ctx.PsViewCbSlot);
 	Ctx.ParseAndBuild(EffectivePsAsm);
 	const bool bHasO0 = Ctx.RegValues.Contains(TEXT("o0")) || Ctx.RegValues.Contains(TEXT("o0.xyz"));
