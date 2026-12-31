@@ -38,6 +38,10 @@
 #include "Materials/MaterialExpressionFloor.h"
 #include "Materials/MaterialExpressionCeil.h"
 #include "Materials/MaterialExpressionRound.h"
+#include "Materials/MaterialExpressionTruncate.h"
+#include "Materials/MaterialExpressionTruncateLWC.h"
+#include "Materials/MaterialExpressionFmod.h"
+#include "Materials/MaterialExpressionStep.h"
 #include "Materials/MaterialExpressionLinearInterpolate.h"
 #include "Materials/MaterialExpressionSine.h"
 #include "Materials/MaterialExpressionCosine.h"
@@ -47,6 +51,7 @@
 #include "Materials/MaterialExpressionConstant4Vector.h"
 #include "Materials/MaterialExpressionScalarParameter.h"
 #include "Materials/MaterialExpressionVectorParameter.h"
+#include "Materials/MaterialExpressionTextureSample.h"
 #include "Materials/MaterialExpressionTextureSampleParameter2D.h"
 #include "Materials/MaterialExpressionTextureCoordinate.h"
 #include "Materials/MaterialExpressionComponentMask.h"
@@ -79,6 +84,7 @@
 #include "Materials/MaterialExpressionParticleDirection.h"
 #include "Materials/MaterialExpressionParticleSpeed.h"
 #include "Materials/MaterialExpressionRuntimeVirtualTextureOutput.h"
+#include "Materials/MaterialExpressionStaticSwitchParameter.h"
 #include "Materials/MaterialExpressionTextureSampleParameterVolume.h"
 #endif
 #include "Materials/MaterialExpressionTransform.h"
@@ -415,6 +421,20 @@ namespace
 		UMaterial* Material = nullptr;
 		TArray<TPair<FString, float>> ScalarParams;
 		TArray<TPair<FString, FLinearColor>> VectorParams;
+		TMap<FString, int32> ScalarSortPriorities;
+		TMap<FString, int32> VectorSortPriorities;
+		void ApplyScalarParamMeta(UMaterialExpressionScalarParameter* P, const FString& Name) const
+		{
+			if (!P) return;
+			if (const int32* Pri = ScalarSortPriorities.Find(Name.ToLower()))
+				P->SortPriority = *Pri;
+		}
+		void ApplyVectorParamMeta(UMaterialExpressionVectorParameter* P, const FString& Name) const
+		{
+			if (!P) return;
+			if (const int32* Pri = VectorSortPriorities.Find(Name.ToLower()))
+				P->SortPriority = *Pri;
+		}
 		TArray<TPair<FString, UTexture2D*>> OrderedTextures;
 		TMap<FString, UTexture2D*> TextureByName;
 		TMap<FString, UTexture*> AnyTextureByName;
@@ -453,10 +473,12 @@ namespace
 
 		TArray<FLinearColor> EvaluatedCbSlots;
 		TMap<FString, FString> CbSlotParamNames;
-		TMap<int32, FPreshaderSlotAst> PreshaderVectorSlots;
+		TMap<int32, TArray<FPreshaderSlotAst>> PreshaderVectorSlots;
 		TMap<int32, FPreshaderSlotAst> PreshaderScalarLanes;
 		TMap<int32, FExprPin> PreshaderVectorExprCache;
 		TMap<int32, FExprPin> PreshaderScalarExprCache;
+		TSet<FString> CollidingScalarParamNames;
+		TSet<FString> CollidingVectorParamNames;
 
 		static void ReadVec4FromJson(const TSharedPtr<FJsonObject>& Obj, const TCHAR* Field, FLinearColor& OutC)
 		{
@@ -628,6 +650,17 @@ namespace
 		TSet<FString> EngineWorldNormalRawRegs;
 		TSet<FString> SkyViewTexRegs;
 		bool bSuppressRootConnections = false;
+		bool bCaptureRootPinsOnly = false;
+		TMap<EMaterialProperty, FExprPin> CapturedRoots;
+		void EmitRoot(EMaterialProperty Prop, UMaterialExpression* From, const FString& FromPin)
+		{
+			if (bCaptureRootPinsOnly)
+			{
+				if (From) CapturedRoots.Add(Prop, { From, FromPin, 0, 0, false });
+				return;
+			}
+			ConnectToRootSmart(From, FromPin, Prop);
+		}
 		bool bIsSingleLayerWater = false;
 		FExprPin CapturedSlwScattering;
 		FExprPin CapturedSlwAbsorption;
@@ -723,6 +756,7 @@ namespace
 		int32 FirstMaterialTexSlot = 0;
 		bool bSawSceneDepthSample = false;
 		bool bIsUe51SlateCb = false;
+		bool bHasOriginalPositionSig = false;
 		TMap<UMaterialExpression*, int32> SceneColorDecodeSqCount;
 		bool bUsingInstancedMeshVf = false;
 		FExprPin CapturedOpacityPin;
@@ -952,20 +986,133 @@ namespace
 						{
 							PPin = PPin.NumChannels > 3 ? ApplyMask(PPin, TEXT("xyz"), true) : BroadcastPinChannels(PPin, 3);
 							const int32 D = FMath::Max(0, PPin.Depth - 1);
-							UMaterialExpressionCustom* Cust = Spawn<UMaterialExpressionCustom>(D);
-							if (Cust)
+							// Pure native 3-limb (11, 11, 10 bits) uint32 decomposition: bit-exact to Rand3DPCG16 in float32
+							// with zero custom nodes (all intermediate sums < 8.4M < 2^24, all scales are powers of 2).
+							auto MakeMulK = [&](UMaterialExpression* A, const FString& APin, float K) -> UMaterialExpression*
 							{
-								Cust->Description = TEXT("Rand3DPCG16");
-								Cust->OutputType = CMOT_Float3;
-								Cust->Code = TEXT("uint3 v = uint3(int3(p.xyz));\nv = v * 1664525u + 1013904223u;\nv.x += v.y * v.z;\nv.y += v.z * v.x;\nv.z += v.x * v.y;\nv.x += v.y * v.z;\nv.y += v.z * v.x;\nv.z += v.x * v.y;\nreturn float3(v >> 16u);");
-								FCustomInput InP;
-								InP.InputName = TEXT("p");
-								Cust->Inputs.Add(InP);
-								Cust->RebuildOutputs();
-								ConnectSmart(PPin.Expr, PPin.OutputPin, Cust, TEXT("p"));
+								auto* M = Spawn<UMaterialExpressionMultiply>(D);
+								if (M) { M->ConstB = K; ConnectSmart(A, APin, M, TEXT("A")); }
+								return M;
+							};
+							auto MakeMul = [&](UMaterialExpression* A, UMaterialExpression* B) -> UMaterialExpression*
+							{
+								auto* M = Spawn<UMaterialExpressionMultiply>(D);
+								if (M) { ConnectSmart(A, TEXT(""), M, TEXT("A")); ConnectSmart(B, TEXT(""), M, TEXT("B")); }
+								return M;
+							};
+							auto MakeAddK = [&](UMaterialExpression* A, float K) -> UMaterialExpression*
+							{
+								auto* N = Spawn<UMaterialExpressionAdd>(D);
+								if (N) { N->ConstB = K; ConnectSmart(A, TEXT(""), N, TEXT("A")); }
+								return N;
+							};
+							auto MakeAdd = [&](UMaterialExpression* A, UMaterialExpression* B) -> UMaterialExpression*
+							{
+								auto* N = Spawn<UMaterialExpressionAdd>(D);
+								if (N) { ConnectSmart(A, TEXT(""), N, TEXT("A")); ConnectSmart(B, TEXT(""), N, TEXT("B")); }
+								return N;
+							};
+							auto MakeSub = [&](UMaterialExpression* A, UMaterialExpression* B) -> UMaterialExpression*
+							{
+								auto* N = Spawn<UMaterialExpressionSubtract>(D);
+								if (N) { ConnectSmart(A, TEXT(""), N, TEXT("A")); ConnectSmart(B, TEXT(""), N, TEXT("B")); }
+								return N;
+							};
+							auto MakeSubKFrom = [&](float K, UMaterialExpression* B) -> UMaterialExpression*
+							{
+								auto* N = Spawn<UMaterialExpressionSubtract>(D);
+								if (N) { N->ConstA = K; ConnectSmart(B, TEXT(""), N, TEXT("B")); }
+								return N;
+							};
+							auto MakeFloor = [&](UMaterialExpression* A) -> UMaterialExpression*
+							{
+								auto* N = Spawn<UMaterialExpressionFloor>(D);
+								if (N) ConnectSmart(A, TEXT(""), N, TEXT(""));
+								return N;
+							};
+							auto MakeAbs = [&](UMaterialExpression* A, const FString& APin) -> UMaterialExpression*
+							{
+								auto* N = Spawn<UMaterialExpressionAbs>(D);
+								if (N) ConnectSmart(A, APin, N, TEXT(""));
+								return N;
+							};
+							auto MakeStepK = [&](float Edge, UMaterialExpression* X, const FString& XPin) -> UMaterialExpression*
+							{
+								auto* N = Spawn<UMaterialExpressionStep>(D);
+								if (N) { N->ConstY = Edge; ConnectSmart(X, XPin, N, TEXT("X")); }
+								return N;
+							};
+							auto MakeLerp = [&](UMaterialExpression* A, UMaterialExpression* B, UMaterialExpression* Alpha) -> UMaterialExpression*
+							{
+								auto* N = Spawn<UMaterialExpressionLinearInterpolate>(D);
+								if (N)
+								{
+									ConnectSmart(A, TEXT(""), N, TEXT("A"));
+									ConnectSmart(B, TEXT(""), N, TEXT("B"));
+									ConnectSmart(Alpha, TEXT(""), N, TEXT("Alpha"));
+								}
+								return N;
+							};
+							struct FLimbs3 { UMaterialExpression* L[3]; };
+							auto ToLimbs3 = [&](const FExprPin& Lane) -> FLimbs3
+							{
+								UMaterialExpression* Mag = MakeFloor(MakeAbs(Lane.Expr, Lane.OutputPin));
+								UMaterialExpression* IsNeg = MakeMul(MakeSubKFrom(1.0f, MakeStepK(0.0f, Lane.Expr, Lane.OutputPin)), MakeStepK(1.0f, Mag, TEXT("")));
+								UMaterialExpression* U = MakeLerp(Mag, MakeAddK(Mag, -1.0f), IsNeg);
+								UMaterialExpression* Q1 = MakeFloor(MakeMulK(U, TEXT(""), 1.0f / 2048.0f));
+								UMaterialExpression* M0 = MakeSub(U, MakeMulK(Q1, TEXT(""), 2048.0f));
+								UMaterialExpression* Q2 = MakeFloor(MakeMulK(Q1, TEXT(""), 1.0f / 2048.0f));
+								UMaterialExpression* M1 = MakeSub(Q1, MakeMulK(Q2, TEXT(""), 2048.0f));
+								UMaterialExpression* Q3 = MakeFloor(MakeMulK(Q2, TEXT(""), 1.0f / 1024.0f));
+								UMaterialExpression* M2 = MakeSub(Q2, MakeMulK(Q3, TEXT(""), 1024.0f));
+								return { {
+									MakeLerp(M0, MakeSubKFrom(2047.0f, M0), IsNeg),
+									MakeLerp(M1, MakeSubKFrom(2047.0f, M1), IsNeg),
+									MakeLerp(M2, MakeSubKFrom(1023.0f, M2), IsNeg)
+								} };
+							};
+							auto LcgLimbs3 = [&](const FLimbs3& A) -> FLimbs3
+							{
+								// 1664525 = 1549 + 812*2048, 1013904223 = 863 + 1502*2048 + 241*4194304
+								UMaterialExpression* C0 = MakeAddK(MakeMulK(A.L[0], TEXT(""), 1549.0f), 863.0f);
+								UMaterialExpression* K0 = MakeFloor(MakeMulK(C0, TEXT(""), 1.0f / 2048.0f));
+								UMaterialExpression* R0 = MakeSub(C0, MakeMulK(K0, TEXT(""), 2048.0f));
+								UMaterialExpression* C1 = MakeAdd(MakeAddK(MakeAdd(MakeMulK(A.L[0], TEXT(""), 812.0f), MakeMulK(A.L[1], TEXT(""), 1549.0f)), 1502.0f), K0);
+								UMaterialExpression* K1 = MakeFloor(MakeMulK(C1, TEXT(""), 1.0f / 2048.0f));
+								UMaterialExpression* R1 = MakeSub(C1, MakeMulK(K1, TEXT(""), 2048.0f));
+								UMaterialExpression* C2 = MakeAdd(MakeAddK(MakeAdd(MakeMulK(A.L[1], TEXT(""), 812.0f), MakeMulK(A.L[2], TEXT(""), 1549.0f)), 241.0f), K1);
+								UMaterialExpression* R2 = MakeSub(C2, MakeMulK(MakeFloor(MakeMulK(C2, TEXT(""), 1.0f / 1024.0f)), TEXT(""), 1024.0f));
+								return { { R0, R1, R2 } };
+							};
+							auto MulAdd3 = [&](const FLimbs3& A, const FLimbs3& B, const FLimbs3& Acc) -> FLimbs3
+							{
+								UMaterialExpression* C0 = MakeAdd(MakeMul(A.L[0], B.L[0]), Acc.L[0]);
+								UMaterialExpression* K0 = MakeFloor(MakeMulK(C0, TEXT(""), 1.0f / 2048.0f));
+								UMaterialExpression* R0 = MakeSub(C0, MakeMulK(K0, TEXT(""), 2048.0f));
+								UMaterialExpression* C1 = MakeAdd(MakeAdd(MakeAdd(MakeMul(A.L[0], B.L[1]), MakeMul(A.L[1], B.L[0])), Acc.L[1]), K0);
+								UMaterialExpression* K1 = MakeFloor(MakeMulK(C1, TEXT(""), 1.0f / 2048.0f));
+								UMaterialExpression* R1 = MakeSub(C1, MakeMulK(K1, TEXT(""), 2048.0f));
+								UMaterialExpression* C2 = MakeAdd(MakeAdd(MakeAdd(MakeAdd(MakeMul(A.L[0], B.L[2]), MakeMul(A.L[1], B.L[1])), MakeMul(A.L[2], B.L[0])), Acc.L[2]), K1);
+								UMaterialExpression* R2 = MakeSub(C2, MakeMulK(MakeFloor(MakeMulK(C2, TEXT(""), 1.0f / 1024.0f)), TEXT(""), 1024.0f));
+								return { { R0, R1, R2 } };
+							};
+							auto FromHigh16 = [&](const FLimbs3& V) -> FExprPin
+							{
+								UMaterialExpression* Out = MakeAdd(MakeFloor(MakeMulK(V.L[1], TEXT(""), 1.0f / 32.0f)), MakeMulK(V.L[2], TEXT(""), 64.0f));
+								return { Out, TEXT(""), 1, D, false };
+							};
+							FLimbs3 Vx = LcgLimbs3(ToLimbs3(ApplyMask(PPin, TEXT("x"), true)));
+							FLimbs3 Vy = LcgLimbs3(ToLimbs3(ApplyMask(PPin, TEXT("y"), true)));
+							FLimbs3 Vz = LcgLimbs3(ToLimbs3(ApplyMask(PPin, TEXT("z"), true)));
+							for (int32 Pass = 0; Pass < 2; ++Pass)
+							{
+								Vx = MulAdd3(Vy, Vz, Vx);
+								Vy = MulAdd3(Vz, Vx, Vy);
+								Vz = MulAdd3(Vx, Vy, Vz);
 							}
+							FExprPin OutVec = CombinePins(CombinePins(FromHigh16(Vx), FromHigh16(Vy)), FromHigh16(Vz));
 							SetActiveInst(UshrInst);
-							SetReg(UshrInst.Args[0], { Cust, TEXT(""), 3, D, false });
+							SetReg(UshrInst.Args[0], OutVec);
 							InOutIdx = i + 7;
 							return true;
 						}
@@ -1006,28 +1153,60 @@ namespace
 						{
 							SrcPin = BroadcastPinChannels(SrcPin, DstLen);
 							const int32 D = FMath::Max(0, SrcPin.Depth - 1);
-							UMaterialExpressionCustom* Cust = Spawn<UMaterialExpressionCustom>(D);
-							if (Cust)
+							// Pure native bit extraction: bit k = floor(frac(A / 2^(k+1)) * 2) * 2^k.
+							auto BuildMaskedLane = [&](const FExprPin& Lane, uint32 Mask) -> FExprPin
 							{
-								Cust->Description = TEXT("BitMaskAnd");
-								Cust->OutputType = (DstLen == 1) ? CMOT_Float1
-									: (DstLen == 2) ? CMOT_Float2
-									: (DstLen == 3) ? CMOT_Float3 : CMOT_Float4;
-								if (DstLen == 1)
-									Cust->Code = FString::Printf(TEXT("return float(uint(A) & %uu);"), ActiveMasks[0]);
-								else if (DstLen == 2)
-									Cust->Code = FString::Printf(TEXT("return float2(uint2(A) & uint2(%uu, %uu));"), ActiveMasks[0], ActiveMasks[1]);
-								else if (DstLen == 3)
-									Cust->Code = FString::Printf(TEXT("return float3(uint3(A) & uint3(%uu, %uu, %uu));"), ActiveMasks[0], ActiveMasks[1], ActiveMasks[2]);
-								else
-									Cust->Code = FString::Printf(TEXT("return float4(uint4(A) & uint4(%uu, %uu, %uu, %uu));"), ActiveMasks[0], ActiveMasks[1], ActiveMasks[2], ActiveMasks[3]);
-								FCustomInput InA;
-								InA.InputName = TEXT("A");
-								Cust->Inputs.Add(InA);
-								Cust->RebuildOutputs();
-								ConnectSmart(SrcPin.Expr, SrcPin.OutputPin, Cust, TEXT("A"));
+								if (Mask == 0u) return MakeConst(0.0f, D);
+								UMaterialExpression* Sum = nullptr;
+								for (int32 Bit = 0; Bit < 16; ++Bit)
+								{
+									if ((Mask & (1u << Bit)) == 0u) continue;
+									auto* ScaleDown = Spawn<UMaterialExpressionMultiply>(D);
+									if (ScaleDown)
+									{
+										ScaleDown->ConstB = 1.0f / static_cast<float>(1u << (Bit + 1));
+										ConnectSmart(Lane.Expr, Lane.OutputPin, ScaleDown, TEXT("A"));
+									}
+									auto* FracN = Spawn<UMaterialExpressionFrac>(D);
+									if (FracN) ConnectSmart(ScaleDown, TEXT(""), FracN, TEXT(""));
+									auto* Mul2 = Spawn<UMaterialExpressionMultiply>(D);
+									if (Mul2) { Mul2->ConstB = 2.0f; ConnectSmart(FracN, TEXT(""), Mul2, TEXT("A")); }
+									auto* FlrN = Spawn<UMaterialExpressionFloor>(D);
+									if (FlrN) ConnectSmart(Mul2, TEXT(""), FlrN, TEXT(""));
+									UMaterialExpression* Term = FlrN;
+									if (Bit > 0)
+									{
+										auto* ScaleUp = Spawn<UMaterialExpressionMultiply>(D);
+										if (ScaleUp)
+										{
+											ScaleUp->ConstB = static_cast<float>(1u << Bit);
+											ConnectSmart(FlrN, TEXT(""), ScaleUp, TEXT("A"));
+										}
+										Term = ScaleUp;
+									}
+									if (!Sum) Sum = Term;
+									else
+									{
+										auto* AddN = Spawn<UMaterialExpressionAdd>(D);
+										if (AddN)
+										{
+											ConnectSmart(Sum, TEXT(""), AddN, TEXT("A"));
+											ConnectSmart(Term, TEXT(""), AddN, TEXT("B"));
+										}
+										Sum = AddN;
+									}
+								}
+								return { Sum, TEXT(""), 1, D, false };
+							};
+							static const TCHAR* LaneChars[] = { TEXT("x"), TEXT("y"), TEXT("z"), TEXT("w") };
+							FExprPin OutPin;
+							for (int32 li = 0; li < DstLen; ++li)
+							{
+								FExprPin LaneIn = (DstLen == 1) ? SrcPin : ApplyMask(SrcPin, LaneChars[li], true);
+								FExprPin LaneOut = BuildMaskedLane(LaneIn, ActiveMasks[li]);
+								OutPin = (li == 0) ? LaneOut : CombinePins(OutPin, LaneOut);
 							}
-							SetReg(Inst.Args[0], { Cust, TEXT(""), DstLen, D, false });
+							SetReg(Inst.Args[0], OutPin);
 							return true;
 						}
 					}
@@ -1081,16 +1260,29 @@ namespace
 						}
 					}
 				}
-				if (ViewCbRemap.Num() == 0)
+				if (const int32* OldRough = ViewCbRemap.Find(129); ViewCbRemap.Num() == 0 || (OldRough && *OldRough == 134))
 				{
 					FString EngVer;
 					if (MatObj->TryGetStringField(TEXT("EngineVersion"), EngVer) && EngVer.Equals(TEXT("GAME_UE4_23"), ESearchCase::IgnoreCase))
 					{
+						ViewCbRemap.Empty();
 						ViewCbRemap.Add(40, 44); ViewCbRemap.Add(41, 45); ViewCbRemap.Add(42, 46); ViewCbRemap.Add(43, 47);
-						ViewCbRemap.Add(62, 70);
-						ViewCbRemap.Add(121, 126); ViewCbRemap.Add(122, 129);
+						ViewCbRemap.Add(59, 67); ViewCbRemap.Add(60, 67); ViewCbRemap.Add(62, 70);
+						ViewCbRemap.Add(121, 129); ViewCbRemap.Add(122, 130);
 						ViewCbRemap.Add(126, 136); ViewCbRemap.Add(127, 137); ViewCbRemap.Add(128, 138);
-						ViewCbRemap.Add(130, 140); ViewCbRemap.Add(135, 145);
+						ViewCbRemap.Add(129, 139); ViewCbRemap.Add(130, 140); ViewCbRemap.Add(131, 141);
+						ViewCbRemap.Add(132, 142); ViewCbRemap.Add(133, 143); ViewCbRemap.Add(134, 144); ViewCbRemap.Add(135, 145);
+					}
+				}
+				{
+					FString EngVer;
+					if (MatObj->TryGetStringField(TEXT("EngineVersion"), EngVer))
+					{
+						// View.bSubsurfacePostprocessEnabled = 0 in neutral rendering (matches BasePassPixelShader.usf:2376).
+						if (EngVer.Equals(TEXT("GAME_UE5_0"), ESearchCase::IgnoreCase) && !ViewCbRemap.Contains(151))
+							ViewCbRemap.Add(151, 183);
+						else if (EngVer.Equals(TEXT("GAME_UE5_1"), ESearchCase::IgnoreCase) && !ViewCbRemap.Contains(246))
+							ViewCbRemap.Add(246, 183);
 					}
 				}
 				if (MatObj->TryGetNumberField(TEXT("VsMpcCbSlot"), NumVal))
@@ -1236,24 +1428,130 @@ namespace
 							SlotAst.Root = ParsePreshaderAstNode(*RootObj);
 						if (SlotAst.bIsScalar)
 							PreshaderScalarLanes.Add(SlotAst.SlotIndex * 4 + FMath::Clamp(SlotAst.ComponentOffset, 0, 3), MoveTemp(SlotAst));
-						else if (!PreshaderVectorSlots.Contains(SlotAst.SlotIndex))
-							PreshaderVectorSlots.Add(SlotAst.SlotIndex, MoveTemp(SlotAst));
+						else
+						{
+							TArray<FPreshaderSlotAst>& VecArr = PreshaderVectorSlots.FindOrAdd(SlotAst.SlotIndex);
+							bool bDupOffset = false;
+							for (const FPreshaderSlotAst& Existing : VecArr)
+							{
+								if (Existing.ComponentOffset == SlotAst.ComponentOffset) { bDupOffset = true; break; }
+							}
+							if (!bDupOffset)
+								VecArr.Add(MoveTemp(SlotAst));
+						}
 					}
 					for (const auto& Pair : PreshaderVectorSlots)
 					{
-						const FPreshaderSlotAst& S = Pair.Value;
-						if (S.Root.Op == TEXT("RvtUniform"))
+						for (const FPreshaderSlotAst& S : Pair.Value)
 						{
-							const int32 Key = (S.Root.TextureIndex >= 0) ? S.Root.TextureIndex : -1;
-							FRvtUniformDesc& Desc = RvtUniformDescs.FindOrAdd(Key);
-							Desc.TextureIndex = Key;
-							if (Desc.ParamName.IsEmpty() && !S.Root.ParamName.IsEmpty())
-								Desc.ParamName = S.Root.ParamName;
-							if (S.Root.VectorIndex == 0) Desc.OriginSlot = S.SlotIndex;
-							else if (S.Root.VectorIndex == 1) Desc.USlot = S.SlotIndex;
-							else if (S.Root.VectorIndex == 2) Desc.VSlot = S.SlotIndex;
-							else if (S.Root.VectorIndex == 3) Desc.HeightUnpackSlot = S.SlotIndex;
-							RvtCbSlotToTexIdx.Add(S.SlotIndex, Key);
+							if (S.Root.Op == TEXT("RvtUniform"))
+							{
+								const int32 Key = (S.Root.TextureIndex >= 0) ? S.Root.TextureIndex : -1;
+								FRvtUniformDesc& Desc = RvtUniformDescs.FindOrAdd(Key);
+								Desc.TextureIndex = Key;
+								if (Desc.ParamName.IsEmpty() && !S.Root.ParamName.IsEmpty())
+									Desc.ParamName = S.Root.ParamName;
+								if (S.Root.VectorIndex == 0) Desc.OriginSlot = S.SlotIndex;
+								else if (S.Root.VectorIndex == 1) Desc.USlot = S.SlotIndex;
+								else if (S.Root.VectorIndex == 2) Desc.VSlot = S.SlotIndex;
+								else if (S.Root.VectorIndex == 3) Desc.HeightUnpackSlot = S.SlotIndex;
+								RvtCbSlotToTexIdx.Add(S.SlotIndex, Key);
+							}
+						}
+					}
+				}
+
+				// Detect parameter names bound to multiple CB slots/AST nodes with differing values.
+				// UE merges duplicate ParameterNames into one value, so colliding slots emit unnamed Constants.
+				{
+					TMap<FString, float> SeenScalarVals;
+					TMap<FString, FLinearColor> SeenVectorVals;
+					auto IsSelColorName = [](const FString& Name) -> bool
+					{
+						return Name.Equals(TEXT("SelectionColor"), ESearchCase::IgnoreCase) ||
+							Name.Equals(TEXT("SelectionColor.a"), ESearchCase::IgnoreCase);
+					};
+					auto RecordScalarVal = [&](const FString& Name, float Val)
+					{
+						if (Name.IsEmpty() || IsSelColorName(Name)) return;
+						const FString Key = Name.ToLower();
+						if (const float* Prev = SeenScalarVals.Find(Key))
+						{
+							if (!FMath::IsNearlyEqual(*Prev, Val, 1e-5f))
+								CollidingScalarParamNames.Add(Key);
+						}
+						else
+						{
+							SeenScalarVals.Add(Key, Val);
+						}
+					};
+					auto RecordVectorVal = [&](const FString& Name, const FLinearColor& Val)
+					{
+						if (Name.IsEmpty() || IsSelColorName(Name)) return;
+						const FString Key = Name.ToLower();
+						if (const FLinearColor* Prev = SeenVectorVals.Find(Key))
+						{
+							if (!FMath::IsNearlyEqual(Prev->R, Val.R, 1e-5f) ||
+								!FMath::IsNearlyEqual(Prev->G, Val.G, 1e-5f) ||
+								!FMath::IsNearlyEqual(Prev->B, Val.B, 1e-5f) ||
+								!FMath::IsNearlyEqual(Prev->A, Val.A, 1e-5f))
+								CollidingVectorParamNames.Add(Key);
+						}
+						else
+						{
+							SeenVectorVals.Add(Key, Val);
+						}
+					};
+					auto ScanAstImpl = [&](auto& Self, const FPreshaderAstNode& Node) -> void
+					{
+						if (Node.Op == TEXT("ScalarParam") && !Node.ParamName.IsEmpty())
+							RecordScalarVal(Node.ParamName, Node.ConstValue.R);
+						else if (Node.Op == TEXT("VectorParam") && !Node.ParamName.IsEmpty())
+							RecordVectorVal(Node.ParamName, Node.ConstValue);
+						for (const FPreshaderAstNode& Child : Node.Args)
+							Self(Self, Child);
+					};
+					for (const auto& Pair : PreshaderScalarLanes)
+					{
+						if (Pair.Value.Root.Op == TEXT("ScalarParam") && !Pair.Value.Root.ParamName.IsEmpty())
+							RecordScalarVal(Pair.Value.Root.ParamName, Pair.Value.EvaluatedValue.R);
+						else
+							ScanAstImpl(ScanAstImpl, Pair.Value.Root);
+					}
+					for (const auto& Pair : PreshaderVectorSlots)
+					{
+						for (const FPreshaderSlotAst& S : Pair.Value)
+						{
+							if (S.Root.Op == TEXT("VectorParam") && !S.Root.ParamName.IsEmpty())
+								RecordVectorVal(S.Root.ParamName, S.EvaluatedValue);
+							else
+								ScanAstImpl(ScanAstImpl, S.Root);
+						}
+					}
+					for (const auto& Pair : CbSlotParamNames)
+					{
+						const FString& Key = Pair.Key;
+						const FString& Name = Pair.Value;
+						int32 DotIdx = INDEX_NONE;
+						if (Key.FindChar(TEXT('.'), DotIdx))
+						{
+							const int32 Slot = FCString::Atoi(*Key.Left(DotIdx));
+							const TCHAR Ch = (DotIdx + 1 < Key.Len()) ? Key[DotIdx + 1] : TEXT('x');
+							if (EvaluatedCbSlots.IsValidIndex(Slot))
+							{
+								const FString WholeKey = FString::Printf(TEXT("%d"), Slot);
+								if (const FString* WholeName = CbSlotParamNames.Find(WholeKey); WholeName && WholeName->Equals(Name, ESearchCase::IgnoreCase))
+									continue;
+								const FLinearColor& C = EvaluatedCbSlots[Slot];
+								const float V = (Ch == TEXT('y')) ? C.G : (Ch == TEXT('z')) ? C.B : (Ch == TEXT('w')) ? C.A : C.R;
+								RecordScalarVal(Name, V);
+							}
+						}
+						else
+						{
+							const int32 Slot = FCString::Atoi(*Key);
+							if (EvaluatedCbSlots.IsValidIndex(Slot))
+								RecordVectorVal(Name, EvaluatedCbSlots[Slot]);
 						}
 					}
 				}
@@ -1261,6 +1559,7 @@ namespace
 				const TArray<TSharedPtr<FJsonValue>>* OrderedScalars = nullptr;
 				if (MatObj->TryGetArrayField(TEXT("OrderedScalarParams"), OrderedScalars) && OrderedScalars && OrderedScalars->Num() > 0)
 				{
+					int32 OrderIdx = 0;
 					for (const TSharedPtr<FJsonValue>& V : *OrderedScalars)
 					{
 						if (const TSharedPtr<FJsonObject> Obj = V->AsObject(); Obj.IsValid())
@@ -1268,6 +1567,7 @@ namespace
 							const FString Key = Obj->GetStringField(TEXT("Name"));
 							const float Val = static_cast<float>(Obj->GetNumberField(TEXT("Value")));
 							ScalarParams.Add(TPair<FString, float>(Key, Val));
+							ScalarSortPriorities.FindOrAdd(Key.ToLower()) = OrderIdx++;
 						}
 					}
 				}
@@ -1288,6 +1588,7 @@ namespace
 				const TArray<TSharedPtr<FJsonValue>>* OrderedVectors = nullptr;
 				if (MatObj->TryGetArrayField(TEXT("OrderedVectorParams"), OrderedVectors) && OrderedVectors && OrderedVectors->Num() > 0)
 				{
+					int32 OrderIdx = 0;
 					for (const TSharedPtr<FJsonValue>& V : *OrderedVectors)
 					{
 						if (const TSharedPtr<FJsonObject> Obj = V->AsObject(); Obj.IsValid())
@@ -1301,6 +1602,7 @@ namespace
 								const float B = static_cast<float>((*Arr)[2]->AsNumber());
 								const float A = Arr->Num() >= 4 ? static_cast<float>((*Arr)[3]->AsNumber()) : 1.0f;
 								VectorParams.Add(TPair<FString, FLinearColor>(Key, FLinearColor(R, G, B, A)));
+								VectorSortPriorities.FindOrAdd(Key.ToLower()) = OrderIdx++;
 							}
 						}
 					}
@@ -1874,7 +2176,7 @@ namespace
 			return { App, TEXT(""), A.NumChannels + B.NumChannels, D, false };
 		}
 
-		FExprPin WrapNormalMapToRaw01(const UMaterialExpressionTextureSampleParameter2D* TexNode, const FExprPin& Pin, int32 D)
+		FExprPin WrapNormalMapToRaw01(const UMaterialExpressionTextureSample* TexNode, const FExprPin& Pin, int32 D)
 		{
 			if (!TexNode || TexNode->SamplerType != SAMPLERTYPE_Normal || !Pin.IsValid())
 				return Pin;
@@ -3356,8 +3658,10 @@ namespace
 								PreshaderScalarLanes.Contains(SlotIdx * 4 + 1) ||
 								PreshaderScalarLanes.Contains(SlotIdx * 4 + 2) ||
 								PreshaderScalarLanes.Contains(SlotIdx * 4 + 3);
-							const bool bHasPreshaderVector = PreshaderVectorSlots.Contains(SlotIdx);
-							const bool bIsPackedScalarSlot = bHasPreshaderScalar ||
+							const TArray<FPreshaderSlotAst>* VecArrAtSlot = PreshaderVectorSlots.Find(SlotIdx);
+							const bool bHasPreshaderVector = VecArrAtSlot && VecArrAtSlot->Num() > 0;
+							const bool bHasMultiPreshaderVector = VecArrAtSlot && VecArrAtSlot->Num() > 1;
+							const bool bIsPackedScalarSlot = bHasPreshaderScalar || bHasMultiPreshaderVector ||
 								(!bHasPreshaderVector && !bHasWholeName && (bHasCompNames || (CbVectorCount > 0 && SlotIdx >= CbVectorCount)));
 
 							auto MakeVectorConstantPin = [&](const FLinearColor& C, int32 Comps, int32 Depth) -> FExprPin
@@ -3398,20 +3702,24 @@ namespace
 								}
 								if (Ast.Op == TEXT("ScalarParam") && !Ast.ParamName.IsEmpty())
 								{
+									if (CollidingScalarParamNames.Contains(Ast.ParamName.ToLower()))
+										return MakeConst(Ast.ConstValue.R, 6);
 									const FString PKey = TEXT("AST_S|") + Ast.ParamName;
 									if (FExprPin* CachedP = ParamCache.Find(PKey)) return *CachedP;
 									UMaterialExpressionScalarParameter* P = Spawn<UMaterialExpressionScalarParameter>(6);
-									if (P) { P->ParameterName = FName(*Ast.ParamName); P->DefaultValue = Ast.ConstValue.R; }
+									if (P) { P->ParameterName = FName(*Ast.ParamName); P->DefaultValue = Ast.ConstValue.R; ApplyScalarParamMeta(P, Ast.ParamName); }
 									FExprPin OutP = { P, TEXT(""), 1, 6, false, false };
 									ParamCache.Add(PKey, OutP);
 									return OutP;
 								}
 								if (Ast.Op == TEXT("VectorParam") && !Ast.ParamName.IsEmpty())
 								{
+									if (CollidingVectorParamNames.Contains(Ast.ParamName.ToLower()))
+										return MakeVectorConstantPin(Ast.ConstValue, 4, 6);
 									const FString PKey = TEXT("AST_V|") + Ast.ParamName;
 									if (FExprPin* CachedP = ParamCache.Find(PKey)) return *CachedP;
 									UMaterialExpressionVectorParameter* P = Spawn<UMaterialExpressionVectorParameter>(6);
-									if (P) { P->ParameterName = FName(*Ast.ParamName); P->DefaultValue = Ast.ConstValue; }
+									if (P) { P->ParameterName = FName(*Ast.ParamName); P->DefaultValue = Ast.ConstValue; ApplyVectorParamMeta(P, Ast.ParamName); }
 									FExprPin OutP = CombinePins({ P, TEXT("RGB"), 3, 6, false }, { P, TEXT("A"), 1, 6, false });
 									ParamCache.Add(PKey, OutP);
 									return OutP;
@@ -3603,6 +3911,11 @@ namespace
 										else
 											Pin = MakeConst(SlotAst->EvaluatedValue.R, 6);
 									}
+									else if (SlotAst->Root.Op == TEXT("ScalarParam") && !SlotAst->Root.ParamName.IsEmpty() &&
+										CollidingScalarParamNames.Contains(SlotAst->Root.ParamName.ToLower()))
+									{
+										Pin = MakeConst(SlotAst->EvaluatedValue.R, 6);
+									}
 									else
 									{
 										Pin = BuildPreshaderNode(SlotAst->Root);
@@ -3612,46 +3925,68 @@ namespace
 									PreshaderScalarExprCache.Add(Key, Pin);
 									return Pin;
 								}
-								if (const FPreshaderSlotAst* VecAst = PreshaderVectorSlots.Find(InSlot))
+								if (const TArray<FPreshaderSlotAst>* VecArr = PreshaderVectorSlots.Find(InSlot))
 								{
-									FExprPin VPin;
-									if (FExprPin* CachedV = PreshaderVectorExprCache.Find(InSlot)) VPin = *CachedV;
-									else
+									const FPreshaderSlotAst* VecAst = nullptr;
+									for (const FPreshaderSlotAst& Cand : *VecArr)
 									{
-										if (!VecAst->Root.bHasDynamicParam)
+										if (CompOff >= Cand.ComponentOffset && CompOff < Cand.ComponentOffset + FMath::Max(1, Cand.ComponentCount))
 										{
-											if (VecAst->Root.ParamName.Equals(TEXT("SelectionColor"), ESearchCase::IgnoreCase))
-												VPin = { MakeConst(0.0f, 6).Expr, TEXT(""), 4, 6, false, true };
-											else
-												VPin = MakeVectorConstantPin(VecAst->EvaluatedValue, 4, 6);
+											VecAst = &Cand;
+											break;
 										}
-										else if (VecAst->Root.Op == TEXT("VectorParam") && !VecAst->Root.ParamName.IsEmpty())
-										{
-											const FString PKey = TEXT("AST_V_RAW|") + VecAst->Root.ParamName;
-											if (FExprPin* C = ParamCache.Find(PKey)) VPin = *C;
-											else
-											{
-												UMaterialExpressionVectorParameter* P = Spawn<UMaterialExpressionVectorParameter>(6);
-												if (P) { P->ParameterName = FName(*VecAst->Root.ParamName); P->DefaultValue = VecAst->Root.ConstValue; }
-												VPin = { P, TEXT("RGB"), 3, 6, false, false };
-												ParamCache.Add(PKey, VPin);
-											}
-										}
+									}
+									if (!VecAst && VecArr->Num() == 1)
+										VecAst = &(*VecArr)[0];
+									if (VecAst)
+									{
+										const int32 VecCacheKey = InSlot * 4 + FMath::Clamp(VecAst->ComponentOffset, 0, 3);
+										FExprPin VPin;
+										if (FExprPin* CachedV = PreshaderVectorExprCache.Find(VecCacheKey)) VPin = *CachedV;
 										else
 										{
-											VPin = BuildPreshaderNode(VecAst->Root);
+											if (!VecAst->Root.bHasDynamicParam)
+											{
+												if (VecAst->Root.ParamName.Equals(TEXT("SelectionColor"), ESearchCase::IgnoreCase))
+													VPin = { MakeConst(0.0f, 6).Expr, TEXT(""), 4, 6, false, true };
+												else
+													VPin = MakeVectorConstantPin(VecAst->EvaluatedValue, 4, 6);
+											}
+											else if (VecAst->Root.Op == TEXT("VectorParam") && !VecAst->Root.ParamName.IsEmpty())
+											{
+												if (CollidingVectorParamNames.Contains(VecAst->Root.ParamName.ToLower()))
+												{
+													VPin = MakeVectorConstantPin(VecAst->EvaluatedValue, 4, 6);
+												}
+												else
+												{
+													const FString PKey = TEXT("AST_V_RAW|") + VecAst->Root.ParamName;
+													if (FExprPin* C = ParamCache.Find(PKey)) VPin = *C;
+													else
+													{
+														UMaterialExpressionVectorParameter* P = Spawn<UMaterialExpressionVectorParameter>(6);
+														if (P) { P->ParameterName = FName(*VecAst->Root.ParamName); P->DefaultValue = VecAst->Root.ConstValue; ApplyVectorParamMeta(P, VecAst->Root.ParamName); }
+														VPin = { P, TEXT("RGB"), 3, 6, false, false };
+														ParamCache.Add(PKey, VPin);
+													}
+												}
+											}
+											else
+											{
+												VPin = BuildPreshaderNode(VecAst->Root);
+											}
+											PreshaderVectorExprCache.Add(VecCacheKey, VPin);
 										}
-										PreshaderVectorExprCache.Add(InSlot, VPin);
+										static const TCHAR* LaneChars[] = { TEXT("x"), TEXT("y"), TEXT("z"), TEXT("w") };
+										FExprPin OutLane;
+										const int32 AdjComp = CompOff - VecAst->ComponentOffset;
+										if (VPin.bIsSelectionColor || VPin.bIsBoilerplate) OutLane = VPin;
+										else if (AdjComp < 0) OutLane = MakeConst(0.0f, 6);
+										else if (Cast<UMaterialExpressionVectorParameter>(VPin.Expr) && AdjComp == 3) OutLane = { VPin.Expr, TEXT("A"), 1, VPin.Depth, false };
+										else OutLane = ApplyMask(VPin, LaneChars[FMath::Clamp(AdjComp, 0, 3)], true);
+										PreshaderScalarExprCache.Add(Key, OutLane);
+										return OutLane;
 									}
-									static const TCHAR* LaneChars[] = { TEXT("x"), TEXT("y"), TEXT("z"), TEXT("w") };
-									FExprPin OutLane;
-									const int32 AdjComp = CompOff - VecAst->ComponentOffset;
-									if (VPin.bIsSelectionColor || VPin.bIsBoilerplate) OutLane = VPin;
-									else if (AdjComp < 0) OutLane = MakeConst(0.0f, 6);
-									else if (Cast<UMaterialExpressionVectorParameter>(VPin.Expr) && AdjComp == 3) OutLane = { VPin.Expr, TEXT("A"), 1, VPin.Depth, false };
-									else OutLane = ApplyMask(VPin, LaneChars[FMath::Clamp(AdjComp, 0, 3)], true);
-									PreshaderScalarExprCache.Add(Key, OutLane);
-									return OutLane;
 								}
 								return FExprPin();
 							};
@@ -3672,10 +4007,14 @@ namespace
 								}
 
 								FString ExactName;
+								bool bFromWholeName = false;
 								if (const FString* FoundComp = CbSlotParamNames.Find(FString::Printf(TEXT("%d.%c"), InSlot, CompChar)))
 									ExactName = *FoundComp;
 								else if (const FString* FoundWhole = CbSlotParamNames.Find(FString::Printf(TEXT("%d"), InSlot)))
+								{
 									ExactName = *FoundWhole;
+									bFromWholeName = true;
+								}
 
 								if (ExactName.Equals(TEXT("SelectionColor"), ESearchCase::IgnoreCase) ||
 									ExactName.Equals(TEXT("SelectionColor.a"), ESearchCase::IgnoreCase))
@@ -3686,52 +4025,45 @@ namespace
 								}
 
 								FExprPin OutScalar;
-								if (EvaluatedCbSlots.IsValidIndex(InSlot))
+								if (!ExactName.IsEmpty())
 								{
-									const FLinearColor& SlotVal = EvaluatedCbSlots[InSlot];
-									const float ExactFloat = (CompOff == 1) ? SlotVal.G : (CompOff == 2) ? SlotVal.B : (CompOff == 3) ? SlotVal.A : SlotVal.R;
-									FString MatchedName = ExactName;
-									if (MatchedName.IsEmpty())
+									float DefaultVal = 0.0f;
+									if (EvaluatedCbSlots.IsValidIndex(InSlot))
+									{
+										const FLinearColor& SlotVal = EvaluatedCbSlots[InSlot];
+										DefaultVal = (CompOff == 1) ? SlotVal.G : (CompOff == 2) ? SlotVal.B : (CompOff == 3) ? SlotVal.A : SlotVal.R;
+									}
+									else
 									{
 										for (const auto& SP : ScalarParams)
 										{
-											if (!SP.Key.StartsWith(TEXT("SelectionColor"), ESearchCase::IgnoreCase) &&
-												FMath::IsNearlyEqual(SP.Value, ExactFloat, 0.001f))
+											if (SP.Key.Equals(ExactName, ESearchCase::IgnoreCase))
 											{
-												MatchedName = SP.Key;
+												DefaultVal = SP.Value;
 												break;
 											}
 										}
 									}
-									if (MatchedName.IsEmpty())
-										MatchedName = FString::Printf(TEXT("Param_%d_%d"), InSlot, CompOff);
-									UMaterialExpressionScalarParameter* Param = Spawn<UMaterialExpressionScalarParameter>(6);
-									if (Param) { Param->ParameterName = FName(*MatchedName); Param->DefaultValue = ExactFloat; }
-									OutScalar = { Param, TEXT(""), 1, 6, false, false };
-								}
-								else if (!ExactName.IsEmpty())
-								{
-									float DefaultVal = 0.0f;
-									for (const auto& SP : ScalarParams)
+									const bool bCollides = bFromWholeName
+										? CollidingVectorParamNames.Contains(ExactName.ToLower())
+										: CollidingScalarParamNames.Contains(ExactName.ToLower());
+									if (bCollides)
 									{
-										if (SP.Key.Equals(ExactName, ESearchCase::IgnoreCase))
-										{
-											DefaultVal = SP.Value;
-											break;
-										}
+										OutScalar = MakeConst(DefaultVal, 6);
 									}
-									UMaterialExpressionScalarParameter* Param = Spawn<UMaterialExpressionScalarParameter>(6);
-									if (Param) { Param->ParameterName = FName(*ExactName); Param->DefaultValue = DefaultVal; }
-									OutScalar = { Param, TEXT(""), 1, 6, false, false };
+									else
+									{
+										UMaterialExpressionScalarParameter* Param = Spawn<UMaterialExpressionScalarParameter>(6);
+										if (Param) { Param->ParameterName = FName(*ExactName); Param->DefaultValue = DefaultVal; ApplyScalarParamMeta(Param, ExactName); }
+										OutScalar = { Param, TEXT(""), 1, 6, false, false };
+									}
 								}
-								else if (ScalarParams.Num() > 0)
+								else if (EvaluatedCbSlots.IsValidIndex(InSlot))
 								{
-									const int32 ScalarBase = (CbVectorCount > 0) ? FMath::Max(0, InSlot - CbVectorCount) : InSlot;
-									const int32 ScalarIdx = FMath::Max(0, ScalarBase * 4 + CompOff) % ScalarParams.Num();
-									const auto& SP = ScalarParams[ScalarIdx];
-									UMaterialExpressionScalarParameter* Param = Spawn<UMaterialExpressionScalarParameter>(6);
-									if (Param) { Param->ParameterName = FName(*SP.Key); Param->DefaultValue = SP.Value; }
-									OutScalar = { Param, TEXT(""), 1, 6, false, false };
+									// Unnamed CB slot (not an MI-changeable parameter in material.json): emit a plain unnamed Constant.
+									const FLinearColor& SlotVal = EvaluatedCbSlots[InSlot];
+									const float ExactFloat = (CompOff == 1) ? SlotVal.G : (CompOff == 2) ? SlotVal.B : (CompOff == 3) ? SlotVal.A : SlotVal.R;
+									OutScalar = MakeConst(ExactFloat, 6);
 								}
 								else
 								{
@@ -3748,51 +4080,78 @@ namespace
 								if (FExprPin* CachedVec = ParamCache.Find(VecKey))
 									return *CachedVec;
 
-								if (const FPreshaderSlotAst* VecAst = PreshaderVectorSlots.Find(InSlot))
+								if (const TArray<FPreshaderSlotAst>* VecArr = PreshaderVectorSlots.Find(InSlot))
 								{
-									FExprPin PreVec;
-									if (FExprPin* CachedPre = PreshaderVectorExprCache.Find(InSlot))
+									if (VecArr->Num() > 1)
 									{
-										PreVec = *CachedPre;
-									}
-									else
-									{
-										if (!VecAst->Root.bHasDynamicParam)
+										FExprPin Acc = ResolvePreshaderScalarLane(InSlot, 0);
+										if (!Acc.IsValid() && !Acc.bIsSelectionColor) Acc = MakeConst(0.0f, 6);
+										for (int32 lane = 1; lane < 4; ++lane)
 										{
-											if (VecAst->Root.ParamName.Equals(TEXT("SelectionColor"), ESearchCase::IgnoreCase))
-												PreVec = { MakeConst(0.0f, 6).Expr, TEXT(""), 4, 6, false, true };
-											else
-												PreVec = MakeVectorConstantPin(VecAst->EvaluatedValue, 4, 6);
+											FExprPin Next = ResolvePreshaderScalarLane(InSlot, lane);
+											if (!Next.IsValid() && !Next.bIsSelectionColor) Next = MakeConst(0.0f, 6);
+											const bool bAnySel = Acc.bIsSelectionColor || Next.bIsSelectionColor;
+											Acc = CombinePins(Acc, Next);
+											Acc.bIsSelectionColor = bAnySel;
 										}
-										else if (VecAst->Root.Op == TEXT("VectorParam") && !VecAst->Root.ParamName.IsEmpty())
+										ParamCache.Add(VecKey, Acc);
+										return Acc;
+									}
+									if (VecArr->Num() == 1)
+									{
+										const FPreshaderSlotAst* VecAst = &(*VecArr)[0];
+										const int32 VecCacheKey = InSlot * 4 + FMath::Clamp(VecAst->ComponentOffset, 0, 3);
+										FExprPin PreVec;
+										if (FExprPin* CachedPre = PreshaderVectorExprCache.Find(VecCacheKey))
 										{
-											const FString PKey = TEXT("AST_V_RAW|") + VecAst->Root.ParamName;
-											if (FExprPin* C = ParamCache.Find(PKey)) PreVec = *C;
-											else
-											{
-												UMaterialExpressionVectorParameter* P = Spawn<UMaterialExpressionVectorParameter>(6);
-												if (P) { P->ParameterName = FName(*VecAst->Root.ParamName); P->DefaultValue = VecAst->Root.ConstValue; }
-												PreVec = { P, TEXT("RGB"), 3, 6, false, false };
-												ParamCache.Add(PKey, PreVec);
-											}
+											PreVec = *CachedPre;
 										}
 										else
 										{
-											PreVec = BuildPreshaderNode(VecAst->Root);
+											if (!VecAst->Root.bHasDynamicParam)
+											{
+												if (VecAst->Root.ParamName.Equals(TEXT("SelectionColor"), ESearchCase::IgnoreCase))
+													PreVec = { MakeConst(0.0f, 6).Expr, TEXT(""), 4, 6, false, true };
+												else
+													PreVec = MakeVectorConstantPin(VecAst->EvaluatedValue, 4, 6);
+											}
+											else if (VecAst->Root.Op == TEXT("VectorParam") && !VecAst->Root.ParamName.IsEmpty())
+											{
+												if (CollidingVectorParamNames.Contains(VecAst->Root.ParamName.ToLower()))
+												{
+													PreVec = MakeVectorConstantPin(VecAst->EvaluatedValue, 4, 6);
+												}
+												else
+												{
+													const FString PKey = TEXT("AST_V_RAW|") + VecAst->Root.ParamName;
+													if (FExprPin* C = ParamCache.Find(PKey)) PreVec = *C;
+													else
+													{
+														UMaterialExpressionVectorParameter* P = Spawn<UMaterialExpressionVectorParameter>(6);
+														if (P) { P->ParameterName = FName(*VecAst->Root.ParamName); P->DefaultValue = VecAst->Root.ConstValue; ApplyVectorParamMeta(P, VecAst->Root.ParamName); }
+														PreVec = { P, TEXT("RGB"), 3, 6, false, false };
+														ParamCache.Add(PKey, PreVec);
+													}
+												}
+											}
+											else
+											{
+												PreVec = BuildPreshaderNode(VecAst->Root);
+											}
+											if (VecAst->ComponentOffset > 0 && PreVec.IsValid() && !PreVec.bIsSelectionColor && !PreVec.bIsBoilerplate)
+											{
+												FExprPin Padded = MakeConst(0.0f, 6);
+												for (int32 pad = 1; pad < VecAst->ComponentOffset; ++pad)
+													Padded = CombinePins(Padded, MakeConst(0.0f, 6));
+												PreVec = CombinePins(Padded, PreVec);
+											}
+											PreshaderVectorExprCache.Add(VecCacheKey, PreVec);
 										}
-										if (VecAst->ComponentOffset > 0 && PreVec.IsValid() && !PreVec.bIsSelectionColor && !PreVec.bIsBoilerplate)
+										if (PreVec.IsValid() || PreVec.bIsSelectionColor)
 										{
-											FExprPin Padded = MakeConst(0.0f, 6);
-											for (int32 pad = 1; pad < VecAst->ComponentOffset; ++pad)
-												Padded = CombinePins(Padded, MakeConst(0.0f, 6));
-											PreVec = CombinePins(Padded, PreVec);
+											ParamCache.Add(VecKey, PreVec);
+											return PreVec;
 										}
-										PreshaderVectorExprCache.Add(InSlot, PreVec);
-									}
-									if (PreVec.IsValid() || PreVec.bIsSelectionColor)
-									{
-										ParamCache.Add(VecKey, PreVec);
-										return PreVec;
 									}
 								}
 
@@ -3808,65 +4167,44 @@ namespace
 								}
 
 								FExprPin OutVec;
-								if (EvaluatedCbSlots.IsValidIndex(InSlot))
+								if (!ExactName.IsEmpty())
 								{
-									const FLinearColor& SlotVal = EvaluatedCbSlots[InSlot];
-									FString MatchedName = ExactName;
-									if (MatchedName.IsEmpty())
+									FLinearColor DefaultVal = FLinearColor::White;
+									if (EvaluatedCbSlots.IsValidIndex(InSlot))
+									{
+										DefaultVal = EvaluatedCbSlots[InSlot];
+									}
+									else
 									{
 										for (const auto& VP : VectorParams)
 										{
-											if (!VP.Key.Equals(TEXT("SelectionColor"), ESearchCase::IgnoreCase) &&
-												FMath::IsNearlyEqual(VP.Value.R, SlotVal.R, 0.01f) &&
-												FMath::IsNearlyEqual(VP.Value.G, SlotVal.G, 0.01f) &&
-												FMath::IsNearlyEqual(VP.Value.B, SlotVal.B, 0.01f))
+											if (VP.Key.Equals(ExactName, ESearchCase::IgnoreCase))
 											{
-												MatchedName = VP.Key;
+												DefaultVal = VP.Value;
 												break;
 											}
 										}
 									}
-									if (MatchedName.IsEmpty())
-										MatchedName = FString::Printf(TEXT("Color_%d"), InSlot);
-									UMaterialExpressionVectorParameter* Param = Spawn<UMaterialExpressionVectorParameter>(6);
-									if (Param) { Param->ParameterName = FName(*MatchedName); Param->DefaultValue = SlotVal; }
-									OutVec = { Param, TEXT("RGB"), 3, 6, false, false };
-								}
-								else if (!ExactName.IsEmpty())
-								{
-									FLinearColor DefaultVal = FLinearColor::White;
-									for (const auto& VP : VectorParams)
+									if (CollidingVectorParamNames.Contains(ExactName.ToLower()))
 									{
-										if (VP.Key.Equals(ExactName, ESearchCase::IgnoreCase))
-										{
-											DefaultVal = VP.Value;
-											break;
-										}
-									}
-									UMaterialExpressionVectorParameter* Param = Spawn<UMaterialExpressionVectorParameter>(6);
-									if (Param) { Param->ParameterName = FName(*ExactName); Param->DefaultValue = DefaultVal; }
-									OutVec = { Param, TEXT("RGB"), 3, 6, false, false };
-								}
-								else
-								{
-									TArray<TPair<FString, FLinearColor>> NonSelVectors;
-									for (const auto& VP : VectorParams)
-									{
-										if (!VP.Key.Equals(TEXT("SelectionColor"), ESearchCase::IgnoreCase))
-											NonSelVectors.Add(VP);
-									}
-									if (NonSelVectors.Num() > 0)
-									{
-										const auto& VP = NonSelVectors[InSlot % NonSelVectors.Num()];
-										UMaterialExpressionVectorParameter* Param = Spawn<UMaterialExpressionVectorParameter>(6);
-										if (Param) { Param->ParameterName = FName(*VP.Key); Param->DefaultValue = VP.Value; }
-										OutVec = { Param, TEXT("RGB"), 3, 6, false, false };
+										OutVec = MakeVectorConstantPin(DefaultVal, 4, 6);
 									}
 									else
 									{
-										OutVec.bIsBoilerplate = true;
-										return OutVec;
+										UMaterialExpressionVectorParameter* Param = Spawn<UMaterialExpressionVectorParameter>(6);
+										if (Param) { Param->ParameterName = FName(*ExactName); Param->DefaultValue = DefaultVal; ApplyVectorParamMeta(Param, ExactName); }
+										OutVec = { Param, TEXT("RGB"), 3, 6, false, false };
 									}
+								}
+								else if (EvaluatedCbSlots.IsValidIndex(InSlot))
+								{
+									// Unnamed CB vector (not an MI-changeable parameter in material.json): emit a plain unnamed Constant4Vector.
+									OutVec = MakeVectorConstantPin(EvaluatedCbSlots[InSlot], 4, 6);
+								}
+								else
+								{
+									OutVec.bIsBoilerplate = true;
+									return OutVec;
 								}
 								ParamCache.Add(VecKey, OutVec);
 								return OutVec;
@@ -3904,7 +4242,10 @@ namespace
 									}
 									else if (Eff[0] == TEXT('w'))
 									{
-										Result = { VecPin.Expr, TEXT("A"), 1, VecPin.Depth, false, false };
+										if (Cast<UMaterialExpressionVectorParameter>(VecPin.Expr))
+											Result = { VecPin.Expr, TEXT("A"), 1, VecPin.Depth, false, false };
+										else
+											Result = ApplyMask(VecPin, Eff, true);
 									}
 									else
 									{
@@ -3921,7 +4262,10 @@ namespace
 								}
 								else if (Eff.Equals(TEXT("xyz")))
 								{
-									Result = VecPin;
+									if (Cast<UMaterialExpressionVectorParameter>(VecPin.Expr) || VecPin.NumChannels == 3)
+										Result = VecPin;
+									else
+										Result = ApplyMask(VecPin, Eff, true);
 								}
 								else if (Eff.Equals(TEXT("xyzw")))
 								{
@@ -4791,16 +5135,9 @@ namespace
 			}
 			else if (Inst.OpCode == TEXT("round_z"))
 			{
-				auto* Trunc = Spawn<UMaterialExpressionCustom>(D);
+				UMaterialExpressionTruncate* Trunc = Spawn<UMaterialExpressionTruncate>(D);
 				if (!Trunc) return false;
-				Trunc->OutputType = A.NumChannels == 1 ? CMOT_Float1 : A.NumChannels == 2 ? CMOT_Float2 : A.NumChannels == 3 ? CMOT_Float3 : CMOT_Float4;
-				Trunc->Code = TEXT("return trunc(Value);");
-				Trunc->Inputs.Empty();
-				FCustomInput Input;
-				Input.InputName = TEXT("Value");
-				Trunc->Inputs.Add(Input);
-				Trunc->RebuildOutputs();
-				ConnectSmart(A.Expr, A.OutputPin, Trunc, TEXT("Value"));
+				ConnectSmart(A.Expr, A.OutputPin, Trunc, TEXT(""));
 				OutPin = { Trunc, TEXT(""), A.NumChannels, D, false };
 			}
 			else if (Inst.OpCode == TEXT("round_ne"))
@@ -5597,6 +5934,11 @@ namespace
 							InputSemantics.Add(RegName, EInputSemantic::SvPosition);
 							SvPosReg = RegName;
 						}
+						else if (SemName.Equals(TEXT("ORIGINAL_POSITION"), ESearchCase::IgnoreCase))
+						{
+							bHasOriginalPositionSig = true;
+							InputSemantics.Add(RegName, EInputSemantic::Boilerplate);
+						}
 						else if (SemName.Equals(TEXT("SV_IsFrontFace"), ESearchCase::IgnoreCase))
 						{
 							InputSemantics.Add(RegName, EInputSemantic::IsFrontFace);
@@ -6250,23 +6592,11 @@ namespace
 					if (bBody) SplitRegSwizzle(Insts[i+3].Args[3], WaterWaveResource, ResourceMask);
 					if (bBody || (!WaterWaveResource.IsEmpty() && Resource == WaterWaveResource))
 					{
-						FExprPin Index = ResolveOperand(Inst.Args[1]);
-						if (Index.IsValid())
-						{
-							auto* Load = Spawn<UMaterialExpressionCustom>(Index.Depth);
-							if (!Load) continue;
-							Load->OutputType = bBody ? CMOT_Float3 : CMOT_Float4;
-							Load->Code = bBody ? TEXT("float4 Body = View.WaterIndirection[int(RecordIndex)*2]; return float3(Body.y*2, Body.zw);")
-								: TEXT("return View.WaterData[int(View.WaterData[0].y) + int(RecordIndex)];");
-							Load->Inputs.Empty();
-							FCustomInput Input;
-							Input.InputName = TEXT("RecordIndex");
-							Load->Inputs.Add(Input);
-							Load->RebuildOutputs();
-							ConnectSmart(Index.Expr, Index.OutputPin, Load, TEXT("RecordIndex"));
-							SetReg(Inst.Args[0], { Load, TEXT(""), bBody ? 3 : 4, Index.Depth, false });
-							continue;
-						}
+						// View.WaterIndirection / View.WaterData structured buffers have no native non-custom UE5/UEFN node.
+						// Emit safe zero-wave native constants (wavelength=1, amplitude=0 avoids div-by-zero NaNs).
+						FExprPin CalmWater = MakeConstVec(0.0f, 0.0f, bBody ? 0.0f : 1.0f, 0.0f, bBody ? 3 : 4, 7);
+						SetReg(Inst.Args[0], CalmWater);
+						continue;
 					}
 					FString IdxBase, IdxSwiz;
 					SplitRegSwizzle(Inst.Args[1], IdxBase, IdxSwiz);
@@ -7447,6 +7777,62 @@ namespace
 						}
 					}
 
+					// Unreal BasePassPixelShader checkerboard-SSS emissive epilogue:
+					//   and cond, a, b; and cond, c, cond; mul tmp, mask, em; movc em/o0, cond, tmp, em
+					// Both View.bSubsurfacePostprocessEnabled and bCheckerboardSubsurfaceProfileRendering are 0 in neutral rendering,
+					// so take FalseVal (the unmodified emissive color) instead of letting TryHandleStandardMovc zero it out.
+					if (bIsDeferredGBuffer && i >= 3 &&
+						Insts[i - 1].OpCode == TEXT("mul") && Insts[i - 1].Args.Num() >= 3 &&
+						Insts[i - 2].OpCode == TEXT("and") && Insts[i - 2].Args.Num() >= 3 &&
+						Insts[i - 3].OpCode == TEXT("and") && Insts[i - 3].Args.Num() >= 3)
+					{
+						FString And2B, And2S, And1B, And1S, MulDstB, MulDstS, MulA, MulAS, MulB, MulBS, TgtB, TgtS, FlsB, FlsS;
+						SplitRegSwizzle(Insts[i - 2].Args[0], And2B, And2S);
+						SplitRegSwizzle(Insts[i - 3].Args[0], And1B, And1S);
+						SplitRegSwizzle(Insts[i - 1].Args[0], MulDstB, MulDstS);
+						SplitRegSwizzle(Insts[i - 1].Args[1], MulA, MulAS);
+						SplitRegSwizzle(Insts[i - 1].Args[2], MulB, MulBS);
+						SplitRegSwizzle(Inst.Args[2], TgtB, TgtS);
+						SplitRegSwizzle(Inst.Args[3], FlsB, FlsS);
+						const FString CondKey1 = CondEff.IsEmpty() ? CondBase : (CondBase + TEXT(".") + CondEff.Left(1));
+						const FString And2Key = And2S.IsEmpty() ? And2B : (And2B + TEXT(".") + And2S.Left(1));
+						const FString And1Key = And1S.IsEmpty() ? And1B : (And1B + TEXT(".") + And1S.Left(1));
+						const bool bCondMatchesAnd = CondKey1.Equals(And2Key, ESearchCase::IgnoreCase) && And1Key.Equals(And2Key, ESearchCase::IgnoreCase);
+						const bool bTrueMatchesMul = TgtB.Equals(MulDstB, ESearchCase::IgnoreCase) && (FlsB.Equals(MulA, ESearchCase::IgnoreCase) || FlsB.Equals(MulB, ESearchCase::IgnoreCase));
+						if (bCondMatchesAnd && bTrueMatchesMul)
+						{
+							FExprPin FalseVal = ResolveOperand(Inst.Args[3]);
+							if (FalseVal.IsValid())
+							{
+								SetReg(Inst.Args[0], FalseVal);
+								continue;
+							}
+						}
+					}
+
+					// Unreal BasePassPixelShader subsurface-postprocess override:
+					//   ne/lt rFlag, 0, View[>=145]; movc rDst, rFlag, l(1,1,1,0), rBaseColor
+					// In neutral rendering View.bSubsurfacePostprocessEnabled is 0, so keep FalseVal (real BaseColor).
+					if (bIsDeferredGBuffer && i >= 1 && !CompareConds.Contains(Inst.Args[1]) && !CompareConds.Contains(CondEffKey) &&
+						Inst.Args[2].Contains(TEXT("l(1.000000,1.000000,1.000000")) &&
+						(Insts[i - 1].OpCode == TEXT("ne") || Insts[i - 1].OpCode == TEXT("lt")) && Insts[i - 1].Args.Num() >= 3 &&
+						(Insts[i - 1].Args[1].Contains(ViewCbPrefix + TEXT("[")) || Insts[i - 1].Args[2].Contains(ViewCbPrefix + TEXT("["))))
+					{
+						FString CmpDstB, CmpDstS;
+						SplitRegSwizzle(Insts[i - 1].Args[0], CmpDstB, CmpDstS);
+						const FString CondKey1 = CondEff.IsEmpty() ? CondBase : (CondBase + TEXT(".") + CondEff.Left(1));
+						const FString CmpKey1 = CmpDstS.IsEmpty() ? CmpDstB : (CmpDstB + TEXT(".") + CmpDstS.Left(1));
+						if (CondKey1.Equals(CmpKey1, ESearchCase::IgnoreCase))
+						{
+							FExprPin FalseVal = ResolveOperand(Inst.Args[3]);
+							if (FalseVal.IsValid())
+							{
+								SetReg(Inst.Args[0], FalseVal);
+								continue;
+							}
+						}
+					}
+
 					// PixelDepth (lt rFlag, View[31].w, 1.0 ... movc dst, rFlag, rSceneW, rLinearZ)
 					if (!PixelDepthCondReg.IsEmpty() &&
 						(Inst.Args[1].Equals(PixelDepthCondReg) || CondEffKey.Equals(PixelDepthCondReg) || CondBase.Equals(PixelDepthCondReg)))
@@ -8107,18 +8493,31 @@ namespace
 						}
 						if (!Inst.Args[1].Equals(TEXT("null"), ESearchCase::IgnoreCase))
 						{
-							UMaterialExpressionCustom* ModC = Spawn<UMaterialExpressionCustom>(D);
-							if (ModC)
+							UMaterialExpressionFmod* ModN = Spawn<UMaterialExpressionFmod>(D);
+							if (ModN)
 							{
-								ModC->Description = TEXT("DxbcUdivRem");
-								ModC->OutputType = (A.NumChannels == 4) ? CMOT_Float4 : (A.NumChannels == 3) ? CMOT_Float3 : (A.NumChannels == 2) ? CMOT_Float2 : CMOT_Float1;
-								ModC->Code = TEXT("return (uint(b) == 0u) ? 0.0f : (float)(uint(a) % uint(b));");
-								FCustomInput Ia, Ib; Ia.InputName = TEXT("a"); Ib.InputName = TEXT("b");
-								ModC->Inputs.Add(Ia); ModC->Inputs.Add(Ib);
-								ModC->RebuildOutputs();
-								ConnectSmart(A.Expr, A.OutputPin, ModC, TEXT("a"));
-								ConnectSmart(B.Expr, B.OutputPin, ModC, TEXT("b"));
-								SetReg(Inst.Args[1], { ModC, TEXT(""), A.NumChannels, D, false });
+								ConnectSmart(A.Expr, A.OutputPin, ModN, TEXT("A"));
+								ConnectSmart(B.Expr, B.OutputPin, ModN, TEXT("B"));
+							}
+							float LitB = 0.0f;
+							if (TryParseSingleLiteral(Inst.Args[3], LitB) && FMath::Abs(LitB) > 1e-6f)
+							{
+								SetReg(Inst.Args[1], { ModN, TEXT(""), A.NumChannels, D, false });
+							}
+							else
+							{
+								FExprPin ZeroPin = MakeConst(0.0f, D);
+								UMaterialExpressionIf* Guard = Spawn<UMaterialExpressionIf>(D);
+								if (Guard)
+								{
+									Guard->ConstB = 0.0f;
+									Guard->EqualsThreshold = 0.5f;
+									ConnectSmart(B.Expr, B.OutputPin, Guard, TEXT("A"));
+									ConnectSmart(ModN, TEXT(""), Guard, TEXT("AGreaterThanB"));
+									ConnectSmart(ZeroPin.Expr, ZeroPin.OutputPin, Guard, TEXT("AEqualsB"));
+									ConnectSmart(ModN, TEXT(""), Guard, TEXT("ALessThanB"));
+								}
+								SetReg(Inst.Args[1], { Guard, TEXT(""), A.NumChannels, D, false });
 							}
 						}
 					}
@@ -8699,21 +9098,16 @@ namespace
 					FExprPin Angle = ResolveOperand(Inst.Args[2]);
 					if (Angle.IsValid())
 					{
-						// DXBC sincos consumes float radians. Force scalar angles out of
-						// LWC before UE applies tile-based periodic range reduction.
+						// DXBC sincos consumes float radians. Truncate scalar angles out of
+						// LWC using the native TruncateLWC node before Sine/Cosine.
 						if (Angle.NumChannels == 1 && CachedWorldPos)
 						{
-							auto* Scalar = Spawn<UMaterialExpressionCustom>(Angle.Depth);
-							Scalar->Description = TEXT("Float radians");
-							Scalar->OutputType = CMOT_Float1;
-							Scalar->Code = TEXT("return Radians;");
-							Scalar->Inputs.Empty();
-							FCustomInput Input;
-							Input.InputName = TEXT("Radians");
-							Scalar->Inputs.Add(Input);
-							Scalar->RebuildOutputs();
-							ConnectSmart(Angle.Expr, Angle.OutputPin, Scalar, TEXT("Radians"));
-							Angle = { Scalar, TEXT(""), 1, Angle.Depth, false };
+							UMaterialExpressionTruncateLWC* TruncLwc = Spawn<UMaterialExpressionTruncateLWC>(Angle.Depth);
+							if (TruncLwc)
+							{
+								ConnectSmart(Angle.Expr, Angle.OutputPin, TruncLwc, TEXT(""));
+								Angle = { TruncLwc, TEXT(""), 1, Angle.Depth, false };
+							}
 						}
 						const int32 D = FMath::Max(0, Angle.Depth - 1);
 						if (!Inst.Args[0].Equals(TEXT("null"), ESearchCase::IgnoreCase))
@@ -9252,16 +9646,17 @@ namespace
 					};
 					if (Inst.bIsTexCube)
 					{
-						UMaterialExpression* CubeNode = SpawnByClassPath(TEXT("/Script/Engine.MaterialExpressionTextureSampleParameterCube"), D);
+						UMaterialExpression* CubeNode = !ResolvedParamName.IsEmpty()
+							? SpawnByClassPath(TEXT("/Script/Engine.MaterialExpressionTextureSampleParameterCube"), D)
+							: static_cast<UMaterialExpression*>(Spawn<UMaterialExpressionTextureSample>(D));
 						if (CubeNode)
 						{
-							const FString& FinalParamName = !ResolvedParamName.IsEmpty() ? ResolvedParamName : ResolvedTexName;
 #if !defined(UEXPLORER_HEADLESS)
-							if (!FinalParamName.IsEmpty())
+							if (!ResolvedParamName.IsEmpty())
 							{
 								if (FProperty* ParamProp = CubeNode->GetClass()->FindPropertyByName(TEXT("ParameterName")))
 								{
-									*ParamProp->ContainerPtrToValuePtr<FName>(CubeNode) = FName(*FinalParamName);
+									*ParamProp->ContainerPtrToValuePtr<FName>(CubeNode) = FName(*ResolvedParamName);
 								}
 							}
 							if (UTexture* AnyCube = ResolveAnyTexture())
@@ -9273,6 +9668,13 @@ namespace
 								if (UMaterialExpressionTextureBase* TB = Cast<UMaterialExpressionTextureBase>(CubeNode))
 									TB->AutoSetSampleType();
 							}
+#else
+							if (UMaterialExpressionTextureSample* TS = Cast<UMaterialExpressionTextureSample>(CubeNode))
+							{
+								TS->bIsCube = true;
+								TS->FallbackTexName = ResolvedTexName;
+								if (ResolvedTex) { TS->Texture = ResolvedTex; TS->AutoSetSampleType(); }
+							}
 #endif
 							if (UV.IsValid())
 								ConnectSmart(UV.Expr, UV.OutputPin, CubeNode, TEXT("UVs"));
@@ -9281,40 +9683,47 @@ namespace
 					}
 					else if (Inst.bIsTex3D)
 					{
-						UMaterialExpression* VolNode = SpawnByClassPath(TEXT("/Script/Engine.MaterialExpressionTextureSampleParameterVolume"), D);
+						UMaterialExpression* VolNode = !ResolvedParamName.IsEmpty()
+							? SpawnByClassPath(TEXT("/Script/Engine.MaterialExpressionTextureSampleParameterVolume"), D)
+							: static_cast<UMaterialExpression*>(Spawn<UMaterialExpressionTextureSample>(D));
 						if (VolNode)
 						{
-							const FString& FinalParamName = !ResolvedParamName.IsEmpty() ? ResolvedParamName : ResolvedTexName;
 #if !defined(UEXPLORER_HEADLESS)
-							if (UMaterialExpressionTextureSampleParameterVolume* VP = Cast<UMaterialExpressionTextureSampleParameterVolume>(VolNode))
+							if (UMaterialExpressionTextureSample* TS = Cast<UMaterialExpressionTextureSample>(VolNode))
 							{
-								if (!FinalParamName.IsEmpty())
-									VP->ParameterName = FName(*FinalParamName);
+								if (UMaterialExpressionTextureSampleParameterVolume* VP = Cast<UMaterialExpressionTextureSampleParameterVolume>(VolNode))
+								{
+									if (!ResolvedParamName.IsEmpty())
+										VP->ParameterName = FName(*ResolvedParamName);
+								}
 								if (UTexture* AnyVol = ResolveAnyTexture())
 								{
-									VP->Texture = AnyVol;
-									VP->AutoSetSampleType();
+									TS->Texture = AnyVol;
+									TS->AutoSetSampleType();
 								}
 								if (const FString* Source = PsSamplerSources.Find(TexBase))
 								{
-									if (*Source == TEXT("SSM_Clamp_WorldGroupSettings")) VP->SamplerSource = SSM_Clamp_WorldGroupSettings;
-									else if (*Source == TEXT("SSM_Wrap_WorldGroupSettings")) VP->SamplerSource = SSM_Wrap_WorldGroupSettings;
+									if (*Source == TEXT("SSM_Clamp_WorldGroupSettings")) TS->SamplerSource = SSM_Clamp_WorldGroupSettings;
+									else if (*Source == TEXT("SSM_Wrap_WorldGroupSettings")) TS->SamplerSource = SSM_Wrap_WorldGroupSettings;
 								}
 							}
 #else
-							if (UMaterialExpressionTextureSampleParameterVolume* VP = Cast<UMaterialExpressionTextureSampleParameterVolume>(VolNode))
+							if (UMaterialExpressionTextureSample* TS = Cast<UMaterialExpressionTextureSample>(VolNode))
 							{
-								if (!FinalParamName.IsEmpty())
-									VP->ParameterName = FName(*FinalParamName);
+								TS->bIsVolume = true;
+								if (UMaterialExpressionTextureSampleParameterVolume* VP = Cast<UMaterialExpressionTextureSampleParameterVolume>(VolNode))
+								{
+									if (!ResolvedParamName.IsEmpty())
+										VP->ParameterName = FName(*ResolvedParamName);
+								}
 								if (UTexture2D* As2D = ResolvedTex)
 								{
-									VP->Texture = As2D;
-									VP->AutoSetSampleType();
+									TS->Texture = As2D;
+									TS->AutoSetSampleType();
 								}
 								else if (!ResolvedTexName.IsEmpty())
 								{
-									VP->ParameterName = FName(*FinalParamName);
-									VP->FallbackTexName = ResolvedTexName;
+									TS->FallbackTexName = ResolvedTexName;
 								}
 							}
 #endif
@@ -9328,10 +9737,19 @@ namespace
 					}
 					else
 					{
-						UMaterialExpressionTextureSampleParameter2D* TexNode = Spawn<UMaterialExpressionTextureSampleParameter2D>(D);
+						UMaterialExpressionTextureSample* TexNode = nullptr;
+						if (!ResolvedParamName.IsEmpty())
+						{
+							UMaterialExpressionTextureSampleParameter2D* ParamNode = Spawn<UMaterialExpressionTextureSampleParameter2D>(D);
+							if (ParamNode) ParamNode->ParameterName = FName(*ResolvedParamName);
+							TexNode = ParamNode;
+						}
+						else
+						{
+							TexNode = Spawn<UMaterialExpressionTextureSample>(D);
+						}
 						if (TexNode)
 						{
-							const FString& FinalParamName = !ResolvedParamName.IsEmpty() ? ResolvedParamName : ResolvedTexName;
 #if !defined(UEXPLORER_HEADLESS)
 							if (const FString* Source = PsSamplerSources.Find(TexBase))
 							{
@@ -9346,16 +9764,34 @@ namespace
 								else if (ResolvedTex->AddressX == TA_Clamp && ResolvedTex->AddressY == TA_Clamp)
 									TexNode->SamplerSource = SSM_Clamp_WorldGroupSettings;
 							}
+#else
+							TexNode->FallbackTexName = ResolvedTexName;
 #endif
-							if (!FinalParamName.IsEmpty())
-							{
-								TexNode->ParameterName = FName(*FinalParamName);
-							}
 							if (ResolvedTex)
 							{
 								TexNode->Texture = ResolvedTex;
 								TexNode->AutoSetSampleType();
 							}
+#if !defined(UEXPLORER_HEADLESS)
+							else
+							{
+								// Runtime RenderTargets (e.g. RT_CorruptionProcessed, LandscapeGrassRenderTarget) and missing
+								// textures otherwise leave TextureSample unbound and break compilation for the parent + all MIs.
+								const bool bIsRt = ResolvedTexName.Contains(TEXT("RenderTarget"), ESearchCase::IgnoreCase) ||
+									ResolvedTexName.StartsWith(TEXT("RT_"), ESearchCase::IgnoreCase);
+								const bool bIsNrm = ResolvedTexName.EndsWith(TEXT("_N"), ESearchCase::IgnoreCase) ||
+									ResolvedTexName.EndsWith(TEXT("_Normal"), ESearchCase::IgnoreCase);
+								const TCHAR* FallbackPath = bIsRt
+									? TEXT("/Engine/EngineResources/Black.Black")
+									: (bIsNrm ? TEXT("/Engine/EngineMaterials/DefaultNormal.DefaultNormal")
+									          : TEXT("/Engine/EngineResources/DefaultTexture.DefaultTexture"));
+								if (UTexture2D* FallbackTex = LoadObject<UTexture2D>(nullptr, FallbackPath))
+								{
+									TexNode->Texture = FallbackTex;
+									TexNode->AutoSetSampleType();
+								}
+							}
+#endif
 							if (UV.IsValid())
 							{
 								FExprPin SafeUV = UV.NumChannels > 2 ? ApplyMask(UV, TEXT("xy"), true) : UV;
@@ -9639,6 +10075,10 @@ namespace
 					auto ExtractScalarLane = [&](auto& ExtractSelf, UMaterialExpression* Expr, int32 LaneIdx, int32 Depth) -> UMaterialExpression*
 					{
 						if (!Expr || Depth > 16) return nullptr;
+						if (const UMaterialExpressionNamedRerouteUsage* Usage = Cast<UMaterialExpressionNamedRerouteUsage>(Expr))
+							return Usage->Declaration ? ExtractSelf(ExtractSelf, Usage->Declaration->Input.Expression, LaneIdx, Depth + 1) : nullptr;
+						if (const UMaterialExpressionNamedRerouteDeclaration* Decl = Cast<UMaterialExpressionNamedRerouteDeclaration>(Expr))
+							return ExtractSelf(ExtractSelf, Decl->Input.Expression, LaneIdx, Depth + 1);
 						if (const UMaterialExpressionAppendVector* App = Cast<UMaterialExpressionAppendVector>(Expr))
 						{
 							if (App->A.Expression && App->B.Expression)
@@ -9648,16 +10088,79 @@ namespace
 								return ExtractSelf(ExtractSelf, App->B.Expression, LaneIdx - ChA, Depth + 1);
 							}
 						}
+						if (const UMaterialExpressionConstant3Vector* C3 = Cast<UMaterialExpressionConstant3Vector>(Expr))
+						{
+							const float V = (LaneIdx == 0) ? C3->Constant.R : ((LaneIdx == 1) ? C3->Constant.G : ((LaneIdx == 2) ? C3->Constant.B : 0.0f));
+							return MakeConst(V, 1).Expr;
+						}
+						if (const UMaterialExpressionConstant4Vector* C4 = Cast<UMaterialExpressionConstant4Vector>(Expr))
+						{
+							const float V = (LaneIdx == 0) ? C4->Constant.R : ((LaneIdx == 1) ? C4->Constant.G : ((LaneIdx == 2) ? C4->Constant.B : C4->Constant.A));
+							return MakeConst(V, 1).Expr;
+						}
+						if (const UMaterialExpressionComponentMask* SubMask = Cast<UMaterialExpressionComponentMask>(Expr))
+						{
+							if (SubMask->Input.Expression)
+							{
+								int32 Picked = -1, Seen = 0;
+								const uint32 Bits[4] = { SubMask->R, SubMask->G, SubMask->B, SubMask->A };
+								for (int32 b = 0; b < 4; ++b)
+									if (Bits[b]) { if (Seen == LaneIdx) { Picked = b; break; } ++Seen; }
+								if (Picked >= 0)
+									return ExtractSelf(ExtractSelf, SubMask->Input.Expression, Picked, Depth + 1);
+							}
+						}
 						return (LaneIdx == 0) ? Expr : nullptr;
 					};
 					auto ConvertO2WToSm = [&](auto& Self, const FExprPin& InPin, int32& OutStaticId, bool& bOutIsDynamic, bool bUnpackedInt) -> FExprPin
 					{
 						if (!InPin.IsValid()) return FExprPin();
+						if (const UMaterialExpressionNamedRerouteUsage* Usage = Cast<UMaterialExpressionNamedRerouteUsage>(InPin.Expr))
+						{
+							if (Usage->Declaration && Usage->Declaration->Input.Expression)
+								return Self(Self, { Usage->Declaration->Input.Expression, TEXT(""), 1, InPin.Depth + 1, false }, OutStaticId, bOutIsDynamic, bUnpackedInt);
+						}
+						if (const UMaterialExpressionNamedRerouteDeclaration* Decl = Cast<UMaterialExpressionNamedRerouteDeclaration>(InPin.Expr))
+						{
+							if (Decl->Input.Expression)
+								return Self(Self, { Decl->Input.Expression, TEXT(""), 1, InPin.Depth + 1, false }, OutStaticId, bOutIsDynamic, bUnpackedInt);
+						}
 						if (const UMaterialExpressionComponentMask* Mask = Cast<UMaterialExpressionComponentMask>(InPin.Expr))
 						{
 							if (Mask->Input.Expression && (Mask->R + Mask->G + Mask->B + Mask->A) == 1)
 							{
 								const int32 LaneIdx = Mask->R ? 0 : (Mask->G ? 1 : (Mask->B ? 2 : 3));
+								if (const UMaterialExpressionIf* MaskIf = Cast<UMaterialExpressionIf>(Mask->Input.Expression))
+								{
+									UMaterialExpression* GtE = ExtractScalarLane(ExtractScalarLane, MaskIf->AGreaterThanB.Expression, LaneIdx, 0);
+									UMaterialExpression* EqE = ExtractScalarLane(ExtractScalarLane, MaskIf->AEqualsB.Expression, LaneIdx, 0);
+									UMaterialExpression* LtE = ExtractScalarLane(ExtractScalarLane, MaskIf->ALessThanB.Expression, LaneIdx, 0);
+									int32 S1 = 1, S2 = 1, S3 = 1;
+									bool D1 = false, D2 = false, D3 = false;
+									FExprPin Gt = GtE ? Self(Self, { GtE, TEXT(""), 1, InPin.Depth + 1, false }, S1, D1, bUnpackedInt) : FExprPin();
+									FExprPin Eq = EqE ? Self(Self, { EqE, TEXT(""), 1, InPin.Depth + 1, false }, S2, D2, bUnpackedInt) : FExprPin();
+									FExprPin Lt = LtE ? Self(Self, { LtE, TEXT(""), 1, InPin.Depth + 1, false }, S3, D3, bUnpackedInt) : FExprPin();
+									if (Gt.IsValid() && Lt.IsValid())
+									{
+										if (!D1 && !D3 && S1 == S3 && (!Eq.IsValid() || (!D2 && S2 == S1)))
+										{
+											OutStaticId = S1; bOutIsDynamic = false;
+											return Gt;
+										}
+										bOutIsDynamic = true;
+										UMaterialExpressionIf* OutIf = Spawn<UMaterialExpressionIf>(FMath::Max(0, InPin.Depth));
+										if (OutIf)
+										{
+											OutIf->ConstB = MaskIf->ConstB;
+											if (MaskIf->A.Expression) OutIf->A.Connect(MaskIf->A.OutputIndex, MaskIf->A.Expression);
+											if (MaskIf->B.Expression) OutIf->B.Connect(MaskIf->B.OutputIndex, MaskIf->B.Expression);
+											ConnectSmart(Gt.Expr, Gt.OutputPin, OutIf, TEXT("AGreaterThanB"));
+											if (Eq.IsValid()) ConnectSmart(Eq.Expr, Eq.OutputPin, OutIf, TEXT("AEqualsB"));
+											ConnectSmart(Lt.Expr, Lt.OutputPin, OutIf, TEXT("ALessThanB"));
+										}
+										return { OutIf, TEXT(""), 1, FMath::Max(0, InPin.Depth), false };
+									}
+								}
 								if (UMaterialExpression* Inner = ExtractScalarLane(ExtractScalarLane, Mask->Input.Expression, LaneIdx, 0))
 								{
 									FExprPin Res = Self(Self, { Inner, TEXT(""), 1, InPin.Depth + 1, false }, OutStaticId, bOutIsDynamic, bUnpackedInt);
@@ -9669,7 +10172,9 @@ namespace
 						{
 							float V = C->R;
 							if (!bUnpackedInt && V <= 1.01f) V *= 255.0f;
-							OutStaticId = FMath::Clamp(FMath::RoundToInt(V) & 0xF, 0, 11);
+							// UE 5.1+ encodes (ID | SelectiveOutputMask + 0.5) / 255 (e.g. 33.5 -> 1, 37.5 -> 5, 40.5 -> 8).
+							// Floor(V + 0.05) handles both UE 4/5.0 exact integers (32.9999 -> 33) and UE 5.1+ +.5 offsets.
+							OutStaticId = FMath::Clamp(FMath::FloorToInt(V + 0.05f) & 0xF, 0, 11);
 							bOutIsDynamic = false;
 							UMaterialExpressionShadingModel* SmN = Spawn<UMaterialExpressionShadingModel>(1);
 							if (SmN) SmN->ShadingModel = static_cast<EMaterialShadingModel>(OutStaticId);
@@ -9700,13 +10205,13 @@ namespace
 							if (AddN->A.Expression)
 							{
 								if (const UMaterialExpressionConstant* CB = Cast<UMaterialExpressionConstant>(AddN->B.Expression)) K = CB->R;
-								if (K >= 15.0f) OtherExpr = AddN->A.Expression;
+								if (K >= 15.0f || (bUnpackedInt && FMath::IsNearlyEqual(K, 0.5f, 1e-3f))) OtherExpr = AddN->A.Expression;
 							}
 							if (!OtherExpr && AddN->B.Expression)
 							{
 								float KA = AddN->ConstA;
 								if (const UMaterialExpressionConstant* CA = Cast<UMaterialExpressionConstant>(AddN->A.Expression)) KA = CA->R;
-								if (KA >= 15.0f) OtherExpr = AddN->B.Expression;
+								if (KA >= 15.0f || (bUnpackedInt && FMath::IsNearlyEqual(KA, 0.5f, 1e-3f))) OtherExpr = AddN->B.Expression;
 							}
 							if (OtherExpr)
 								return Self(Self, { OtherExpr, TEXT(""), 1, InPin.Depth + 1, false }, OutStaticId, bOutIsDynamic, true);
@@ -10080,6 +10585,7 @@ namespace
 				(MpcCbPrefix.IsEmpty() || !VertexShaderAsm.Contains(MpcCbPrefix + TEXT("["))) &&
 				!VertexShaderAsm.Contains(ViewCbPrefix + TEXT("[142]")) &&
 				!VertexShaderAsm.Contains(ViewCbPrefix + TEXT("[67]")) &&
+				!VertexShaderAsm.Contains(TEXT("-") + ViewCbPrefix + TEXT("[70]")) &&
 				!VertexShaderAsm.Contains(TEXT("sincos")) &&
 				!VertexShaderAsm.Contains(TEXT("sample_l")) &&
 				!(VertexShaderAsm.Contains(TEXT("dp2")) && VertexShaderAsm.Contains(TEXT("sqrt"))))
@@ -10793,24 +11299,34 @@ namespace
 					}
 					if (Inst.OpCode == TEXT("add") && Inst.Args.Num() >= 3)
 					{
-						if (Inst.Args[2].Contains(ViewCbPrefix + TEXT("[70]")) && !Inst.Args[2].StartsWith(TEXT("-")))
+						// Match PreViewTranslation in either operand (UE 4.17-4.23 emits add r, cbView[70], cbPrim[3]!).
+						const bool bPvIn2 = Inst.Args[2].Contains(ViewCbPrefix + TEXT("[70]")) && !Inst.Args[2].StartsWith(TEXT("-"));
+						const bool bPvIn1 = !bPvIn2 && Inst.Args[1].Contains(ViewCbPrefix + TEXT("[70]")) && !Inst.Args[1].StartsWith(TEXT("-"));
+						if (bPvIn1 || bPvIn2)
 						{
 							FString DstBase, DstMask;
 							SplitRegSwizzle(Inst.Args[0], DstBase, DstMask);
+							const FString& OtherArg = bPvIn2 ? Inst.Args[1] : Inst.Args[2];
 							FString ObjBase, ObjSwiz;
-							SplitRegSwizzle(Inst.Args[1], ObjBase, ObjSwiz);
+							SplitRegSwizzle(OtherArg, ObjBase, ObjSwiz);
 
-							// Ordering A: ObjPos + PreViewTranslation (before Local*M + ...)
-							if (ObjPosRegs.Contains(ObjBase))
+							// Ordering A: ObjPos + PreViewTranslation (before Local*M + ...) — supports both GPUScene ObjPosRegs and UE4.17-4.23 cbPrim[3].
+							const bool bIsPrimCbObjPos = ObjBase.StartsWith(TEXT("cb"), ESearchCase::IgnoreCase) &&
+								ObjBase.EndsWith(TEXT("[3]")) && !ObjBase.StartsWith(ViewCbPrefix + TEXT("["), ESearchCase::IgnoreCase) &&
+								!ObjBase.StartsWith(MaterialCbPrefix + TEXT("["), ESearchCase::IgnoreCase);
+							if (ObjPosRegs.Contains(ObjBase) || bIsPrimCbObjPos)
 							{
 								PreViewAddDst = DstBase;
 								FString ObjEff = ComputeEffectiveSwizzle(ObjSwiz, false);
 								UMaterialExpressionObjectPositionWS* ObjPos = Spawn<UMaterialExpressionObjectPositionWS>(8);
 								FExprPin ObjPin = MakeDemotedWS(ObjPos, 7);
-								if (ObjEff.Len() == 3)
-									SetReg(ObjBase + TEXT(".") + ObjEff, ObjPin);
-								else
-									SetReg(ObjBase + TEXT(".xyz"), ObjPin);
+								if (ObjPosRegs.Contains(ObjBase))
+								{
+									if (ObjEff.Len() == 3)
+										SetReg(ObjBase + TEXT(".") + ObjEff, ObjPin);
+									else
+										SetReg(ObjBase + TEXT(".xyz"), ObjPin);
+								}
 								continue;
 							}
 							// Ordering B: (Local*M + ObjPos) + PreViewTranslation (e.g. precise LocalVF)
@@ -10867,7 +11383,7 @@ namespace
 							Inst.OpCode == TEXT("round_ne") || Inst.OpCode == TEXT("round_ni") || Inst.OpCode == TEXT("round_pi") ||
 							Inst.OpCode == TEXT("frc") || Inst.OpCode == TEXT("div") || Inst.OpCode == TEXT("mul") ||
 							Inst.OpCode == TEXT("add") || Inst.OpCode == TEXT("mad") || Inst.OpCode == TEXT("min") || Inst.OpCode == TEXT("max") ||
-							Inst.OpCode == TEXT("mov");
+							Inst.OpCode == TEXT("sincos") || Inst.OpCode == TEXT("mov");
 						if (!bAllowedOp) return false;
 						FString DstB, DstM;
 						SplitRegSwizzle(Inst.Args[0], DstB, DstM);
@@ -10887,6 +11403,12 @@ namespace
 							if (!MaterialCbPrefix.IsEmpty() && Arg.Contains(MaterialCbPrefix + TEXT("["))) bReadsTrigger = true;
 							else if (!ViewCbPrefix.IsEmpty() && Arg.Contains(ViewCbPrefix + TEXT("[142]"))) bReadsTrigger = true;
 							else if ((Inst.OpCode == TEXT("dp3") || Inst.OpCode == TEXT("mov")) && PrimBasisRegs.Contains(AB)) bReadsTrigger = true;
+							else if (Inst.OpCode == TEXT("mov") && Arg.StartsWith(TEXT("l(")))
+							{
+								for (TCHAR Ch : TEXT("xyzw"))
+									if (Ch && InterleavedPhase1Lanes.Contains(FString::Printf(TEXT("%s.%c"), *DstB, Ch)))
+										bReadsTrigger = true;
+							}
 							else
 							{
 								const FString EffSw = ComputeEffectiveSwizzle(ASw, false);
@@ -11274,16 +11796,10 @@ namespace
 						if (A.IsValid() && B.IsValid() && A.NumChannels == 3 && B.NumChannels == 3)
 						{
 							const int32 D = FMath::Max(1, FMath::Min(A.Depth, B.Depth) - 1);
-							auto* Rank = Spawn<UMaterialExpressionCustom>(D);
-							Rank->Description = TEXT("SimplexCornerRank");
-							Rank->OutputType = CMOT_Float3;
-							Rank->Code = TEXT("return step(rhs, lhs);");
-							FCustomInput L, R;
-							L.InputName = TEXT("lhs"); R.InputName = TEXT("rhs");
-							Rank->Inputs.Add(L); Rank->Inputs.Add(R);
-							Rank->RebuildOutputs();
-							ConnectSmart(A.Expr, A.OutputPin, Rank, TEXT("lhs"));
-							ConnectSmart(B.Expr, B.OutputPin, Rank, TEXT("rhs"));
+							// Native UE Step(Y, X) returns (X >= Y) ? 1 : 0, matching HLSL step(rhs, lhs).
+							UMaterialExpressionStep* Rank = Spawn<UMaterialExpressionStep>(D);
+							ConnectSmart(B.Expr, B.OutputPin, Rank, TEXT("Y"));
+							ConnectSmart(A.Expr, A.OutputPin, Rank, TEXT("X"));
 							auto* Inverse = Spawn<UMaterialExpressionSubtract>(D - 1);
 							Inverse->ConstA = 1.0f;
 							ConnectSmart(Rank, TEXT(""), Inverse, TEXT("B"));
@@ -11582,16 +12098,47 @@ namespace
 						}
 
 						const int32 D = FMath::Max(1, UV.IsValid() ? (UV.Depth - 1) : 6);
-						UMaterialExpressionTextureSampleParameter2D* TexNode = Spawn<UMaterialExpressionTextureSampleParameter2D>(D);
+						UMaterialExpressionTextureSample* TexNode = nullptr;
+						if (!ResolvedParamName.IsEmpty())
+						{
+							UMaterialExpressionTextureSampleParameter2D* ParamNode = Spawn<UMaterialExpressionTextureSampleParameter2D>(D);
+							if (ParamNode) ParamNode->ParameterName = FName(*ResolvedParamName);
+							TexNode = ParamNode;
+						}
+						else
+						{
+							TexNode = Spawn<UMaterialExpressionTextureSample>(D);
+						}
 						if (TexNode)
 						{
+#if defined(UEXPLORER_HEADLESS)
+							TexNode->FallbackTexName = ResolvedTexName;
+#endif
 							if (ResolvedTex)
 							{
-								const FString& FinalParamName = !ResolvedParamName.IsEmpty() ? ResolvedParamName : ResolvedTexName;
-								TexNode->ParameterName = FName(*FinalParamName);
 								TexNode->Texture = ResolvedTex;
 								TexNode->AutoSetSampleType();
 							}
+#if !defined(UEXPLORER_HEADLESS)
+							else
+							{
+								// Runtime RenderTargets (e.g. RT_CorruptionProcessed, LandscapeGrassRenderTarget) and missing
+								// textures otherwise leave TextureSample unbound and break compilation for the parent + all MIs.
+								const bool bIsRt = ResolvedTexName.Contains(TEXT("RenderTarget"), ESearchCase::IgnoreCase) ||
+									ResolvedTexName.StartsWith(TEXT("RT_"), ESearchCase::IgnoreCase);
+								const bool bIsNrm = ResolvedTexName.EndsWith(TEXT("_N"), ESearchCase::IgnoreCase) ||
+									ResolvedTexName.EndsWith(TEXT("_Normal"), ESearchCase::IgnoreCase);
+								const TCHAR* FallbackPath = bIsRt
+									? TEXT("/Engine/EngineResources/Black.Black")
+									: (bIsNrm ? TEXT("/Engine/EngineMaterials/DefaultNormal.DefaultNormal")
+									          : TEXT("/Engine/EngineResources/DefaultTexture.DefaultTexture"));
+								if (UTexture2D* FallbackTex = LoadObject<UTexture2D>(nullptr, FallbackPath))
+								{
+									TexNode->Texture = FallbackTex;
+									TexNode->AutoSetSampleType();
+								}
+							}
+#endif
 							if (UV.IsValid())
 							{
 								FExprPin SafeUV = UV.NumChannels > 2 ? ApplyMask(UV, TEXT("xy"), true) : UV;
@@ -11669,12 +12216,3062 @@ namespace
 			if (WpoOut.IsValid())
 			{
 				if (WpoOut.NumChannels > 3) WpoOut = ApplyMask(WpoOut, TEXT("xyz"), true);
-				ConnectToRootSmart(WpoOut.Expr, WpoOut.OutputPin, MP_WorldPositionOffset);
+				EmitRoot(MP_WorldPositionOffset, WpoOut.Expr, WpoOut.OutputPin);
 				RestoreState();
 				return true;
 			}
 			RestoreState();
 			return false;
+		}
+
+		bool TranslateVertexWpoSsa(const FString& VertexShaderAsm)
+		{
+			return TranslatePixelShaderSsa(VertexShaderAsm, true);
+		}
+
+		// Pure lane-exact scalar SSA DXBC -> Native UE5 Material Expression lowering pass.
+		// When bVertexWpoMode=true, evaluates the vertex shader in pure scalar SSA and connects MP_WorldPositionOffset.
+		// Emits strictly native UE5 nodes (ZERO Custom nodes, ZERO Substrate, NO invented param names).
+		bool TranslatePixelShaderSsa(const FString& Asm, bool bVertexWpoMode = false)
+		{
+			if (Asm.IsEmpty() || !Material) return false;
+
+			// VS WPO state save/restore wrapper (keeps PS mode untouched)
+			const FString SavedMatCb = MaterialCbPrefix;
+			const FString SavedViewCb = ViewCbPrefix;
+			const FString SavedMpcCb = MpcCbPrefix;
+			const bool SavedInVs = bInVertexShader;
+			const int32 SavedGraphY = GraphYOffset;
+			const TMap<FString, EInputSemantic> SavedInSems = InputSemantics;
+			const TMap<FString, FExprPin> SavedParamCache = ParamCache;
+			const TMap<FString, FString> SavedPsTexSlots = PsTextureSlots;
+			const TMap<FString, FString> SavedPsTexParamNames = PsTextureParamNames;
+			const FExprPin SavedOpacity = CapturedOpacityPin;
+			const FExprPin SavedOpacityMask = CapturedOpacityMaskPin;
+			UMaterialExpressionWorldPosition* SavedWp = CachedWorldPos;
+			UMaterialExpressionTime* SavedTime = CachedTime;
+			auto RestoreVsState = [&]()
+			{
+				if (!bVertexWpoMode) return;
+				MaterialCbPrefix = SavedMatCb;
+				ViewCbPrefix = SavedViewCb;
+				MpcCbPrefix = SavedMpcCb;
+				bInVertexShader = SavedInVs;
+				GraphYOffset = SavedGraphY;
+				InputSemantics = SavedInSems;
+				ParamCache = SavedParamCache;
+				PsTextureSlots = SavedPsTexSlots;
+				PsTextureParamNames = SavedPsTexParamNames;
+				CapturedOpacityPin = SavedOpacity;
+				CapturedOpacityMaskPin = SavedOpacityMask;
+				CachedWorldPos = SavedWp;
+				CachedTime = SavedTime;
+			};
+
+			FString VsPrimCbPrefix;
+			FString VsLocalVfCbPrefix;
+			FString VsPrimSceneReg;
+			FString VsInstSceneReg;
+			FString VsIdSceneReg;
+			FString VsPosOutputReg = TEXT("o5");
+			TSet<int32> VsSoaSlots;
+			TMap<FString, int32> VsAttrIdxByReg;
+			TMap<FString, FString> VsAttrSemByReg;
+			bool bVsHasIsmXform = false;
+			bool bVsHasCompressedInstScene = false;
+			bool bVsIsUe57PlusGpuScene = false;
+			bool bVsUsesPreView = false;
+			int32 VsTxBufSlot = 1, VsTbBufSlot = 1, VsColBufSlot = -1;
+			TMap<int32, int32> VsLdKindByInst; // 1=tx, 2=tz, 3=col, 4=uv0, 5=uv1+
+			TMap<FString, int32> VsPre418ClipCb; // base slot K if pre-4.18 cb0[K..K+3] projection found
+			int32 VsPre418ClipSlot = -1;
+			int32 VsPgCbSlot = -1;
+			FString VsPgCbName;
+
+			if (bVertexWpoMode)
+			{
+				// Skip non-mesh particle GPU-sprite VS lacking ATTRIBUTE0 or GPUSkinVertexFactory bone palette
+				if (!Asm.Contains(TEXT("ATTRIBUTE"))) return false;
+				bInVertexShader = true;
+				GraphYOffset = 900;
+				InputSemantics.Empty();
+				ParamCache.Empty();
+				PsTextureSlots = VsTextureSlots;
+				PsTextureParamNames.Empty();
+				CachedWorldPos = nullptr;
+				CachedTime = nullptr;
+
+				// Setup View/Mat/MPC prefixes matching TranslateVertexWpo
+				int32 ParsedVsViewCb = -1, ScannedViewCb = -1;
+				TArray<FString> HdrLines;
+				Asm.ParseIntoArrayLines(HdrLines, false);
+				for (const FString& RawH : HdrLines)
+				{
+					FString H = RawH.TrimStartAndEnd();
+					if (H.StartsWith(TEXT("ue uniformBuffer View cb="))) ParsedVsViewCb = FCString::Atoi(*H.Mid(25));
+					else if (H.StartsWith(TEXT("dcl_output_siv ")) && H.Contains(TEXT("position")))
+					{
+						FString Rest = H.Mid(15).TrimStartAndEnd();
+						int32 DotIdx = INDEX_NONE, CommaIdx = INDEX_NONE;
+						if (Rest.FindChar(TEXT('.'), DotIdx)) VsPosOutputReg = Rest.Left(DotIdx).TrimStartAndEnd();
+						else if (Rest.FindChar(TEXT(','), CommaIdx)) VsPosOutputReg = Rest.Left(CommaIdx).TrimStartAndEnd();
+					}
+					else if (ScannedViewCb < 0)
+					{
+						int32 CbPos = H.Find(TEXT("cb"), ESearchCase::IgnoreCase);
+						while (CbPos != INDEX_NONE)
+						{
+							int32 LBr = H.Find(TEXT("["), ESearchCase::CaseSensitive, ESearchDir::FromStart, CbPos);
+							int32 RBr = (LBr != INDEX_NONE) ? H.Find(TEXT("]"), ESearchCase::CaseSensitive, ESearchDir::FromStart, LBr) : INDEX_NONE;
+							if ((LBr == CbPos + 3 || LBr == CbPos + 4) && RBr > LBr)
+							{
+								FString CbIdxStr = H.Mid(CbPos + 2, LBr - (CbPos + 2));
+								FString SlotStr = H.Mid(LBr + 1, RBr - LBr - 1);
+								if (CbIdxStr.IsNumeric() && (SlotStr.Equals(TEXT("70")) || SlotStr.Equals(TEXT("142")) || SlotStr.Equals(TEXT("72")) || SlotStr.Equals(TEXT("76"))))
+								{
+									ScannedViewCb = FCString::Atoi(*CbIdxStr);
+									break;
+								}
+							}
+							CbPos = H.Find(TEXT("cb"), ESearchCase::IgnoreCase, ESearchDir::FromStart, CbPos + 2);
+						}
+					}
+				}
+				ViewCbPrefix = (VsViewCbSlot >= 0) ? FString::Printf(TEXT("cb%d"), VsViewCbSlot)
+					: (ParsedVsViewCb >= 0) ? FString::Printf(TEXT("cb%d"), ParsedVsViewCb)
+					: (ScannedViewCb >= 0) ? FString::Printf(TEXT("cb%d"), ScannedViewCb) : TEXT("cb0");
+				MaterialCbPrefix = (VsMaterialCbSlot >= 0) ? FString::Printf(TEXT("cb%d"), VsMaterialCbSlot) : TEXT("cb999");
+				MpcCbPrefix = (VsMpcCbSlot >= 0) ? FString::Printf(TEXT("cb%d"), VsMpcCbSlot) : TEXT("");
+
+				if (!Asm.Contains(MaterialCbPrefix + TEXT("[")) &&
+					(MpcCbPrefix.IsEmpty() || !Asm.Contains(MpcCbPrefix + TEXT("["))) &&
+					!Asm.Contains(ViewCbPrefix + TEXT("[142]")) &&
+					!Asm.Contains(ViewCbPrefix + TEXT("[67]")) &&
+					!Asm.Contains(TEXT("-") + ViewCbPrefix + TEXT("[70]")) &&
+					!Asm.Contains(TEXT("sincos")) &&
+					!Asm.Contains(TEXT("sample_l")) &&
+					!(Asm.Contains(TEXT("dp2")) && Asm.Contains(TEXT("sqrt"))))
+				{
+					RestoreVsState();
+					return false;
+				}
+				bVsHasCompressedInstScene = Asm.Contains(TEXT("0xf8800000"));
+				bVsIsUe57PlusGpuScene = bVsHasCompressedInstScene && (Asm.Contains(TEXT("l(44)")) || Asm.Contains(TEXT("UE5_7")) || Asm.Contains(TEXT("UE5_8")));
+			}
+
+			enum class ESsaCmpOp : uint8 { Lt, Ge, Eq, Ne };
+			struct FSsaLane
+			{
+				FExprPin Pin;
+				bool bIsConst = false;
+				float ConstF = 0.0f;
+				uint32 ConstU = 0;
+				bool bIsBool = false;
+				bool bIsUint = false;
+				bool bIsBp = false;
+				bool IsUsable() const { return !bIsBp && (bIsConst || Pin.IsValid()); }
+			};
+			struct FSsaCmpInfo
+			{
+				FSsaLane A;
+				FSsaLane B;
+				ESsaCmpOp Op = ESsaCmpOp::Ge;
+			};
+
+			auto F2U = [](float F) -> uint32 { uint32 U = 0; FMemory::Memcpy(&U, &F, sizeof(float)); return U; };
+			auto U2F = [](uint32 U) -> float { float F = 0.0f; FMemory::Memcpy(&F, &U, sizeof(float)); return F; };
+			auto IsTruth = [](const FSsaLane& L) -> bool
+			{
+				if (!L.bIsConst) return false;
+				return L.bIsUint ? (L.ConstU != 0u) : (L.ConstU != 0u && L.ConstU != 0x80000000u && L.ConstF != 0.0f);
+			};
+
+			TArray<FString> Lines;
+			Asm.ParseIntoArrayLines(Lines, true);
+			if (!bVertexWpoMode)
+				ParseHeaderAndSignature(Lines);
+
+			TArray<FDxbcInstruction> Insts;
+			TSet<FString> DeclaredOutputs;
+			for (const FString& RawLine : Lines)
+			{
+				FString Line = RawLine.TrimStartAndEnd();
+				if (Line.IsEmpty() || Line.StartsWith(TEXT("//")) || Line.StartsWith(TEXT("ps_")) || Line.StartsWith(TEXT("vs_")))
+					continue;
+				if (Line.StartsWith(TEXT("dcl_output")))
+				{
+					TArray<FString> Toks;
+					Line.ParseIntoArrayWS(Toks);
+					if (Toks.Num() >= 2)
+					{
+						FString OB, OM;
+						SplitRegSwizzle(Toks[1], OB, OM);
+						if (OM.IsEmpty()) OM = TEXT("xyzw");
+						for (int32 k = 0; k < OM.Len(); ++k)
+							DeclaredOutputs.Add(OB + TEXT(".") + FString::Chr(OM[k]));
+					}
+					continue;
+				}
+				if (Line.StartsWith(TEXT("dcl_"))) continue;
+				FDxbcInstruction Inst;
+				if (ParseInstruction(Line, Inst))
+					Insts.Add(MoveTemp(Inst));
+			}
+			if (Insts.Num() == 0) { RestoreVsState(); return false; }
+
+			// VS-mode structural pre-scan: input semantics, PrimCb, GPUScene regs, SOA slots, LocalVF buffers, pre-4.18 clip CB
+			if (bVertexWpoMode)
+			{
+				bool bInInSig = true;
+				bool bHasAttr0 = false, bHasAttr8 = false, bHasAttr9 = false, bHasAttr10 = false, bHasAttr14 = false;
+				FString V0Sem, V1Sem;
+				for (const FString& RawL : Lines)
+				{
+					FString L = RawL.TrimStartAndEnd();
+					if (L.Contains(TEXT("Output signature:"))) { bInInSig = false; continue; }
+					if (!bInInSig) continue;
+					if (L.StartsWith(TEXT("//")))
+					{
+						TArray<FString> Toks;
+						L.Replace(TEXT("//"), TEXT("")).ParseIntoArrayWS(Toks);
+						if (Toks.Num() >= 4 && Toks[3].IsNumeric())
+						{
+							const FString Sem = Toks[0];
+							const int32 SemIdx = FCString::Atoi(*Toks[1]);
+							const FString Reg = FString(TEXT("v")) + Toks[3];
+							VsAttrSemByReg.Add(Reg, Sem);
+							VsAttrIdxByReg.Add(Reg, SemIdx);
+							if (Reg == TEXT("v0")) V0Sem = Sem;
+							if (Reg == TEXT("v1")) V1Sem = Sem;
+							if (Sem == TEXT("ATTRIBUTE"))
+							{
+								if (SemIdx == 0) bHasAttr0 = true;
+								else if (SemIdx == 8) bHasAttr8 = true;
+								else if (SemIdx == 9) bHasAttr9 = true;
+								else if (SemIdx == 10) bHasAttr10 = true;
+								else if (SemIdx == 14) bHasAttr14 = true;
+							}
+						}
+					}
+				}
+				if (!bHasAttr0 || (V0Sem == TEXT("SV_VertexID") && V1Sem == TEXT("SV_InstanceID")) || (Asm.Contains(TEXT("dcl_resource_buffer")) && bHasAttr14))
+				{
+					RestoreVsState();
+					return false;
+				}
+				bVsHasIsmXform = bHasAttr8 && bHasAttr9 && bHasAttr10;
+
+				// Detect structured buffers (t* stride 4 = InstanceIds, stride 16 = Prim/Inst)
+				TArray<FString> S4Regs, S16Regs;
+				for (const FString& RawL : Lines)
+				{
+					FString L = RawL.TrimStartAndEnd();
+					if (L.StartsWith(TEXT("dcl_resource_structured ")))
+					{
+						TArray<FString> Toks;
+						L.Replace(TEXT(","), TEXT(" ")).ParseIntoArrayWS(Toks);
+						if (Toks.Num() >= 3)
+						{
+							if (Toks[2] == TEXT("4")) S4Regs.Add(Toks[1]);
+							else if (Toks[2] == TEXT("16")) S16Regs.Add(Toks[1]);
+						}
+					}
+				}
+				if (S16Regs.Num() > 0)
+				{
+					if (S4Regs.Num() > 0) VsIdSceneReg = S4Regs[0];
+					TMap<FString, int32> PrimHits;
+					for (int32 ii = 0; ii < Insts.Num(); ++ii)
+					{
+						const FDxbcInstruction& I = Insts[ii];
+						if ((I.OpCode == TEXT("imul") || I.OpCode == TEXT("imad")) && I.Args.Num() >= 4)
+						{
+							const FString StrideTok = (I.OpCode == TEXT("imul")) ? I.Args[3] : I.Args[2];
+							if (StrideTok.Contains(TEXT("27")) || StrideTok.Contains(TEXT("35")) || StrideTok.Contains(TEXT("36")) ||
+							    StrideTok.Contains(TEXT("37")) || StrideTok.Contains(TEXT("41")) || StrideTok.Contains(TEXT("44")))
+							{
+								FString DstB, DstM;
+								SplitRegSwizzle((I.OpCode == TEXT("imul")) ? I.Args[1] : I.Args[0], DstB, DstM);
+								for (int32 jj = ii + 1; jj < FMath::Min(Insts.Num(), ii + 8); ++jj)
+								{
+									if (Insts[jj].OpCode.StartsWith(TEXT("ld_structured")) && Insts[jj].Args.Num() >= 4)
+									{
+										FString IdxB, IdxS, ResB, ResS;
+										SplitRegSwizzle(Insts[jj].Args[1], IdxB, IdxS);
+										SplitRegSwizzle(Insts[jj].Args[3], ResB, ResS);
+										if (IdxB.Equals(DstB, ESearchCase::IgnoreCase) && S16Regs.Contains(ResB))
+										{
+											PrimHits.FindOrAdd(ResB)++;
+											break;
+										}
+									}
+								}
+							}
+						}
+					}
+					int32 BestHits = -1;
+					for (const auto& KV : PrimHits)
+						if (KV.Value > BestHits) { BestHits = KV.Value; VsPrimSceneReg = KV.Key; }
+					if (VsPrimSceneReg.IsEmpty()) VsPrimSceneReg = S16Regs[0];
+					for (const FString& R : S16Regs)
+						if (!R.Equals(VsPrimSceneReg, ESearchCase::IgnoreCase)) { VsInstSceneReg = R; break; }
+					if (VsInstSceneReg.IsEmpty() && S4Regs.Num() > 0) VsInstSceneReg = VsPrimSceneReg;
+				}
+
+				// Detect PrimCb (cbN where cbN[3] is added to ViewCb[70], or cbN[0..2] multiplies v0.xyz) and SOA cb slots (>=250)
+				auto IsNonAuxCb = [&](const FString& Cb) -> bool
+				{
+					return Cb.StartsWith(TEXT("cb")) &&
+						!Cb.Equals(ViewCbPrefix, ESearchCase::IgnoreCase) &&
+						!Cb.Equals(MaterialCbPrefix, ESearchCase::IgnoreCase) &&
+						(MpcCbPrefix.IsEmpty() || !Cb.Equals(MpcCbPrefix, ESearchCase::IgnoreCase)) &&
+						!VsMpcCbSlots.Contains(Cb.ToLower());
+				};
+				for (int32 ii = 0; ii < Insts.Num(); ++ii)
+				{
+					const FDxbcInstruction& I = Insts[ii];
+					if (VsPrimCbPrefix.IsEmpty() && I.OpCode == TEXT("add") && I.Args.Num() >= 3)
+					{
+						const bool b1Pv = I.Args[1].Contains(ViewCbPrefix + TEXT("[70]")) || I.Args[1].Contains(ViewCbPrefix + TEXT("[72]")) || I.Args[1].Contains(ViewCbPrefix + TEXT("[76]"));
+						const bool b2Pv = I.Args[2].Contains(ViewCbPrefix + TEXT("[70]")) || I.Args[2].Contains(ViewCbPrefix + TEXT("[72]")) || I.Args[2].Contains(ViewCbPrefix + TEXT("[76]"));
+						if (b1Pv || b2Pv)
+						{
+							FString OB, OS;
+							SplitRegSwizzle(b1Pv ? I.Args[2] : I.Args[1], OB, OS);
+							int32 LBr = INDEX_NONE;
+							if (OB.FindChar(TEXT('['), LBr) && OB.EndsWith(TEXT("[3]")))
+							{
+								FString Cand = OB.Left(LBr).ToLower();
+								if (IsNonAuxCb(Cand)) VsPrimCbPrefix = Cand;
+							}
+						}
+					}
+					if (VsPrimCbPrefix.IsEmpty() && I.OpCode == TEXT("mul") && I.Args.Num() >= 3)
+					{
+						FString B1, S1, B2, S2;
+						SplitRegSwizzle(I.Args[1], B1, S1);
+						SplitRegSwizzle(I.Args[2], B2, S2);
+						int32 LBr = INDEX_NONE;
+						if (B1 == TEXT("v0") && S1.StartsWith(TEXT("y")) && B2.FindChar(TEXT('['), LBr) && B2.EndsWith(TEXT("[1]")))
+						{
+							FString Cand = B2.Left(LBr).ToLower();
+							if (IsNonAuxCb(Cand)) VsPrimCbPrefix = Cand;
+						}
+					}
+					if ((I.OpCode == TEXT("iadd") || I.OpCode == TEXT("ishl") || I.OpCode == TEXT("imad")) && I.Args.Num() >= 3)
+					{
+						for (int32 ai = 1; ai < I.Args.Num(); ++ai)
+						{
+							const FString& A = I.Args[ai];
+							int32 Pos = A.Find(ViewCbPrefix + TEXT("["), ESearchCase::IgnoreCase);
+							if (Pos != INDEX_NONE)
+							{
+								int32 LBr = Pos + ViewCbPrefix.Len();
+								int32 RBr = A.Find(TEXT("]"), ESearchCase::CaseSensitive, ESearchDir::FromStart, LBr);
+								if (RBr > LBr && A.Mid(RBr + 1).StartsWith(TEXT(".x")))
+								{
+									const int32 S = FCString::Atoi(*A.Mid(LBr + 1, RBr - LBr - 1));
+									if (S >= 250) VsSoaSlots.Add(S);
+								}
+							}
+						}
+					}
+					// Detect pre-UE4.18 PassCB clip projection (cb0[k..k+3])
+					if (VsPre418ClipSlot < 0 && !ViewCbPrefix.Equals(TEXT("cb0")) && !MaterialCbPrefix.Equals(TEXT("cb0")) &&
+					    I.OpCode == TEXT("mul") && I.Args.Num() >= 3 && I.Args[2].StartsWith(TEXT("cb0[")) && ii + 3 < Insts.Num())
+					{
+						int32 RBr = I.Args[2].Find(TEXT("]"));
+						if (RBr > 4)
+						{
+							const int32 K1 = FCString::Atoi(*I.Args[2].Mid(4, RBr - 4));
+							if (K1 >= 1 && Insts[ii + 1].OpCode == TEXT("mad") && Insts[ii + 2].OpCode == TEXT("mad") &&
+							    Insts[ii + 1].Args.Num() >= 4 && Insts[ii + 1].Args[2].StartsWith(FString::Printf(TEXT("cb0[%d]"), K1 - 1)) &&
+							    Insts[ii + 2].Args.Num() >= 4 && Insts[ii + 2].Args[2].StartsWith(FString::Printf(TEXT("cb0[%d]"), K1 + 1)))
+							{
+								VsPre418ClipSlot = K1 - 1;
+							}
+						}
+					}
+					// Detect LocalVF page table / buffer hints (tx/tz/col/uv matching verify_material.py:345-375)
+					if (I.OpCode == TEXT("ushr") && I.Args.Num() >= 3 && I.Args[2].Contains(TEXT(".x")))
+					{
+						int32 LBr = INDEX_NONE, RBr = INDEX_NONE;
+						if (I.Args[2].FindChar(TEXT('['), LBr) && I.Args[2].FindChar(TEXT(']'), RBr) && RBr > LBr)
+						{
+							FString CbN = I.Args[2].Left(LBr).ToLower();
+							if (IsNonAuxCb(CbN) && !CbN.Equals(VsPrimCbPrefix))
+							{
+								VsPgCbName = CbN;
+								VsPgCbSlot = FCString::Atoi(*I.Args[2].Mid(LBr + 1, RBr - LBr - 1));
+							}
+						}
+					}
+				}
+				if (VsSoaSlots.Num() == 0 && !VsInstSceneReg.IsEmpty()) VsSoaSlots.Add(272);
+
+				// LocalVF ld_indexable tag scan (tx=1, tz=2, col=3, uv0=4, uv1+=5)
+				TMap<FString, int32> RegTag;
+				TMap<FString, int32> UvOff;
+				auto TagKey = [](const FString& Arg) { FString B, S; SplitRegSwizzle(Arg, B, S); return B + TEXT(".") + (S.IsEmpty() ? FString(TEXT("x")) : S.Left(1)); };
+				auto SetTag = [&](const FString& DstA, int32 Tag)
+				{
+					FString B, M; SplitRegSwizzle(DstA, B, M); if (M.IsEmpty()) M = TEXT("xyzw");
+					for (int32 m = 0; m < M.Len(); ++m) RegTag.Add(B + TEXT(".") + FString::Chr(M[m]), Tag);
+				};
+				auto ClrTag = [&](const FString& DstA)
+				{
+					FString B, M; SplitRegSwizzle(DstA, B, M); if (M.IsEmpty()) M = TEXT("xyzw");
+					for (int32 m = 0; m < M.Len(); ++m) { RegTag.Remove(B + TEXT(".") + FString::Chr(M[m])); UvOff.Remove(B + TEXT(".") + FString::Chr(M[m])); }
+				};
+				for (int32 ii = 0; ii < Insts.Num(); ++ii)
+				{
+					const FDxbcInstruction& I = Insts[ii];
+					if (I.OpCode == TEXT("ishl") && I.Args.Num() >= 3 && I.Args[2].TrimStartAndEnd() == TEXT("l(1)"))
+					{ ClrTag(I.Args[0]); SetTag(I.Args[0], 1); }
+					else if (I.OpCode == TEXT("bfi") && I.Args.Num() >= 5 && I.Args[4].TrimStartAndEnd() == TEXT("l(1)"))
+					{ ClrTag(I.Args[0]); SetTag(I.Args[0], 2); }
+					else if (I.OpCode == TEXT("and") && I.Args.Num() >= 3 && I.Args[2].Contains(TEXT("[0].x")))
+					{ ClrTag(I.Args[0]); SetTag(I.Args[0], 3); }
+					else if (I.OpCode == TEXT("imul") && I.Args.Num() >= 4 && I.Args[3].Contains(TEXT("[0].y")))
+					{ ClrTag(I.Args[1]); SetTag(I.Args[1], 4); }
+					else if (I.OpCode == TEXT("umin") && I.Args.Num() >= 3 && I.Args[2].StartsWith(TEXT("l(")))
+					{
+						FString Lit = I.Args[2].TrimStartAndEnd();
+						int32 Off = FCString::Atoi(*Lit.Mid(2, Lit.Len() - 3));
+						ClrTag(I.Args[0]);
+						FString B, M; SplitRegSwizzle(I.Args[0], B, M); if (M.IsEmpty()) M = TEXT("x");
+						for (int32 m = 0; m < M.Len(); ++m) UvOff.Add(B + TEXT(".") + FString::Chr(M[m]), Off);
+					}
+					else if (I.OpCode == TEXT("imad") && I.Args.Num() >= 4 && I.Args[1].Contains(TEXT("[0].y")))
+					{
+						const int32* Hit = UvOff.Find(TagKey(I.Args[3]));
+						ClrTag(I.Args[0]); SetTag(I.Args[0], (Hit && *Hit >= 1) ? 5 : 4);
+					}
+					else if (I.OpCode == TEXT("ld_indexable") && I.Args.Num() >= 3)
+					{
+						FString TB, TS; SplitRegSwizzle(I.Args[2], TB, TS);
+						const int32 Tn = (TB.StartsWith(TEXT("t")) && TB.Mid(1).IsNumeric()) ? FCString::Atoi(*TB.Mid(1)) : 1;
+						if (const int32* Hit = RegTag.Find(TagKey(I.Args[1])))
+						{
+							VsLdKindByInst.Add(ii, *Hit);
+							if (*Hit == 1) { VsTxBufSlot = Tn; VsTbBufSlot = Tn; }
+							else if (*Hit == 2) { VsTbBufSlot = Tn; }
+							else if (*Hit == 3) { VsColBufSlot = Tn; }
+						}
+						ClrTag(I.Args[0]);
+					}
+					else if (I.Args.Num() >= 1 && I.OpCode != TEXT("if_nz") && I.OpCode != TEXT("if_z") && I.OpCode != TEXT("else") && I.OpCode != TEXT("endif") && I.OpCode != TEXT("ret"))
+					{
+						ClrTag(I.Args[0]);
+					}
+				}
+			}
+
+			// Node caches / CSE
+			TMap<uint32, FSsaLane> ConstCache;
+			TMap<FString, FSsaLane> CseCache;
+			TMap<UMaterialExpression*, FSsaCmpInfo> CmpInfoMap;
+			TMap<FString, FSsaLane> InputLaneCache;
+			TMap<FString, FSsaLane> CbLaneCache;
+			TSet<FString> WrittenOutLanes;
+
+			// Lazily-built VS world/object/scale/local nodes matching eval_vs_wpo & FxcHlslSynthesizer
+			FSsaLane VsObjPos[3], VsWorldPos[3], VsTwp[3], VsPreView[3], VsScale[3], VsInvScale[3], VsLocalPos[3], VsCamPos[3], VsTimeLane;
+			bool bVsBuiltBasics = false;
+
+			auto MakeConstF = [&](float F, bool bAsBool = false) -> FSsaLane
+			{
+				if (!FMath::IsFinite(F)) F = 0.0f;
+				if (FMath::IsNearlyZero(F, 0.0f)) F = 0.0f; // normalize -0.0f
+				const uint32 U = F2U(F);
+				if (const FSsaLane* Hit = ConstCache.Find(U))
+				{
+					FSsaLane Out = *Hit;
+					Out.bIsBool = Out.bIsBool || bAsBool;
+					return Out;
+				}
+				FSsaLane L;
+				L.bIsConst = true;
+				L.ConstF = F;
+				L.ConstU = U;
+				L.bIsBool = bAsBool;
+				L.Pin = MakeConst(F, 1);
+				ConstCache.Add(U, L);
+				return L;
+			};
+			auto MakeConstU = [&](uint32 U, bool bAsBool = false) -> FSsaLane
+			{
+				FSsaLane L;
+				L.bIsConst = true;
+				L.bIsUint = true;
+				L.ConstU = U;
+				L.ConstF = (U == 0u) ? 0.0f : (U == 0xFFFFFFFFu ? 1.0f : static_cast<float>(U));
+				L.bIsBool = bAsBool;
+				L.Pin = MakeConst(L.ConstF, 1);
+				return L;
+			};
+			auto MakeBpLane = [&]() -> FSsaLane
+			{
+				FSsaLane L;
+				L.bIsBp = true;
+				return L;
+			};
+			auto EnsurePin = [&](const FSsaLane& L) -> FExprPin
+			{
+				if (L.Pin.IsValid()) return L.Pin;
+				if (L.bIsConst) return MakeConst(L.ConstF, 1);
+				return MakeConst(0.0f, 1);
+			};
+			auto LaneKey = [&](const FSsaLane& L) -> FString
+			{
+				if (L.bIsConst) return L.bIsUint ? FString::Printf(TEXT("U%u"), L.ConstU) : FString::Printf(TEXT("F%u"), L.ConstU);
+				if (L.bIsBp) return TEXT("BP");
+				return FString::Printf(TEXT("E%p:%s"), L.Pin.Expr, *L.Pin.OutputPin);
+			};
+			auto SameLane = [&](const FSsaLane& A, const FSsaLane& B) -> bool
+			{
+				if (A.bIsBp && B.bIsBp) return true;
+				if (A.bIsConst && B.bIsConst) return A.ConstU == B.ConstU && A.bIsUint == B.bIsUint;
+				return A.Pin.Expr != nullptr && A.Pin.Expr == B.Pin.Expr && A.Pin.OutputPin == B.Pin.OutputPin;
+			};
+			auto ExtractScalarConst = [&](const FExprPin& P, float& OutVal) -> bool
+			{
+				if (!P.IsValid()) return false;
+				if (const UMaterialExpressionConstant* C = Cast<UMaterialExpressionConstant>(P.Expr))
+				{
+					OutVal = C->R; return true;
+				}
+				if (const UMaterialExpressionComponentMask* CM = Cast<UMaterialExpressionComponentMask>(P.Expr))
+				{
+					if ((CM->R + CM->G + CM->B + CM->A) != 1 || !CM->Input.Expression) return false;
+					const int32 Idx = CM->R ? 0 : (CM->G ? 1 : (CM->B ? 2 : 3));
+					if (const UMaterialExpressionConstant2Vector* C2 = Cast<UMaterialExpressionConstant2Vector>(CM->Input.Expression))
+					{
+						OutVal = (Idx == 0) ? C2->R : (Idx == 1 ? C2->G : 0.0f); return true;
+					}
+					if (const UMaterialExpressionConstant3Vector* C3 = Cast<UMaterialExpressionConstant3Vector>(CM->Input.Expression))
+					{
+						OutVal = (Idx == 0) ? C3->Constant.R : (Idx == 1 ? C3->Constant.G : (Idx == 2 ? C3->Constant.B : 0.0f)); return true;
+					}
+					if (const UMaterialExpressionConstant4Vector* C4 = Cast<UMaterialExpressionConstant4Vector>(CM->Input.Expression))
+					{
+						OutVal = (Idx == 0) ? C4->Constant.R : (Idx == 1 ? C4->Constant.G : (Idx == 2 ? C4->Constant.B : C4->Constant.A)); return true;
+					}
+				}
+				return false;
+			};
+			auto PinToLane = [&](const FExprPin& P) -> FSsaLane
+			{
+				if (P.bIsBoilerplate) return MakeBpLane();
+				if (!P.IsValid()) return MakeConstF(0.0f);
+				float Cv = 0.0f;
+				if (ExtractScalarConst(P, Cv))
+					return MakeConstF(Cv);
+				FSsaLane L;
+				L.Pin = (P.NumChannels > 1) ? ApplyMask(P, TEXT("x"), true) : P;
+				L.Pin.NumChannels = 1;
+				return L;
+			};
+
+			auto EnsureVsBasics = [&]()
+			{
+				if (bVsBuiltBasics) return;
+				bVsBuiltBasics = true;
+				UMaterialExpressionObjectPositionWS* ObjN = Spawn<UMaterialExpressionObjectPositionWS>(8);
+				FExprPin ObjP = MakeDemotedWS(ObjN, 7);
+				UMaterialExpressionWorldPosition* WpDef = Spawn<UMaterialExpressionWorldPosition>(8);
+				if (WpDef) WpDef->WorldPositionShaderOffset = WPT_Default;
+				FExprPin WpP = MakeDemotedWS(WpDef, 7);
+				UMaterialExpressionWorldPosition* WpCr = Spawn<UMaterialExpressionWorldPosition>(8);
+				if (WpCr) WpCr->WorldPositionShaderOffset = WPT_CameraRelative;
+				FExprPin TwpP = MakeDemotedWS(WpCr, 7);
+				UMaterialExpressionCameraPositionWS* CamN = Spawn<UMaterialExpressionCameraPositionWS>(8);
+				FExprPin CamP = MakeDemotedWS(CamN, 7);
+				UMaterialExpressionTime* TimeN = Spawn<UMaterialExpressionTime>(8);
+				CachedTime = TimeN;
+				VsTimeLane = PinToLane({ TimeN, TEXT(""), 1, 8, false });
+
+				UMaterialExpressionTransform* ScaleXf = Spawn<UMaterialExpressionTransform>(7);
+				if (ScaleXf)
+				{
+					ScaleXf->TransformSourceType = TRANSFORMSOURCE_Local;
+					ScaleXf->TransformType = TRANSFORM_World;
+					UMaterialExpressionConstant3Vector* One3 = Spawn<UMaterialExpressionConstant3Vector>(8);
+					if (One3) One3->Constant = FLinearColor(1.0f, 1.0f, 1.0f, 1.0f);
+					ConnectSmart(One3, TEXT(""), ScaleXf, TEXT(""));
+				}
+				FExprPin ScaleP = { ScaleXf, TEXT(""), 3, 7, false };
+
+				UMaterialExpressionSubtract* RelW = Spawn<UMaterialExpressionSubtract>(7);
+				ConnectSmart(WpP.Expr, WpP.OutputPin, RelW, TEXT("A"));
+				ConnectSmart(ObjP.Expr, ObjP.OutputPin, RelW, TEXT("B"));
+				UMaterialExpressionTransform* LocalXf = Spawn<UMaterialExpressionTransform>(6);
+				if (LocalXf)
+				{
+					LocalXf->TransformSourceType = TRANSFORMSOURCE_World;
+					LocalXf->TransformType = TRANSFORM_Local;
+					ConnectSmart(RelW, TEXT(""), LocalXf, TEXT(""));
+				}
+				FExprPin LocalP = { LocalXf, TEXT(""), 3, 6, false };
+
+				static const TCHAR* XYZ[3] = { TEXT("x"), TEXT("y"), TEXT("z") };
+				for (int32 c = 0; c < 3; ++c)
+				{
+					VsObjPos[c] = PinToLane(ApplyMask(ObjP, XYZ[c], true));
+					VsWorldPos[c] = PinToLane(ApplyMask(WpP, XYZ[c], true));
+					VsTwp[c] = PinToLane(ApplyMask(TwpP, XYZ[c], true));
+					VsCamPos[c] = PinToLane(ApplyMask(CamP, XYZ[c], true));
+					VsScale[c] = PinToLane(ApplyMask(ScaleP, XYZ[c], true));
+					VsLocalPos[c] = PinToLane(ApplyMask(LocalP, XYZ[c], true));
+				}
+			};
+
+			auto SwizIdx = [](TCHAR C) -> int32
+			{
+				if (C == TEXT('y') || C == TEXT('g')) return 1;
+				if (C == TEXT('z') || C == TEXT('b')) return 2;
+				if (C == TEXT('w') || C == TEXT('a')) return 3;
+				return 0;
+			};
+			auto PadSwiz4 = [](const FString& Sw) -> FString
+			{
+				if (Sw.IsEmpty()) return TEXT("xyzw");
+				FString Out = Sw.Left(4);
+				const TCHAR Last = Out[Out.Len() - 1];
+				while (Out.Len() < 4) Out.AppendChar(Last);
+				return Out;
+			};
+			auto ParseLitToken = [&](const FString& Raw, bool bPreferUint) -> FSsaLane
+			{
+				FString S = Raw.TrimStartAndEnd();
+				if (S.StartsWith(TEXT("-0x"), ESearchCase::IgnoreCase) || S.StartsWith(TEXT("0x"), ESearchCase::IgnoreCase))
+				{
+					const bool bNeg = S.StartsWith(TEXT("-"));
+					FString Hex = bNeg ? S.Mid(3) : S.Mid(2);
+					uint64 Acc = 0;
+					for (int32 k = 0; k < Hex.Len(); ++k)
+					{
+						const TCHAR C = Hex[k];
+						if (C >= TEXT('0') && C <= TEXT('9')) Acc = (Acc << 4) | static_cast<uint64>(C - TEXT('0'));
+						else if (C >= TEXT('a') && C <= TEXT('f')) Acc = (Acc << 4) | static_cast<uint64>(10 + (C - TEXT('a')));
+						else if (C >= TEXT('A') && C <= TEXT('F')) Acc = (Acc << 4) | static_cast<uint64>(10 + (C - TEXT('A')));
+						else break;
+					}
+					uint32 U = static_cast<uint32>(Acc & 0xFFFFFFFFull);
+					if (bNeg) U = static_cast<uint32>(-static_cast<int32>(U));
+					FSsaLane L;
+					L.bIsConst = true;
+					L.bIsUint = bPreferUint;
+					L.ConstU = U;
+					L.ConstF = U2F(U);
+					if (!FMath::IsFinite(L.ConstF)) L.ConstF = 0.0f;
+					L.Pin = MakeConst(L.ConstF, 1);
+					return L;
+				}
+				if (S.Contains(TEXT("INF"), ESearchCase::IgnoreCase))
+					return MakeConstF(S.StartsWith(TEXT("-")) ? -3.4e38f : 3.4e38f);
+				if (S.Contains(TEXT("NAN"), ESearchCase::IgnoreCase) || S.Contains(TEXT("IND"), ESearchCase::IgnoreCase))
+					return MakeConstF(0.0f);
+				const bool bLooksFloat = S.Contains(TEXT(".")) || S.Contains(TEXT("e"), ESearchCase::IgnoreCase);
+				if (!bLooksFloat)
+				{
+					const int64 Iv = FCString::Atoi64(*S);
+					const uint32 U = static_cast<uint32>(static_cast<int32>(Iv));
+					if (bPreferUint || Iv != 0)
+					{
+						FSsaLane L;
+						L.bIsConst = true;
+						L.bIsUint = true;
+						L.ConstU = U;
+						// Always keep exact integer value as float in Pin/ConstF when non-hex integer literal (e.g. l(1), l(5), l(8), l(32), l(33))
+						// so mov/movc/iadd/ieq/ShadingModel IDs never collapse to denormal 7e-45f!
+						const float AsIntF = static_cast<float>(static_cast<int32>(U));
+						L.ConstF = AsIntF;
+						L.Pin = MakeConst(AsIntF, 1);
+						return L;
+					}
+					return MakeConstF(0.0f);
+				}
+				return MakeConstF(FCString::Atof(*S));
+			};
+			auto ParseLitVec4 = [&](const FString& Arg, bool bPreferUint, FSsaLane Out[4])
+			{
+				const int32 L = Arg.Find(TEXT("("));
+				const int32 R = Arg.Find(TEXT(")"), ESearchCase::CaseSensitive, ESearchDir::FromEnd);
+				FString Inner = (L != INDEX_NONE && R > L) ? Arg.Mid(L + 1, R - L - 1) : TEXT("0");
+				TArray<FString> Parts;
+				Inner.ParseIntoArray(Parts, TEXT(","), true);
+				if (Parts.Num() == 0) Parts.Add(TEXT("0"));
+				for (int32 k = 0; k < 4; ++k)
+					Out[k] = ParseLitToken(Parts[FMath::Min(k, Parts.Num() - 1)], bPreferUint);
+			};
+
+			// SSA math builders with CSE + constant folding
+			auto EmitUnary = [&](const FString& Op, const FSsaLane& A) -> FSsaLane
+			{
+				if (A.bIsBp) return MakeBpLane();
+				if (A.bIsConst)
+				{
+					const float X = A.ConstF;
+					if (Op == TEXT("Neg")) return MakeConstF(-X);
+					if (Op == TEXT("Abs")) return MakeConstF(FMath::Abs(X));
+					if (Op == TEXT("Saturate")) return MakeConstF(FMath::Clamp(X, 0.0f, 1.0f));
+					if (Op == TEXT("Frac")) return MakeConstF(X - FMath::FloorToFloat(X));
+					if (Op == TEXT("Floor")) return MakeConstF(FMath::FloorToFloat(X));
+					if (Op == TEXT("Ceil")) return MakeConstF(FMath::CeilToFloat(X));
+					if (Op == TEXT("Round")) return MakeConstF(FMath::RoundHalfToEven(X));
+					if (Op == TEXT("Truncate")) return MakeConstF(static_cast<float>(static_cast<int32>(X)));
+					if (Op == TEXT("Sqrt")) return MakeConstF(FMath::Sqrt(FMath::Max(X, 0.0f)));
+					if (Op == TEXT("Rsq")) return MakeConstF(1.0f / FMath::Sqrt(FMath::Max(X, 1e-12f)));
+					if (Op == TEXT("Rcp")) return MakeConstF(FMath::Abs(X) > 1e-12f ? (1.0f / X) : 0.0f);
+					if (Op == TEXT("Log2")) return MakeConstF(FMath::Log2(FMath::Max(X, 1e-12f)));
+					if (Op == TEXT("Exp2")) return MakeConstF(FMath::Exp2(FMath::Clamp(X, -80.0f, 80.0f)));
+					if (Op == TEXT("Sin")) return MakeConstF(FMath::Sin(X));
+					if (Op == TEXT("Cos")) return MakeConstF(FMath::Cos(X));
+					if (Op == TEXT("Not")) return MakeConstF(IsTruth(A) ? 0.0f : 1.0f, true);
+					if (Op == TEXT("DDX") || Op == TEXT("DDY")) return MakeConstF(0.0f);
+				}
+				const FString Key = Op + TEXT("(") + LaneKey(A) + TEXT(")");
+				if (const FSsaLane* Hit = CseCache.Find(Key)) return *Hit;
+
+				FExprPin AP = EnsurePin(A);
+				const int32 D = FMath::Max(0, AP.Depth - 1);
+				FSsaLane Out;
+				if (Op == TEXT("Neg"))
+				{
+					UMaterialExpressionMultiply* N = Spawn<UMaterialExpressionMultiply>(D);
+					ConnectSmart(AP.Expr, AP.OutputPin, N, TEXT("A"));
+					N->ConstB = -1.0f;
+					Out.Pin = { N, TEXT(""), 1, D, false };
+				}
+				else if (Op == TEXT("Abs"))
+				{
+					UMaterialExpressionAbs* N = Spawn<UMaterialExpressionAbs>(D);
+					ConnectSmart(AP.Expr, AP.OutputPin, N, TEXT(""));
+					Out.Pin = { N, TEXT(""), 1, D, false };
+				}
+				else if (Op == TEXT("Saturate"))
+				{
+					UMaterialExpressionSaturate* N = Spawn<UMaterialExpressionSaturate>(D);
+					ConnectSmart(AP.Expr, AP.OutputPin, N, TEXT(""));
+					Out.Pin = { N, TEXT(""), 1, D, false };
+				}
+				else if (Op == TEXT("Frac"))
+				{
+					UMaterialExpressionFrac* N = Spawn<UMaterialExpressionFrac>(D);
+					ConnectSmart(AP.Expr, AP.OutputPin, N, TEXT(""));
+					Out.Pin = { N, TEXT(""), 1, D, false };
+				}
+				else if (Op == TEXT("Floor"))
+				{
+					UMaterialExpressionFloor* N = Spawn<UMaterialExpressionFloor>(D);
+					ConnectSmart(AP.Expr, AP.OutputPin, N, TEXT(""));
+					Out.Pin = { N, TEXT(""), 1, D, false };
+				}
+				else if (Op == TEXT("Ceil"))
+				{
+					UMaterialExpressionCeil* N = Spawn<UMaterialExpressionCeil>(D);
+					ConnectSmart(AP.Expr, AP.OutputPin, N, TEXT(""));
+					Out.Pin = { N, TEXT(""), 1, D, false };
+				}
+				else if (Op == TEXT("Round"))
+				{
+					UMaterialExpressionRound* N = Spawn<UMaterialExpressionRound>(D);
+					ConnectSmart(AP.Expr, AP.OutputPin, N, TEXT(""));
+					Out.Pin = { N, TEXT(""), 1, D, false };
+				}
+				else if (Op == TEXT("Truncate"))
+				{
+					UMaterialExpressionTruncate* N = Spawn<UMaterialExpressionTruncate>(D);
+					ConnectSmart(AP.Expr, AP.OutputPin, N, TEXT(""));
+					Out.Pin = { N, TEXT(""), 1, D, false };
+				}
+				else if (Op == TEXT("Sqrt"))
+				{
+					UMaterialExpressionMax* Mx = Spawn<UMaterialExpressionMax>(D + 1);
+					ConnectSmart(AP.Expr, AP.OutputPin, Mx, TEXT("A"));
+					Mx->ConstB = 0.0f;
+					UMaterialExpressionSquareRoot* N = Spawn<UMaterialExpressionSquareRoot>(D);
+					ConnectSmart(Mx, TEXT(""), N, TEXT(""));
+					Out.Pin = { N, TEXT(""), 1, D, false };
+				}
+				else if (Op == TEXT("Rsq"))
+				{
+					UMaterialExpressionMax* Mx = Spawn<UMaterialExpressionMax>(D + 2);
+					ConnectSmart(AP.Expr, AP.OutputPin, Mx, TEXT("A"));
+					Mx->ConstB = 1e-12f;
+					UMaterialExpressionSquareRoot* Sq = Spawn<UMaterialExpressionSquareRoot>(D + 1);
+					ConnectSmart(Mx, TEXT(""), Sq, TEXT(""));
+					UMaterialExpressionDivide* Dv = Spawn<UMaterialExpressionDivide>(D);
+					Dv->ConstA = 1.0f;
+					ConnectSmart(Sq, TEXT(""), Dv, TEXT("B"));
+					Out.Pin = { Dv, TEXT(""), 1, D, false };
+				}
+				else if (Op == TEXT("Rcp"))
+				{
+					UMaterialExpressionDivide* Dv = Spawn<UMaterialExpressionDivide>(D);
+					Dv->ConstA = 1.0f;
+					ConnectSmart(AP.Expr, AP.OutputPin, Dv, TEXT("B"));
+					Out.Pin = { Dv, TEXT(""), 1, D, false };
+				}
+				else if (Op == TEXT("Log2"))
+				{
+					UMaterialExpressionLogarithm2* N = Spawn<UMaterialExpressionLogarithm2>(D);
+					ConnectSmart(AP.Expr, AP.OutputPin, N, TEXT("X"));
+					Out.Pin = { N, TEXT(""), 1, D, false };
+				}
+				else if (Op == TEXT("Exp2"))
+				{
+					UMaterialExpressionPower* N = Spawn<UMaterialExpressionPower>(D);
+					FExprPin Two = MakeConst(2.0f, D + 1);
+					ConnectSmart(Two.Expr, Two.OutputPin, N, TEXT("Base"));
+					ConnectSmart(AP.Expr, AP.OutputPin, N, TEXT("Exp"));
+					Out.Pin = { N, TEXT(""), 1, D, false };
+				}
+				else if (Op == TEXT("Sin"))
+				{
+					UMaterialExpressionSine* N = Spawn<UMaterialExpressionSine>(D);
+					if (N) N->Period = UE_TWO_PI;
+					ConnectSmart(AP.Expr, AP.OutputPin, N, TEXT(""));
+					Out.Pin = { N, TEXT(""), 1, D, false };
+				}
+				else if (Op == TEXT("Cos"))
+				{
+					UMaterialExpressionCosine* N = Spawn<UMaterialExpressionCosine>(D);
+					if (N) N->Period = UE_TWO_PI;
+					ConnectSmart(AP.Expr, AP.OutputPin, N, TEXT(""));
+					Out.Pin = { N, TEXT(""), 1, D, false };
+				}
+				else if (Op == TEXT("DDX"))
+				{
+					UMaterialExpressionDDX* N = Spawn<UMaterialExpressionDDX>(D);
+					ConnectSmart(AP.Expr, AP.OutputPin, N, TEXT("Value"));
+					Out.Pin = { N, TEXT(""), 1, D, false };
+				}
+				else if (Op == TEXT("DDY"))
+				{
+					UMaterialExpressionDDY* N = Spawn<UMaterialExpressionDDY>(D);
+					ConnectSmart(AP.Expr, AP.OutputPin, N, TEXT("Value"));
+					Out.Pin = { N, TEXT(""), 1, D, false };
+				}
+				else if (Op == TEXT("Not"))
+				{
+					if (A.bIsBool)
+					{
+						UMaterialExpressionOneMinus* N = Spawn<UMaterialExpressionOneMinus>(D);
+						ConnectSmart(AP.Expr, AP.OutputPin, N, TEXT(""));
+						Out.Pin = { N, TEXT(""), 1, D, false };
+						Out.bIsBool = true;
+					}
+					else
+					{
+						UMaterialExpressionIf* N = Spawn<UMaterialExpressionIf>(D);
+						FExprPin Zero = MakeConst(0.0f, D + 1);
+						FExprPin One = MakeConst(1.0f, D + 1);
+						ConnectSmart(AP.Expr, AP.OutputPin, N, TEXT("A"));
+						N->ConstB = 0.0f;
+						ConnectSmart(Zero.Expr, Zero.OutputPin, N, TEXT("AGreaterThanB"));
+						ConnectSmart(One.Expr, One.OutputPin, N, TEXT("AEqualsB"));
+						ConnectSmart(Zero.Expr, Zero.OutputPin, N, TEXT("ALessThanB"));
+						Out.Pin = { N, TEXT(""), 1, D, false };
+						Out.bIsBool = true;
+						CmpInfoMap.Add(N, { A, MakeConstF(0.0f), ESsaCmpOp::Eq });
+					}
+				}
+				CseCache.Add(Key, Out);
+				return Out;
+			};
+
+			auto EmitBin = [&](const FString& Op, const FSsaLane& A, const FSsaLane& B) -> FSsaLane
+			{
+				if (A.bIsBp && B.bIsBp) return MakeBpLane();
+				if (B.bIsBp) return A;
+				if (A.bIsBp) return (Op == TEXT("Neg") || Op == TEXT("Sub")) ? EmitUnary(TEXT("Neg"), B) : B;
+				if (A.bIsConst && B.bIsConst)
+				{
+					const float X = A.ConstF, Y = B.ConstF;
+					if (Op == TEXT("Add")) return MakeConstF(X + Y);
+					if (Op == TEXT("Mul")) return MakeConstF(X * Y);
+					if (Op == TEXT("Div")) return MakeConstF(FMath::Abs(Y) > 1e-12f ? (X / Y) : 0.0f);
+					if (Op == TEXT("Min")) return MakeConstF(FMath::Min(X, Y));
+					if (Op == TEXT("Max")) return MakeConstF(FMath::Max(X, Y));
+					if (Op == TEXT("Fmod")) return MakeConstF(FMath::Abs(Y) > 1e-12f ? FMath::Fmod(X, Y) : 0.0f);
+					if (Op == TEXT("Pow")) return MakeConstF(X <= 0.0f ? 0.0f : FMath::Pow(FMath::Max(X, 1e-12f), Y));
+				}
+				// Algebraic identities (never fold away dynamic expressions or parameters)
+				if (Op == TEXT("Add"))
+				{
+					if (A.bIsConst && A.ConstF == 0.0f) return B;
+					if (B.bIsConst && B.ConstF == 0.0f) return A;
+				}
+				else if (Op == TEXT("Mul"))
+				{
+					if (A.bIsConst && A.ConstF == 0.0f) return MakeConstF(0.0f);
+					if (B.bIsConst && B.ConstF == 0.0f) return MakeConstF(0.0f);
+					if (A.bIsConst && A.ConstF == 1.0f) return B;
+					if (B.bIsConst && B.ConstF == 1.0f) return A;
+				}
+				else if (Op == TEXT("Div"))
+				{
+					if (B.bIsConst && B.ConstF == 1.0f) return A;
+					if (A.bIsConst && A.ConstF == 0.0f) return MakeConstF(0.0f);
+				}
+				else if (Op == TEXT("Min") || Op == TEXT("Max"))
+				{
+					if (SameLane(A, B)) return A;
+				}
+
+				const FString Key = Op + TEXT("(") + LaneKey(A) + TEXT(",") + LaneKey(B) + TEXT(")");
+				if (const FSsaLane* Hit = CseCache.Find(Key)) return *Hit;
+
+				FExprPin AP = EnsurePin(A);
+				FExprPin BP = EnsurePin(B);
+				const int32 D = FMath::Max(0, FMath::Min(AP.Depth, BP.Depth) - 1);
+				FSsaLane Out;
+				if (Op == TEXT("Add"))
+				{
+					UMaterialExpressionAdd* N = Spawn<UMaterialExpressionAdd>(D);
+					ConnectSmart(AP.Expr, AP.OutputPin, N, TEXT("A"));
+					ConnectSmart(BP.Expr, BP.OutputPin, N, TEXT("B"));
+					Out.Pin = { N, TEXT(""), 1, D, false };
+				}
+				else if (Op == TEXT("Mul"))
+				{
+					UMaterialExpressionMultiply* N = Spawn<UMaterialExpressionMultiply>(D);
+					ConnectSmart(AP.Expr, AP.OutputPin, N, TEXT("A"));
+					ConnectSmart(BP.Expr, BP.OutputPin, N, TEXT("B"));
+					Out.Pin = { N, TEXT(""), 1, D, false };
+				}
+				else if (Op == TEXT("Div"))
+				{
+					UMaterialExpressionDivide* N = Spawn<UMaterialExpressionDivide>(D);
+					ConnectSmart(AP.Expr, AP.OutputPin, N, TEXT("A"));
+					ConnectSmart(BP.Expr, BP.OutputPin, N, TEXT("B"));
+					Out.Pin = { N, TEXT(""), 1, D, false };
+				}
+				else if (Op == TEXT("Min"))
+				{
+					UMaterialExpressionMin* N = Spawn<UMaterialExpressionMin>(D);
+					ConnectSmart(AP.Expr, AP.OutputPin, N, TEXT("A"));
+					ConnectSmart(BP.Expr, BP.OutputPin, N, TEXT("B"));
+					Out.Pin = { N, TEXT(""), 1, D, false };
+				}
+				else if (Op == TEXT("Max"))
+				{
+					UMaterialExpressionMax* N = Spawn<UMaterialExpressionMax>(D);
+					ConnectSmart(AP.Expr, AP.OutputPin, N, TEXT("A"));
+					ConnectSmart(BP.Expr, BP.OutputPin, N, TEXT("B"));
+					Out.Pin = { N, TEXT(""), 1, D, false };
+				}
+				else if (Op == TEXT("Fmod"))
+				{
+					UMaterialExpressionFmod* N = Spawn<UMaterialExpressionFmod>(D);
+					ConnectSmart(AP.Expr, AP.OutputPin, N, TEXT("A"));
+					ConnectSmart(BP.Expr, BP.OutputPin, N, TEXT("B"));
+					Out.Pin = { N, TEXT(""), 1, D, false };
+				}
+				else if (Op == TEXT("Pow"))
+				{
+					UMaterialExpressionPower* N = Spawn<UMaterialExpressionPower>(D);
+					ConnectSmart(AP.Expr, AP.OutputPin, N, TEXT("Base"));
+					ConnectSmart(BP.Expr, BP.OutputPin, N, TEXT("Exp"));
+					Out.Pin = { N, TEXT(""), 1, D, false };
+				}
+				CseCache.Add(Key, Out);
+				return Out;
+			};
+
+			auto EmitCmp = [&](ESsaCmpOp CmpOp, const FSsaLane& A, const FSsaLane& B, bool bIsInt, bool bIsUnsigned) -> FSsaLane
+			{
+				if (A.bIsBp || B.bIsBp) return MakeConstU(0u, true);
+				if (A.bIsConst && B.bIsConst)
+				{
+					bool R = false;
+					if (bIsInt)
+					{
+						if (bIsUnsigned)
+						{
+							const uint32 X = A.ConstU, Y = B.ConstU;
+							R = (CmpOp == ESsaCmpOp::Lt) ? (X < Y) : (CmpOp == ESsaCmpOp::Ge) ? (X >= Y) : (CmpOp == ESsaCmpOp::Eq) ? (X == Y) : (X != Y);
+						}
+						else
+						{
+							const int32 X = static_cast<int32>(A.ConstU), Y = static_cast<int32>(B.ConstU);
+							R = (CmpOp == ESsaCmpOp::Lt) ? (X < Y) : (CmpOp == ESsaCmpOp::Ge) ? (X >= Y) : (CmpOp == ESsaCmpOp::Eq) ? (X == Y) : (X != Y);
+						}
+					}
+					else
+					{
+						const float X = A.ConstF, Y = B.ConstF;
+						R = (CmpOp == ESsaCmpOp::Lt) ? (X < Y) : (CmpOp == ESsaCmpOp::Ge) ? (X >= Y) : (CmpOp == ESsaCmpOp::Eq) ? (X == Y) : (X != Y);
+					}
+					return MakeConstU(R ? 0xFFFFFFFFu : 0u, true);
+				}
+				const FString Key = FString::Printf(TEXT("CMP%d(%s,%s)"), static_cast<int32>(CmpOp), *LaneKey(A), *LaneKey(B));
+				if (const FSsaLane* Hit = CseCache.Find(Key)) return *Hit;
+				FExprPin AP = EnsurePin(A);
+				FExprPin BP = EnsurePin(B);
+				const int32 D = FMath::Max(0, FMath::Min(AP.Depth, BP.Depth) - 1);
+				UMaterialExpressionIf* N = Spawn<UMaterialExpressionIf>(D);
+				ConnectSmart(AP.Expr, AP.OutputPin, N, TEXT("A"));
+				ConnectSmart(BP.Expr, BP.OutputPin, N, TEXT("B"));
+				FExprPin One = MakeConst(1.0f, D + 1);
+				FExprPin Zero = MakeConst(0.0f, D + 1);
+				const bool Gt = (CmpOp == ESsaCmpOp::Ge || CmpOp == ESsaCmpOp::Ne);
+				const bool Eq = (CmpOp == ESsaCmpOp::Ge || CmpOp == ESsaCmpOp::Eq);
+				const bool Lt = (CmpOp == ESsaCmpOp::Lt || CmpOp == ESsaCmpOp::Ne);
+				ConnectSmart((Gt ? One : Zero).Expr, TEXT(""), N, TEXT("AGreaterThanB"));
+				ConnectSmart((Eq ? One : Zero).Expr, TEXT(""), N, TEXT("AEqualsB"));
+				ConnectSmart((Lt ? One : Zero).Expr, TEXT(""), N, TEXT("ALessThanB"));
+				FSsaLane Out;
+				Out.Pin = { N, TEXT(""), 1, D, false };
+				Out.bIsBool = true;
+				CmpInfoMap.Add(N, { A, B, CmpOp });
+				CseCache.Add(Key, Out);
+				return Out;
+			};
+
+			auto EmitSelect = [&](const FSsaLane& Cond, const FSsaLane& TrueL, const FSsaLane& FalseL) -> FSsaLane
+			{
+				if (Cond.bIsConst) return IsTruth(Cond) ? TrueL : FalseL;
+				if (Cond.bIsBp) return FalseL.IsUsable() ? FalseL : TrueL;
+				if (TrueL.bIsBp && !FalseL.bIsBp) return FalseL;
+				if (FalseL.bIsBp && !TrueL.bIsBp) return TrueL;
+				if (SameLane(TrueL, FalseL)) return TrueL;
+
+				const FString Key = FString::Printf(TEXT("SEL(%s,%s,%s)"), *LaneKey(Cond), *LaneKey(TrueL), *LaneKey(FalseL));
+				if (const FSsaLane* Hit = CseCache.Find(Key)) return *Hit;
+
+				FExprPin TP = EnsurePin(TrueL);
+				FExprPin FP = EnsurePin(FalseL);
+				if (const FSsaCmpInfo* Info = Cond.Pin.Expr ? CmpInfoMap.Find(Cond.Pin.Expr) : nullptr)
+				{
+					FExprPin AP = EnsurePin(Info->A);
+					FExprPin BP = EnsurePin(Info->B);
+					const int32 D = FMath::Max(0, FMath::Min(FMath::Min(AP.Depth, BP.Depth), FMath::Min(TP.Depth, FP.Depth)) - 1);
+					UMaterialExpressionIf* N = Spawn<UMaterialExpressionIf>(D);
+					ConnectSmart(AP.Expr, AP.OutputPin, N, TEXT("A"));
+					ConnectSmart(BP.Expr, BP.OutputPin, N, TEXT("B"));
+					const bool Gt = (Info->Op == ESsaCmpOp::Ge || Info->Op == ESsaCmpOp::Ne);
+					const bool Eq = (Info->Op == ESsaCmpOp::Ge || Info->Op == ESsaCmpOp::Eq);
+					const bool Lt = (Info->Op == ESsaCmpOp::Lt || Info->Op == ESsaCmpOp::Ne);
+					ConnectSmart((Gt ? TP : FP).Expr, (Gt ? TP : FP).OutputPin, N, TEXT("AGreaterThanB"));
+					ConnectSmart((Eq ? TP : FP).Expr, (Eq ? TP : FP).OutputPin, N, TEXT("AEqualsB"));
+					ConnectSmart((Lt ? TP : FP).Expr, (Lt ? TP : FP).OutputPin, N, TEXT("ALessThanB"));
+					FSsaLane Out;
+					Out.Pin = { N, TEXT(""), 1, D, false };
+					Out.bIsBool = TrueL.bIsBool && FalseL.bIsBool;
+					Out.bIsUint = TrueL.bIsUint && FalseL.bIsUint;
+					CseCache.Add(Key, Out);
+					return Out;
+				}
+				FExprPin CP = EnsurePin(Cond);
+				const int32 D = FMath::Max(0, FMath::Min(CP.Depth, FMath::Min(TP.Depth, FP.Depth)) - 1);
+				UMaterialExpressionIf* N = Spawn<UMaterialExpressionIf>(D);
+				ConnectSmart(CP.Expr, CP.OutputPin, N, TEXT("A"));
+				N->ConstB = 0.0f;
+				ConnectSmart(TP.Expr, TP.OutputPin, N, TEXT("AGreaterThanB"));
+				ConnectSmart(FP.Expr, FP.OutputPin, N, TEXT("AEqualsB"));
+				ConnectSmart(TP.Expr, TP.OutputPin, N, TEXT("ALessThanB"));
+				FSsaLane Out;
+				Out.Pin = { N, TEXT(""), 1, D, false };
+				Out.bIsBool = TrueL.bIsBool && FalseL.bIsBool;
+				Out.bIsUint = TrueL.bIsUint && FalseL.bIsUint;
+				CseCache.Add(Key, Out);
+				return Out;
+			};
+
+			auto IsNormalFloatBits = [](uint32 U) -> bool
+			{
+				const uint32 Mag = U & 0x7FFFFFFFu;
+				return Mag >= 0x00800000u && Mag < 0x7F800000u;
+			};
+			auto ReadBoolAnd = [&](const FSsaLane& A, const FSsaLane& B) -> FSsaLane
+			{
+				if (A.bIsBp || B.bIsBp) return MakeConstU(0u, true);
+				// Handle special float/bool masks BEFORE raw integer folding so and(cmp, 0x3f800000) yields 1.0f, not 1065353216.0f!
+				if (B.bIsConst && B.ConstU == 0xFFFFFFFFu) return A;
+				if (A.bIsConst && A.ConstU == 0xFFFFFFFFu) return B;
+				if ((B.bIsConst && B.ConstU == 0u) || (A.bIsConst && A.ConstU == 0u)) return MakeConstU(0u, true);
+				if (B.bIsConst && B.ConstU == 0x3F800000u) return A.bIsConst ? MakeConstF(IsTruth(A) ? 1.0f : 0.0f) : EmitSelect(A, MakeConstF(1.0f), MakeConstF(0.0f));
+				if (A.bIsConst && A.ConstU == 0x3F800000u) return B.bIsConst ? MakeConstF(IsTruth(B) ? 1.0f : 0.0f) : EmitSelect(B, MakeConstF(1.0f), MakeConstF(0.0f));
+				if (B.bIsConst && B.ConstU == 0x7FFFFFFFu) return EmitUnary(TEXT("Abs"), A);
+				if (A.bIsConst && A.ConstU == 0x7FFFFFFFu) return EmitUnary(TEXT("Abs"), B);
+				// Arbitrary IEEE float constant mask (e.g. and(cmp, 0x3f000000) == Select(cmp, 0.5, 0.0))
+				if (B.bIsConst && A.bIsBool && IsNormalFloatBits(B.ConstU)) return A.bIsConst ? MakeConstF(IsTruth(A) ? U2F(B.ConstU) : 0.0f) : EmitSelect(A, MakeConstF(U2F(B.ConstU)), MakeConstF(0.0f));
+				if (A.bIsConst && B.bIsBool && IsNormalFloatBits(A.ConstU)) return B.bIsConst ? MakeConstF(IsTruth(B) ? U2F(A.ConstU) : 0.0f) : EmitSelect(B, MakeConstF(U2F(A.ConstU)), MakeConstF(0.0f));
+				if (A.bIsConst && B.bIsConst) return MakeConstU(A.ConstU & B.ConstU, A.bIsBool && B.bIsBool);
+				if (A.bIsBool && B.bIsBool)
+				{
+					FSsaLane R = EmitBin(TEXT("Mul"), A, B);
+					R.bIsBool = true;
+					return R;
+				}
+				if (B.bIsBool) return EmitSelect(B, A, MakeConstF(0.0f));
+				if (A.bIsBool) return EmitSelect(A, B, MakeConstF(0.0f));
+				return EmitSelect(B, A, MakeConstF(0.0f));
+			};
+			auto FoldBitwiseIntoIf = [&](auto& Self, const FSsaLane& IfLane, uint32 Mask, int32 OpKind) -> FSsaLane
+			{
+				if (const UMaterialExpressionConstant* C = Cast<UMaterialExpressionConstant>(IfLane.Pin.Expr))
+				{
+					const uint32 U = static_cast<uint32>(static_cast<int32>(FMath::RoundToInt(C->R)));
+					const uint32 R = (OpKind == 0) ? (U | Mask) : (OpKind == 1 ? (U & Mask) : (U ^ Mask));
+					return MakeConstU(R);
+				}
+				if (const UMaterialExpressionIf* IfN = Cast<UMaterialExpressionIf>(IfLane.Pin.Expr))
+				{
+					if (IfN->A.Expression && IfN->AGreaterThanB.Expression && IfN->ALessThanB.Expression)
+					{
+						FSsaLane GtIn; GtIn.Pin = { IfN->AGreaterThanB.Expression, TEXT(""), 1, IfLane.Pin.Depth + 1, false };
+						FSsaLane LtIn; LtIn.Pin = { IfN->ALessThanB.Expression, TEXT(""), 1, IfLane.Pin.Depth + 1, false };
+						FSsaLane NGt = Self(Self, GtIn, Mask, OpKind);
+						FSsaLane NLt = Self(Self, LtIn, Mask, OpKind);
+						FSsaLane NEq = NGt;
+						if (IfN->AEqualsB.Expression)
+						{
+							FSsaLane EqIn; EqIn.Pin = { IfN->AEqualsB.Expression, TEXT(""), 1, IfLane.Pin.Depth + 1, false };
+							NEq = Self(Self, EqIn, Mask, OpKind);
+						}
+						if (NGt.Pin.IsValid() && NLt.Pin.IsValid() && NEq.Pin.IsValid())
+						{
+							UMaterialExpressionIf* OutIf = Spawn<UMaterialExpressionIf>(FMath::Max(0, IfLane.Pin.Depth));
+							if (OutIf)
+							{
+								OutIf->ConstB = IfN->ConstB;
+								OutIf->A.Connect(IfN->A.OutputIndex, IfN->A.Expression);
+								if (IfN->B.Expression) OutIf->B.Connect(IfN->B.OutputIndex, IfN->B.Expression);
+								ConnectSmart(NGt.Pin.Expr, NGt.Pin.OutputPin, OutIf, TEXT("AGreaterThanB"));
+								ConnectSmart(NEq.Pin.Expr, NEq.Pin.OutputPin, OutIf, TEXT("AEqualsB"));
+								ConnectSmart(NLt.Pin.Expr, NLt.Pin.OutputPin, OutIf, TEXT("ALessThanB"));
+								FSsaLane Out;
+								Out.Pin = { OutIf, TEXT(""), 1, FMath::Max(0, IfLane.Pin.Depth), false };
+								Out.bIsUint = true;
+								return Out;
+							}
+						}
+					}
+				}
+				return FSsaLane();
+			};
+			auto ReadBoolOr = [&](const FSsaLane& A, const FSsaLane& B) -> FSsaLane
+			{
+				if (A.bIsBp && B.bIsBp) return MakeConstU(0u, true);
+				if (A.bIsBp) return B;
+				if (B.bIsBp) return A;
+				if (A.bIsConst && B.bIsConst) return MakeConstU(A.ConstU | B.ConstU, A.bIsBool && B.bIsBool);
+				if (A.bIsConst && A.ConstU == 0u) return B;
+				if (B.bIsConst && B.ConstU == 0u) return A;
+				if (B.bIsConst && B.ConstU == 0x80000000u) return EmitUnary(TEXT("Neg"), EmitUnary(TEXT("Abs"), A));
+				if (A.bIsConst && A.ConstU == 0x80000000u) return EmitUnary(TEXT("Neg"), EmitUnary(TEXT("Abs"), B));
+				if (B.bIsConst && A.bIsUint) { FSsaLane F = FoldBitwiseIntoIf(FoldBitwiseIntoIf, A, B.ConstU, 0); if (F.Pin.IsValid()) return F; }
+				if (A.bIsConst && B.bIsUint) { FSsaLane F = FoldBitwiseIntoIf(FoldBitwiseIntoIf, B, A.ConstU, 0); if (F.Pin.IsValid()) return F; }
+				FSsaLane R = EmitBin(TEXT("Max"), A, B);
+				R.bIsBool = A.bIsBool && B.bIsBool;
+				return R;
+			};
+			auto ReadBoolXor = [&](const FSsaLane& A, const FSsaLane& B) -> FSsaLane
+			{
+				if (A.bIsBp && B.bIsBp) return MakeConstU(0u, true);
+				if (A.bIsBp) return B;
+				if (B.bIsBp) return A;
+				if (A.bIsConst && B.bIsConst) return MakeConstU(A.ConstU ^ B.ConstU, A.bIsBool && B.bIsBool);
+				if (B.bIsConst && B.ConstU == 0x80000000u) return EmitUnary(TEXT("Neg"), A);
+				if (A.bIsConst && A.ConstU == 0x80000000u) return EmitUnary(TEXT("Neg"), B);
+				FSsaLane Diff = EmitBin(TEXT("Add"), A, EmitUnary(TEXT("Neg"), B));
+				FSsaLane R = EmitUnary(TEXT("Abs"), Diff);
+				R.bIsBool = A.bIsBool && B.bIsBool;
+				return R;
+			};
+
+			auto ReadInputLane = [&](const FString& Base, TCHAR Ch) -> FSsaLane
+			{
+				const FString Key = Base + TEXT(".") + FString::Chr(Ch);
+				if (const FSsaLane* Hit = InputLaneCache.Find(Key)) return *Hit;
+				FSsaLane Out;
+				const int32 Ci = SwizIdx(Ch);
+				if (bVertexWpoMode)
+				{
+					EnsureVsBasics();
+					const FString* Sem = VsAttrSemByReg.Find(Base);
+					const int32* IdxP = VsAttrIdxByReg.Find(Base);
+					const int32 Idx = IdxP ? *IdxP : -1;
+					if (Sem && *Sem == TEXT("ATTRIBUTE"))
+					{
+						if (Idx == 0 || Idx == 14) Out = (Ci < 3) ? VsLocalPos[Ci] : MakeConstF(1.0f);
+						else if (Idx == 1) Out = MakeConstF(Ci == 0 ? 1.0f : 0.0f);
+						else if (Idx == 2) Out = MakeConstF(Ci >= 2 ? 1.0f : 0.0f);
+						else if (Idx == 3)
+						{
+							if (!CachedVertexColor) CachedVertexColor = Spawn<UMaterialExpressionVertexColor>(8);
+							Out = PinToLane(ApplyMask({ CachedVertexColor, TEXT(""), 4, 8, false }, FString::Chr(Ch), true));
+						}
+						else if (Idx == 4 || Idx == 5 || Idx == 6)
+						{
+							if (Ci >= 2) Out = MakeConstF(0.0f);
+							else
+							{
+								const int32 UvI = Idx - 4;
+								UMaterialExpressionTextureCoordinate* Tc = Spawn<UMaterialExpressionTextureCoordinate>(8);
+								if (Tc) Tc->CoordinateIndex = UvI;
+								Out = PinToLane(ApplyMask({ Tc, TEXT(""), 2, 8, false }, FString::Chr(Ch), true));
+							}
+						}
+						else if (bVsHasIsmXform && (Idx == 8 || Idx == 9 || Idx == 10))
+						{
+							const int32 Row = Idx - 8;
+							if (Ci == Row) Out = VsScale[Row];
+							else if (Ci == 3) Out = VsObjPos[Row];
+							else Out = MakeConstF(0.0f);
+						}
+						else Out = MakeConstU(0u);
+					}
+					else Out = MakeConstU(0u);
+					InputLaneCache.Add(Key, Out);
+					return Out;
+				}
+				const EInputSemantic* Sem = InputSemantics.Find(Base);
+				if (Sem && *Sem == EInputSemantic::SvPosition)
+				{
+					if (Ch == TEXT('x') || Ch == TEXT('y'))
+					{
+						if (!CachedScreenPos) CachedScreenPos = Spawn<UMaterialExpressionScreenPosition>(8);
+						if (!CachedViewSizeProp)
+						{
+							CachedViewSizeProp = Spawn<UMaterialExpressionViewProperty>(8);
+							if (CachedViewSizeProp) CachedViewSizeProp->Property = MEVP_ViewSize;
+						}
+						FExprPin SpLane = ApplyMask({ CachedScreenPos, TEXT(""), 2, 8, false }, FString::Chr(Ch), true);
+						FExprPin VsLane = ApplyMask({ CachedViewSizeProp, TEXT(""), 2, 8, false }, FString::Chr(Ch), true);
+						Out = EmitBin(TEXT("Mul"), PinToLane(SpLane), PinToLane(VsLane));
+					}
+					else if (Ch == TEXT('w')) Out = MakeConstF(1.0f);
+					else Out = MakeConstF(0.0f);
+				}
+				else if (Sem && *Sem == EInputSemantic::Boilerplate)
+				{
+					Out = MakeBpLane();
+				}
+				else if (Sem && *Sem == EInputSemantic::VertexColor && Material && (Material->MaterialDomain == MD_UI || (PsViewCbSlot < 0 && bHasOriginalPositionSig)))
+				{
+					// TSlateMaterialShaderPSDefault already multiplies material output by Slate VertexColor (v1).
+					Out = MakeConstF(1.0f);
+				}
+				else
+				{
+					CurrentDstMask = FString::Chr(Ch);
+					CurrentOpCode = TEXT("mov");
+					Out = PinToLane(ResolveOperand(Key));
+				}
+				InputLaneCache.Add(Key, Out);
+				return Out;
+			};
+
+			auto ReadCbLane = [&](const FString& Base, TCHAR Ch) -> FSsaLane
+			{
+				const FString Key = Base + TEXT(".") + FString::Chr(Ch);
+				if (const FSsaLane* Hit = CbLaneCache.Find(Key)) return *Hit;
+				int32 LBr = INDEX_NONE, RBr = INDEX_NONE, Slot = -1;
+				FString CbName = Base.ToLower();
+				if (Base.FindChar(TEXT('['), LBr) && Base.FindChar(TEXT(']'), RBr) && RBr > LBr)
+				{
+					CbName = Base.Left(LBr).ToLower();
+					Slot = FCString::Atoi(*Base.Mid(LBr + 1, RBr - LBr - 1));
+				}
+				const int32 Lane = SwizIdx(Ch);
+				FSsaLane Out;
+				bool bHandled = false;
+				if (bVertexWpoMode)
+				{
+					EnsureVsBasics();
+					if (CbName.Equals(ViewCbPrefix, ESearchCase::IgnoreCase))
+					{
+						if (Slot >= 0 && Slot <= 3)
+						{
+							Out = MakeConstF(Lane == Slot ? 1.0f : 0.0f);
+							bHandled = true;
+						}
+						else if (Slot == 67)
+						{
+							Out = (Lane < 3) ? VsCamPos[Lane] : MakeConstF(1.0f);
+							bHandled = true;
+						}
+						else if (Slot == 62 || Slot == 70 || Slot == 72 || Slot == 76)
+						{
+							if (Lane < 3)
+							{
+								bVsUsesPreView = true;
+								if (!VsPreView[Lane].Pin.IsValid() && !VsPreView[Lane].bIsConst)
+									VsPreView[Lane] = EmitBin(TEXT("Add"), VsTwp[Lane], EmitUnary(TEXT("Neg"), VsWorldPos[Lane]));
+								Out = VsPreView[Lane];
+							}
+							else Out = MakeConstF(0.0f);
+							bHandled = true;
+						}
+						else if (Slot == 60 || Slot == 64 || Slot == 125 || Slot == 128)
+						{
+							Out = MakeConstF(0.0f);
+							bHandled = true;
+						}
+						else if (Slot == 142 && Lane == 2)
+						{
+							Out = VsTimeLane;
+							bHandled = true;
+						}
+						else if (VsSoaSlots.Contains(Slot))
+						{
+							Out = MakeConstU(Lane == 0 ? 1u : 0u);
+							bHandled = true;
+						}
+					}
+					else if (!VsPrimCbPrefix.IsEmpty() && CbName.Equals(VsPrimCbPrefix, ESearchCase::IgnoreCase))
+					{
+						if (Slot >= 0 && Slot <= 2) { Out = (Lane == Slot) ? VsScale[Slot] : MakeConstF(0.0f); bHandled = true; }
+						else if (Slot == 3) { Out = (Lane < 3) ? VsObjPos[Lane] : MakeConstF(1.0f); bHandled = true; }
+						else if (Slot == 4 || Slot == 14)
+						{
+							if (Lane < 3)
+							{
+								if (!VsInvScale[Lane].Pin.IsValid() && !VsInvScale[Lane].bIsConst)
+									VsInvScale[Lane] = EmitUnary(TEXT("Rcp"), VsScale[Lane]);
+								Out = VsInvScale[Lane];
+							}
+							else Out = MakeConstF(1.0f);
+							bHandled = true;
+						}
+						else if (Slot == 10) { Out = (Lane < 3) ? VsObjPos[Lane] : MakeConstF(100.0f); bHandled = true; }
+					}
+					else if (VsPre418ClipSlot >= 0 && CbName.Equals(TEXT("cb0")) && Slot >= VsPre418ClipSlot && Slot <= VsPre418ClipSlot + 4)
+					{
+						const int32 Off = Slot - VsPre418ClipSlot;
+						Out = (Off < 4) ? MakeConstF(Lane == Off ? 1.0f : 0.0f) : MakeConstF(0.0f);
+						bHandled = true;
+					}
+					else if (VsPgCbSlot >= 0 && CbName.Equals(VsPgCbName, ESearchCase::IgnoreCase) && Slot == VsPgCbSlot)
+					{
+						Out = MakeConstU(Lane == 2 ? 1u : 0u);
+						bHandled = true;
+					}
+				}
+				if (!bHandled && CbName.Equals(ViewCbPrefix, ESearchCase::IgnoreCase))
+				{
+					bHandled = true;
+					auto V4 = [&](float X, float Y, float Z, float W) { return (Lane == 0) ? X : (Lane == 1 ? Y : (Lane == 2 ? Z : W)); };
+					if (Slot == 31) Out = MakeConstF(V4(0, 0, 1, 0));
+					else if (Slot == 44) Out = MakeConstF(V4(1, 0, 0, 0));
+					else if (Slot == 45) Out = MakeConstF(V4(0, 1, 0, 0));
+					else if (Slot == 46) Out = MakeConstF(V4(0, 0, 1, 0));
+					else if (Slot == 47) Out = MakeConstF(V4(0, 0, 0, 1));
+					else if (Slot == 65) Out = MakeConstF(V4(0, 0, 0, -0.005f));
+					else if (Slot == 66) Out = MakeConstF(V4(0.5f, -0.5f, 0.5f, 0.5f));
+					else if (Slot == 129 || Slot == 140 || Slot == 143 || Slot == 145 || Slot == 152 || Slot == 154) Out = MakeConstF(0.0f);
+					else if (Slot == 132)
+					{
+						if (!CachedViewSizeProp)
+						{
+							CachedViewSizeProp = Spawn<UMaterialExpressionViewProperty>(8);
+							if (CachedViewSizeProp) CachedViewSizeProp->Property = MEVP_ViewSize;
+						}
+						FExprPin VsPin = ApplyMask({ CachedViewSizeProp, TEXT(""), 2, 8, false }, (Lane & 1) ? TEXT("y") : TEXT("x"), true);
+						Out = (Lane < 2) ? PinToLane(VsPin) : EmitUnary(TEXT("Rcp"), PinToLane(VsPin));
+					}
+					else if (Slot == 133) Out = MakeConstF(V4(0, 0, 1, 1));
+					else if (Slot == 136 || Slot == 137 || Slot == 141 || Slot == 229) Out = MakeConstF(V4(0, 0, 0, 1));
+					else if (bIsRvtOutputShader && Slot == 223)
+				{
+					// Neutral virtual texture LOD / feedback scale during material evaluation
+					Out = MakeConstF(1.0f);
+					bHandled = true;
+				}
+				else if (bIsRvtOutputShader && Slot == 225)
+				{
+					// Neutral virtual texture debug overlay weight (0 = real terrain color)
+					Out = MakeConstF(0.0f);
+					bHandled = true;
+				}
+				else if (Slot == 138) { Out = MakeConstF(V4(0, 0, 0, 1)); }
+				else if (Slot == 139) { Out = MakeConstF(V4(0, 1, 0, 0)); }
+				else if (Slot == 183) { Out = MakeConstF(0.0f); }
+					else if (Slot == 142 && Lane == 1) Out = MakeConstF(0.0f);
+					else if (Slot == 144) Out = MakeConstU(V4(1, 0, 1, 1) > 0.5f ? 1u : 0u, true);
+					else if (Slot == 230) Out = MakeConstU(1u, true);
+					else bHandled = false;
+				}
+				else if (!CbName.Equals(ViewCbPrefix, ESearchCase::IgnoreCase) &&
+				         !CbName.Equals(MaterialCbPrefix, ESearchCase::IgnoreCase) &&
+				         !PsMpcCbSlots.Contains(CbName) && Slot == 114 && Lane == 3)
+				{
+					// Fog/volumetric pass guard (disabled in neutral surface evaluation across UE 4.21..5.x cb slots)
+					Out = MakeConstF(0.0f);
+					bHandled = true;
+				}
+				const bool bIsSlateUi = (Material && Material->MaterialDomain == MD_UI) || (PsViewCbSlot < 0 && bHasOriginalPositionSig);
+				if (!bHandled && bIsSlateUi && !CbName.Equals(MaterialCbPrefix, ESearchCase::IgnoreCase) &&
+				    (Slot == 0 || Slot == 1 || Slot == 2))
+				{
+					// SlateElementPixelShader View/Slate uniform block across UE 4.21..5.7:
+					//   slots 0..2 default to (1,1,1,1) (InvGamma=1, InvDispGamma=1, 1, Contrast=1)
+					Out = MakeConstF(1.0f);
+					bHandled = true;
+				}
+				else if (!bHandled && bIsSlateUi && !CbName.Equals(MaterialCbPrefix, ESearchCase::IgnoreCase) &&
+				         (Slot == 3 || Slot == 4 || Slot == 5))
+				{
+					// SlateElementPixelShader ShaderFlags / extra regs default to 0
+					Out = MakeConstF(0.0f);
+					bHandled = true;
+				}
+				else if (!bHandled && !bVertexWpoMode && (Slot == 4 || Slot == 5 || Slot == 11) &&
+				         !CbName.Equals(ViewCbPrefix, ESearchCase::IgnoreCase) &&
+				         !CbName.Equals(MaterialCbPrefix, ESearchCase::IgnoreCase) &&
+				         (CbName.Equals(TEXT("cb2")) || CbName.Equals(TEXT("cb3"))) &&
+				         PsVertexFactory.Contains(TEXT("Niagara")))
+				{
+					// Niagara VF DynamicParam / SubUV / Color bound masks default to 0xFFFFFFFF (all dynamic inputs present).
+					Out = MakeConstU(0xFFFFFFFFu, true);
+					bHandled = true;
+				}
+				if (!bHandled)
+				{
+					CurrentDstMask = FString::Chr(Ch);
+					CurrentOpCode = TEXT("mov");
+					Out = PinToLane(ResolveOperand(Key));
+					if (Out.bIsBp && CbName.Equals(ViewCbPrefix, ESearchCase::IgnoreCase))
+					{
+						// Neutral value for unmapped ViewCB slots (matches verify_material.py view_cb default 0.0f, never leaks sky/fog/exposure!).
+						Out = MakeConstF(0.0f);
+					}
+				}
+				CbLaneCache.Add(Key, Out);
+				return Out;
+			};
+
+			auto ReadOp = [&](TMap<FString, TArray<FSsaLane>>& State, const FString& RawArg, bool bAsUint, FSsaLane Out[4])
+			{
+				FString Tok = RawArg.TrimStartAndEnd();
+				bool bNeg = false, bAbs = false;
+				if (Tok.StartsWith(TEXT("-"))) { bNeg = true; Tok.RightChopInline(1); }
+				if (Tok.StartsWith(TEXT("|")) && Tok.EndsWith(TEXT("|"))) { bAbs = true; Tok = Tok.Mid(1, Tok.Len() - 2); }
+				if (Tok.StartsWith(TEXT("l(")) && Tok.EndsWith(TEXT(")")))
+				{
+					ParseLitVec4(Tok, bAsUint, Out);
+				}
+				else
+				{
+					FString Base, Swiz;
+					SplitRegSwizzle(Tok, Base, Swiz);
+					const FString P4 = PadSwiz4(Swiz);
+					if (Base.StartsWith(TEXT("v")) && Base.Len() >= 2 && FChar::IsDigit(Base[1]))
+					{
+						for (int32 k = 0; k < 4; ++k) Out[k] = ReadInputLane(Base, P4[k]);
+					}
+					else if (Base.StartsWith(TEXT("cb")))
+					{
+						for (int32 k = 0; k < 4; ++k) Out[k] = ReadCbLane(Base, P4[k]);
+					}
+					else if (const TArray<FSsaLane>* RegVec = State.Find(Base))
+					{
+						for (int32 k = 0; k < 4; ++k) Out[k] = (*RegVec)[SwizIdx(P4[k])];
+					}
+					else
+					{
+						for (int32 k = 0; k < 4; ++k) Out[k] = MakeConstF(0.0f);
+					}
+				}
+				if (bAbs) for (int32 k = 0; k < 4; ++k) Out[k] = EmitUnary(TEXT("Abs"), Out[k]);
+				if (bNeg) for (int32 k = 0; k < 4; ++k) Out[k] = EmitUnary(TEXT("Neg"), Out[k]);
+			};
+
+			auto WriteDst = [&](TMap<FString, TArray<FSsaLane>>& State, const FString& DstTok, const FSsaLane Vals[4], bool bSat, const FSsaLane* Pred)
+			{
+				FString Base, Mask;
+				SplitRegSwizzle(DstTok.TrimStartAndEnd(), Base, Mask);
+				if (Base.IsEmpty() || Base.Equals(TEXT("null"), ESearchCase::IgnoreCase)) return;
+				TArray<FSsaLane>& Dst = State.FindOrAdd(Base);
+				if (Dst.Num() != 4)
+				{
+					Dst.SetNum(4);
+					for (int32 k = 0; k < 4; ++k) Dst[k] = MakeConstF(0.0f);
+				}
+				if (Mask.IsEmpty()) Mask = TEXT("xyzw");
+				for (int32 m = 0; m < Mask.Len(); ++m)
+				{
+					const int32 Ci = SwizIdx(Mask[m]);
+					FSsaLane V = Vals[Ci];
+					if (bSat) V = EmitUnary(TEXT("Saturate"), V);
+					if (Pred && !Pred->bIsBp) V = EmitSelect(*Pred, V, Dst[Ci]);
+					Dst[Ci] = V;
+					if (Base.StartsWith(TEXT("o")))
+						WrittenOutLanes.Add(Base + TEXT(".") + FString::Chr(Mask[m]));
+				}
+			};
+
+			auto MergeStates = [&](const FSsaLane& Cond, TMap<FString, TArray<FSsaLane>>& BaseState, const TMap<FString, TArray<FSsaLane>>& ThenState, const TMap<FString, TArray<FSsaLane>>& ElseState)
+			{
+				TSet<FString> Keys;
+				for (const auto& KV : ThenState) Keys.Add(KV.Key);
+				for (const auto& KV : ElseState) Keys.Add(KV.Key);
+				for (const FString& K : Keys)
+				{
+					const TArray<FSsaLane>* TA = ThenState.Find(K);
+					const TArray<FSsaLane>* EA = ElseState.Find(K);
+					TArray<FSsaLane> Out;
+					Out.SetNum(4);
+					for (int32 c = 0; c < 4; ++c)
+					{
+						const FSsaLane TL = (TA && TA->Num() == 4) ? (*TA)[c] : MakeConstF(0.0f);
+						const FSsaLane EL = (EA && EA->Num() == 4) ? (*EA)[c] : MakeConstF(0.0f);
+						Out[c] = EmitSelect(Cond, TL, EL);
+					}
+					BaseState.Add(K, MoveTemp(Out));
+				}
+			};
+
+			auto SampleSsaTexture = [&](const FDxbcInstruction& Inst, const FString& DstTok, TMap<FString, TArray<FSsaLane>>& State, const FSsaLane* Pred)
+			{
+				if (Inst.Args.Num() < 4) return;
+				FSsaLane UvL[4];
+				ReadOp(State, Inst.Args[1], false, UvL);
+				FString TexBase, TexSwiz;
+				SplitRegSwizzle(Inst.Args[2].TrimStartAndEnd(), TexBase, TexSwiz);
+				const FString TexP4 = PadSwiz4(TexSwiz);
+
+				UTexture2D* ResolvedTex = nullptr;
+				FString ResolvedTexName;
+				FString ResolvedParamName;
+				bool bIsEngineTex = false;
+				if (PsTextureSlots.Num() > 0)
+				{
+					if (const FString* ExactName = PsTextureSlots.Find(TexBase))
+					{
+						ResolvedTexName = *ExactName;
+						if (UTexture2D** Found = TextureByName.Find(*ExactName)) ResolvedTex = *Found;
+						else
+						{
+							const FString San = FUExplorerAssetImporter::SanitizeAssetName(*ExactName);
+							for (const auto& P : TextureByName)
+							{
+								if (P.Key.Equals(*ExactName, ESearchCase::IgnoreCase) ||
+								    FUExplorerAssetImporter::SanitizeAssetName(P.Key).Equals(San, ESearchCase::IgnoreCase))
+								{ ResolvedTex = P.Value; break; }
+							}
+						}
+						if (const FString* PN = PsTextureParamNames.Find(TexBase); PN && !PN->IsEmpty())
+							ResolvedParamName = *PN;
+					}
+					else bIsEngineTex = true;
+				}
+				else if (OrderedTextures.Num() > 0)
+				{
+					const int32 RawIdx = TexBase.StartsWith(TEXT("t")) ? FCString::Atoi(*TexBase.Mid(1)) : 0;
+					const auto& TP = OrderedTextures[FMath::Max(0, RawIdx - FirstMaterialTexSlot) % OrderedTextures.Num()];
+					ResolvedTexName = TP.Key;
+					ResolvedTex = TP.Value;
+				}
+				else bIsEngineTex = true;
+
+				const bool bNeeds3D = Inst.bIsTex3D || Inst.bIsTexCube;
+				FExprPin UvPin = bNeeds3D
+					? CombinePins(CombinePins(EnsurePin(UvL[0]), EnsurePin(UvL[1])), EnsurePin(UvL[2]))
+					: CombinePins(EnsurePin(UvL[0]), EnsurePin(UvL[1]));
+				const int32 D = FMath::Max(1, UvPin.Depth - 1);
+
+				UMaterialExpression* TexExpr = nullptr;
+				UMaterialExpressionTextureSample* AsSample = nullptr;
+				if (bIsEngineTex)
+				{
+					if (!Inst.bIsTex3D && !Inst.bIsTexCube && PsLooseTextureRegs.Contains(TexBase))
+					{
+						if (Material && Material->MaterialDomain == MD_PostProcess)
+						{
+							UMaterialExpressionSceneTexture* St = Spawn<UMaterialExpressionSceneTexture>(D);
+							St->SceneTextureId = PPI_PostProcessInput0;
+							St->bFiltered = true;
+							ConnectSmart(UvPin.Expr, UvPin.OutputPin, St, TEXT("Coordinates"));
+							TexExpr = St;
+						}
+						else
+						{
+							UMaterialExpressionSceneColor* Sc = Spawn<UMaterialExpressionSceneColor>(D);
+							Sc->InputMode = EMaterialSceneAttributeInputMode::Coordinates;
+							ConnectSmart(UvPin.Expr, UvPin.OutputPin, Sc, TEXT(""));
+							TexExpr = Sc;
+						}
+					}
+					else if (Inst.bIsTex3D || Inst.bIsTexCube)
+					{
+						// Neutral engine volume/cube sample (e.g. TranslucencyLightingVolume / volumetric fog = 0 inscatter, 1 transmittance)
+						FSsaLane Id4[4] = { MakeConstF(0.0f), MakeConstF(0.0f), MakeConstF(0.0f), MakeConstF(1.0f) };
+						FSsaLane Out[4];
+						for (int32 k = 0; k < 4; ++k) Out[k] = Id4[SwizIdx(TexP4[k])];
+						WriteDst(State, DstTok, Out, Inst.bSaturate, Pred);
+						return;
+					}
+					else
+					{
+						FSsaLane Bp4[4] = { MakeBpLane(), MakeBpLane(), MakeBpLane(), MakeBpLane() };
+						WriteDst(State, DstTok, Bp4, false, Pred);
+						return;
+					}
+				}
+				else if (Inst.bIsTexCube)
+				{
+					TexExpr = !ResolvedParamName.IsEmpty()
+						? SpawnByClassPath(TEXT("/Script/Engine.MaterialExpressionTextureSampleParameterCube"), D)
+						: static_cast<UMaterialExpression*>(Spawn<UMaterialExpressionTextureSample>(D));
+					if (TexExpr)
+					{
+#if !defined(UEXPLORER_HEADLESS)
+						if (!ResolvedParamName.IsEmpty())
+							if (FProperty* PP = TexExpr->GetClass()->FindPropertyByName(TEXT("ParameterName")))
+								*PP->ContainerPtrToValuePtr<FName>(TexExpr) = FName(*ResolvedParamName);
+						UTexture* AnyCube = ResolvedTex;
+						if (UTexture** FoundAny = AnyTextureByName.Find(ResolvedTexName)) AnyCube = *FoundAny;
+						if (AnyCube)
+							if (FObjectPropertyBase* TP = FindFProperty<FObjectPropertyBase>(TexExpr->GetClass(), TEXT("Texture")))
+								TP->SetObjectPropertyValue_InContainer(TexExpr, AnyCube);
+						if (UMaterialExpressionTextureBase* TB = Cast<UMaterialExpressionTextureBase>(TexExpr)) TB->AutoSetSampleType();
+#else
+						if (UMaterialExpressionTextureSample* TS = Cast<UMaterialExpressionTextureSample>(TexExpr))
+						{ TS->bIsCube = true; TS->FallbackTexName = ResolvedTexName; if (ResolvedTex) { TS->Texture = ResolvedTex; TS->AutoSetSampleType(); } }
+#endif
+						ConnectSmart(UvPin.Expr, UvPin.OutputPin, TexExpr, TEXT("UVs"));
+					}
+				}
+				else if (Inst.bIsTex3D)
+				{
+					TexExpr = !ResolvedParamName.IsEmpty()
+						? SpawnByClassPath(TEXT("/Script/Engine.MaterialExpressionTextureSampleParameterVolume"), D)
+						: static_cast<UMaterialExpression*>(Spawn<UMaterialExpressionTextureSample>(D));
+					if (TexExpr)
+					{
+						if (UMaterialExpressionTextureSample* TS = Cast<UMaterialExpressionTextureSample>(TexExpr))
+						{
+#if !defined(UEXPLORER_HEADLESS)
+							if (UMaterialExpressionTextureSampleParameterVolume* VP = Cast<UMaterialExpressionTextureSampleParameterVolume>(TexExpr))
+								if (!ResolvedParamName.IsEmpty()) VP->ParameterName = FName(*ResolvedParamName);
+							UTexture* AnyVol = ResolvedTex;
+							if (UTexture** FoundAny = AnyTextureByName.Find(ResolvedTexName)) AnyVol = *FoundAny;
+							if (AnyVol) { TS->Texture = AnyVol; TS->AutoSetSampleType(); }
+							if (const FString* Src = PsSamplerSources.Find(TexBase))
+							{
+								if (*Src == TEXT("SSM_Clamp_WorldGroupSettings")) TS->SamplerSource = SSM_Clamp_WorldGroupSettings;
+								else if (*Src == TEXT("SSM_Wrap_WorldGroupSettings")) TS->SamplerSource = SSM_Wrap_WorldGroupSettings;
+							}
+#else
+							TS->bIsVolume = true;
+							TS->FallbackTexName = ResolvedTexName;
+							if (ResolvedTex) { TS->Texture = ResolvedTex; TS->AutoSetSampleType(); }
+#endif
+						}
+						ConnectSmart(UvPin.Expr, UvPin.OutputPin, TexExpr, TEXT("UVs"));
+					}
+				}
+				else
+				{
+					if (!ResolvedParamName.IsEmpty())
+					{
+						UMaterialExpressionTextureSampleParameter2D* PN = Spawn<UMaterialExpressionTextureSampleParameter2D>(D);
+						if (PN) PN->ParameterName = FName(*ResolvedParamName);
+						AsSample = PN;
+					}
+					else AsSample = Spawn<UMaterialExpressionTextureSample>(D);
+					TexExpr = AsSample;
+					if (AsSample)
+					{
+#if !defined(UEXPLORER_HEADLESS)
+						if (const FString* Src = PsSamplerSources.Find(TexBase))
+						{
+							if (*Src == TEXT("SSM_Clamp_WorldGroupSettings")) AsSample->SamplerSource = SSM_Clamp_WorldGroupSettings;
+							else if (*Src == TEXT("SSM_Wrap_WorldGroupSettings")) AsSample->SamplerSource = SSM_Wrap_WorldGroupSettings;
+						}
+						if (AsSample->SamplerSource == SSM_FromTextureAsset && ResolvedTex && PsTextureSlots.Num() > 12)
+						{
+							if (ResolvedTex->AddressX == TA_Wrap && ResolvedTex->AddressY == TA_Wrap) AsSample->SamplerSource = SSM_Wrap_WorldGroupSettings;
+							else if (ResolvedTex->AddressX == TA_Clamp && ResolvedTex->AddressY == TA_Clamp) AsSample->SamplerSource = SSM_Clamp_WorldGroupSettings;
+						}
+#else
+						AsSample->FallbackTexName = ResolvedTexName;
+#endif
+						if (ResolvedTex) { AsSample->Texture = ResolvedTex; AsSample->AutoSetSampleType(); }
+#if !defined(UEXPLORER_HEADLESS)
+						else
+						{
+							const bool bIsRt = ResolvedTexName.Contains(TEXT("RenderTarget"), ESearchCase::IgnoreCase) || ResolvedTexName.StartsWith(TEXT("RT_"), ESearchCase::IgnoreCase);
+							const bool bIsNrm = ResolvedTexName.EndsWith(TEXT("_N"), ESearchCase::IgnoreCase) || ResolvedTexName.EndsWith(TEXT("_Normal"), ESearchCase::IgnoreCase);
+							const TCHAR* FallbackPath = bIsRt ? TEXT("/Engine/EngineResources/Black.Black") : (bIsNrm ? TEXT("/Engine/EngineMaterials/DefaultNormal.DefaultNormal") : TEXT("/Engine/EngineResources/DefaultTexture.DefaultTexture"));
+							if (UTexture2D* FallbackTex = LoadObject<UTexture2D>(nullptr, FallbackPath))
+							{ AsSample->Texture = FallbackTex; AsSample->AutoSetSampleType(); }
+						}
+#endif
+						ConnectSmart(UvPin.Expr, UvPin.OutputPin, AsSample, TEXT("UVs"));
+					}
+				}
+
+				static const TCHAR* ChPins[4] = { TEXT("R"), TEXT("G"), TEXT("B"), TEXT("A") };
+				FSsaLane Raw[4];
+				for (int32 c = 0; c < 4; ++c)
+				{
+					FExprPin ChPin = { TexExpr, ChPins[c], 1, D, false };
+					if (AsSample && c < 3) ChPin = WrapNormalMapToRaw01(AsSample, ChPin, D);
+					Raw[c] = PinToLane(ChPin);
+				}
+				FSsaLane Out[4];
+				for (int32 k = 0; k < 4; ++k) Out[k] = Raw[SwizIdx(TexP4[k])];
+				WriteDst(State, DstTok, Out, Inst.bSaturate, Pred);
+			};
+
+			// Clear RVT reader state so repeated/fallback runs never leak stale handles
+			RvtSamples.Empty();
+			RvtTexIdxToSampleIdx.Empty();
+			RvtPageTableMap.Empty();
+			RvtUvSampleMap.Empty();
+			RvtYCoCgCoRawMap.Empty();
+			RvtYCoCgCgRawMap.Empty();
+			RvtYCoCgScaleRawMap.Empty();
+			RvtYCoCgScaleDenomMap.Empty();
+			RvtYCoCgScaleMap.Empty();
+			RvtYCoCgLinearMap.Empty();
+			RvtYCoCgShiftedCoMap.Empty();
+			RvtYCoCgShiftedCgMap.Empty();
+			RvtNormalXyRawMap.Empty();
+			RvtUnpackedNormXyMap.Empty();
+			RvtNormalSignZRawMap.Empty();
+			RvtNormalSignZScaledMap.Empty();
+			RvtNormalDot2Map.Empty();
+			RvtNormalSqrtZMap.Empty();
+
+			auto TrySsaRvtBridge = [&](const FDxbcInstruction& Inst, TMap<FString, TArray<FSsaLane>>& CurState, const FSsaLane* Pred, bool bIsSample) -> bool
+			{
+				if (RvtUniformDescs.Num() == 0 && RvtSamples.Num() == 0) return false;
+				if (Inst.Args.Num() < 2) return false;
+				// Sync referenced source operand registers from SSA state into RegValues so proven RVT helpers see live pins.
+				for (int32 a = 1; a < Inst.Args.Num(); ++a)
+				{
+					FString Raw = Inst.Args[a].TrimStartAndEnd();
+					if (Raw.StartsWith(TEXT("-"))) Raw.RightChopInline(1);
+					if (Raw.StartsWith(TEXT("|")) && Raw.EndsWith(TEXT("|"))) Raw = Raw.Mid(1, Raw.Len() - 2);
+					if (Raw.StartsWith(TEXT("l(")) || Raw.StartsWith(TEXT("cb")) || Raw.StartsWith(TEXT("t")) || Raw.StartsWith(TEXT("s"))) continue;
+					FString B, Sw;
+					SplitRegSwizzle(Raw, B, Sw);
+					if (const TArray<FSsaLane>* RegVec = CurState.Find(B); RegVec && RegVec->Num() == 4)
+					{
+						bool bAllBp = true;
+						for (int32 c = 0; c < 4; ++c) bAllBp = bAllBp && (*RegVec)[c].bIsBp;
+						if (bAllBp)
+						{
+							FExprPin Bp; Bp.bIsBoilerplate = true;
+							RegValues.Add(B, Bp);
+						}
+						else
+						{
+							FExprPin P = CombinePins(CombinePins(EnsurePin((*RegVec)[0]), EnsurePin((*RegVec)[1])), CombinePins(EnsurePin((*RegVec)[2]), EnsurePin((*RegVec)[3])));
+							RegValues.Add(B, P);
+						}
+					}
+				}
+				const bool bOk = bIsSample ? TryHandleRvtPhysicalSample(Inst) : TryHandleRvtInstruction(Inst);
+				if (!bOk) return false;
+				FString DstBase, DstMask;
+				SplitRegSwizzle(Inst.Args[0], DstBase, DstMask);
+				if (DstMask.IsEmpty()) DstMask = TEXT("xyzw");
+				FExprPin OutPin;
+				if (FExprPin* Found = RegValues.Find(DstBase)) OutPin = *Found;
+				FSsaLane Vals[4];
+				for (int32 c = 0; c < 4; ++c)
+				{
+					if (OutPin.bIsBoilerplate) Vals[c] = MakeBpLane();
+					else if (!OutPin.IsValid()) Vals[c] = MakeConstF(0.0f);
+					else
+					{
+						const int32 Ch = FMath::Min(c, FMath::Max(0, OutPin.NumChannels - 1));
+						const TCHAR* Cn = (Ch == 0) ? TEXT("x") : (Ch == 1 ? TEXT("y") : (Ch == 2 ? TEXT("z") : TEXT("w")));
+						Vals[c] = PinToLane(OutPin.NumChannels > 1 ? ApplyMask(OutPin, Cn, true) : OutPin);
+					}
+				}
+				WriteDst(CurState, Inst.Args[0], Vals, Inst.bSaturate, Pred);
+				return true;
+			};
+
+			TArray<FSsaLane> DiscardConds;
+			TMap<FString, TArray<FSsaLane>> State;
+			TMap<FString, int32> SsaPrimRowOffsets;
+			int32 SsaPrimStride = 36;
+			FSsaLane VsCapturedFinalTwp[3];
+			bool bVsCapturedFinalTwp = false;
+			FSsaLane VsClipRowLane[3];
+			bool bVsClipRowValid[3] = { false, false, false };
+
+			// Forward-declare block runner via lambda self-ref
+			auto RunBlock = [&](auto& Self, int32 StartIdx, int32 EndIdx, TMap<FString, TArray<FSsaLane>>& CurState, const FSsaLane* Pred) -> void
+			{
+				for (int32 i = StartIdx; i < EndIdx; ++i)
+				{
+					const FDxbcInstruction& Inst = Insts[i];
+					const FString& Op = Inst.OpCode;
+					if (Op == TEXT("ret") || Op == TEXT("nop")) continue;
+
+					// VS WPO: track full 4-component clip-space projection (ViewCb[0..3] or pre-4.18 cb0[k..k+3])
+					// Handles mul+mad+mad+add, mul+mul+add, mad on Row3, interleaved mov, and skips partial .xyw/.w screen-pos projections.
+					if (bVertexWpoMode && (Op == TEXT("mul") || Op == TEXT("mad") || Op == TEXT("add")) && Inst.Args.Num() >= 3)
+					{
+						FString DstB, DstM;
+						SplitRegSwizzle(Inst.Args[0], DstB, DstM);
+						if (DstM.IsEmpty() || DstM.Equals(TEXT("xyzw"), ESearchCase::IgnoreCase))
+						{
+							const FString ClipCb = (VsPre418ClipSlot >= 0) ? FString(TEXT("cb0")) : ViewCbPrefix;
+							const int32 K0 = (VsPre418ClipSlot >= 0) ? VsPre418ClipSlot : 0;
+							auto MatchClipRow = [&](const FString& Row, FString& OutPosArg) -> bool
+							{
+								FString A1B, A1S, A2B, A2S;
+								SplitRegSwizzle(Inst.Args[1], A1B, A1S);
+								SplitRegSwizzle(Inst.Args[2], A2B, A2S);
+								if (A2B.Equals(Row, ESearchCase::IgnoreCase)) { OutPosArg = Inst.Args[1]; return true; }
+								if (A1B.Equals(Row, ESearchCase::IgnoreCase)) { OutPosArg = Inst.Args[2]; return true; }
+								return false;
+							};
+							auto ReadLaneArg = [&](const FString& Arg) -> FSsaLane
+							{
+								FSsaLane Tmp[4];
+								ReadOp(CurState, Arg, false, Tmp);
+								return Tmp[0];
+							};
+							if (Op == TEXT("mul") || Op == TEXT("mad"))
+							{
+								for (int32 r = 0; r < 3; ++r)
+								{
+									FString PosArg;
+									if (MatchClipRow(FString::Printf(TEXT("%s[%d]"), *ClipCb, K0 + r), PosArg))
+									{
+										VsClipRowLane[r] = ReadLaneArg(PosArg);
+										bVsClipRowValid[r] = true;
+									}
+								}
+							}
+							if ((Op == TEXT("add") || Op == TEXT("mad")) && bVsClipRowValid[0] && bVsClipRowValid[1] && bVsClipRowValid[2])
+							{
+								FString DummyArg;
+								if (MatchClipRow(FString::Printf(TEXT("%s[%d]"), *ClipCb, K0 + 3), DummyArg))
+								{
+									VsCapturedFinalTwp[0] = VsClipRowLane[0];
+									VsCapturedFinalTwp[1] = VsClipRowLane[1];
+									VsCapturedFinalTwp[2] = VsClipRowLane[2];
+									bVsCapturedFinalTwp = true;
+								}
+							}
+						}
+					}
+
+					// VS WPO: UE 5.1+ compressed GPUScene quaternion/scale decode block (0xf8800000)
+					if (bVertexWpoMode && bVsHasCompressedInstScene && Op == TEXT("if_nz") && i + 4 < EndIdx)
+					{
+						int32 Depth = 1, ElseIdx = -1, j = i + 1;
+						bool bHasF88 = false;
+						while (j < EndIdx)
+						{
+							const FString& O2 = Insts[j].OpCode;
+							if (O2 == TEXT("if_nz") || O2 == TEXT("if_z")) ++Depth;
+							else if (O2 == TEXT("else") && Depth == 1) ElseIdx = j;
+							else if (O2 == TEXT("endif")) { if (--Depth == 0) break; }
+							else { for (const FString& ArgS : Insts[j].Args) if (ArgS.Contains(TEXT("0xf8800000"))) { bHasF88 = true; break; } }
+							++j;
+						}
+						if (bHasF88 && ElseIdx > i)
+						{
+							EnsureVsBasics();
+							for (int32 c = 0; c < 3; ++c)
+								if (!VsInvScale[c].Pin.IsValid() && !VsInvScale[c].bIsConst)
+									VsInvScale[c] = EmitUnary(TEXT("Rcp"), VsScale[c]);
+							FSsaLane Z = MakeConstF(0.0f);
+							FSsaLane R4[4] = { VsScale[0], Z, Z, Z };
+							FSsaLane R5[4] = { Z, VsScale[1], Z, Z };
+							FSsaLane R6[4] = { Z, Z, VsScale[2], Z };
+							FSsaLane R3[4] = { VsObjPos[0], VsObjPos[1], VsObjPos[2], Z };
+							FSsaLane R1[4] = { Z, Z, Z, Z };
+							FSsaLane R2[4] = { VsInvScale[0], VsInvScale[1], VsInvScale[2], Z };
+							FSsaLane R0x[4] = { MakeConstF(1.0f), Z, Z, Z };
+							// Match destination regs from the else-zeroing epilogue (robust across register numbering)
+							TArray<FString> ElseZeroRegs;
+							for (int32 ek = ElseIdx + 1; ek < j; ++ek)
+							{
+								if (Insts[ek].OpCode == TEXT("mov") && Insts[ek].Args.Num() >= 2 && Insts[ek].Args[1].Contains(TEXT("l(0")))
+									ElseZeroRegs.Add(Insts[ek].Args[0]);
+							}
+							if (ElseZeroRegs.Num() >= 7)
+							{
+								WriteDst(CurState, ElseZeroRegs[0], R4, false, Pred);
+								WriteDst(CurState, ElseZeroRegs[1], R5, false, Pred);
+								WriteDst(CurState, ElseZeroRegs[2], R6, false, Pred);
+								WriteDst(CurState, ElseZeroRegs[3], R3, false, Pred);
+								WriteDst(CurState, ElseZeroRegs[4], R1, false, Pred);
+								WriteDst(CurState, ElseZeroRegs[5], R2, false, Pred);
+								WriteDst(CurState, ElseZeroRegs[6], R0x, false, Pred);
+							}
+							i = j;
+							continue;
+						}
+					}
+
+					// Recognize SVPositionToTranslatedWorld matrix sequence for ANY ViewCB base slot K (cb0[40..43], cb0[44..47], etc.)
+					// -> CameraRelative WorldPosition (or Absolute WorldPosition when immediately followed by -PreViewTranslation)!
+					if (Op == TEXT("mul") && Inst.Args.Num() == 3 && !SvPosReg.IsEmpty() && i + 3 < EndIdx)
+					{
+						FString B1, S1, B2, S2;
+						SplitRegSwizzle(Inst.Args[1], B1, S1);
+						SplitRegSwizzle(Inst.Args[2], B2, S2);
+						int32 LBr = INDEX_NONE, RBr = INDEX_NONE;
+						if (B1.Equals(SvPosReg, ESearchCase::IgnoreCase) && S1.StartsWith(TEXT("y")) &&
+						    B2.StartsWith(ViewCbPrefix + TEXT("["), ESearchCase::IgnoreCase) &&
+						    B2.FindChar(TEXT('['), LBr) && B2.FindChar(TEXT(']'), RBr) && RBr > LBr &&
+						    Insts[i + 1].OpCode == TEXT("mad") && Insts[i + 2].OpCode == TEXT("mad") && Insts[i + 3].OpCode == TEXT("add"))
+						{
+							const int32 SlotPlus1 = FCString::Atoi(*B2.Mid(LBr + 1, RBr - LBr - 1));
+							const FString Row0 = FString::Printf(TEXT("%s[%d]"), *ViewCbPrefix, SlotPlus1 - 1);
+							const FString Row2 = FString::Printf(TEXT("%s[%d]"), *ViewCbPrefix, SlotPlus1 + 1);
+							const FString Row3 = FString::Printf(TEXT("%s[%d]"), *ViewCbPrefix, SlotPlus1 + 2);
+							if (Insts[i + 1].Args.Num() >= 4 && Insts[i + 1].Args[2].StartsWith(Row0, ESearchCase::IgnoreCase) &&
+							    Insts[i + 2].Args.Num() >= 4 && Insts[i + 2].Args[2].StartsWith(Row2, ESearchCase::IgnoreCase) &&
+							    Insts[i + 3].Args.Num() >= 3 && Insts[i + 3].Args[2].StartsWith(Row3, ESearchCase::IgnoreCase))
+							{
+								FString DstB, DstM;
+								SplitRegSwizzle(Inst.Args[0], DstB, DstM);
+								FString TargetB = DstB;
+								FString TargetM = TEXT("xyzw");
+								int32 Advance = 3;
+								if (i + 4 < EndIdx && Insts[i + 4].OpCode == TEXT("div") && Insts[i + 4].Args.Num() >= 3)
+								{
+									FString DivS1B, DivS1S, DivS2B, DivS2S;
+									SplitRegSwizzle(Insts[i + 4].Args[1], DivS1B, DivS1S);
+									SplitRegSwizzle(Insts[i + 4].Args[2], DivS2B, DivS2S);
+									if (DivS1B.Equals(DstB, ESearchCase::IgnoreCase) && DivS2B.Equals(DstB, ESearchCase::IgnoreCase))
+									{
+										Advance = 4;
+										FString DivDstB, DivDstM;
+										SplitRegSwizzle(Insts[i + 4].Args[0], DivDstB, DivDstM);
+										if (!DivDstB.IsEmpty())
+										{
+											TargetB = DivDstB;
+											TargetM = DivDstM.IsEmpty() ? FString(TEXT("xyz")) : DivDstM;
+										}
+									}
+								}
+								bool bSubPreView = false;
+								if (i + Advance + 1 < EndIdx && Insts[i + Advance + 1].OpCode == TEXT("add") &&
+								    Insts[i + Advance + 1].Args.Num() == 3)
+								{
+									FString SubDstB, SubDstM;
+									SplitRegSwizzle(Insts[i + Advance + 1].Args[0], SubDstB, SubDstM);
+									const bool bIsSameDst = SubDstB.Equals(TargetB, ESearchCase::IgnoreCase) || SubDstB.Equals(DstB, ESearchCase::IgnoreCase);
+									if (bIsSameDst && (Insts[i + Advance + 1].Args[2].Contains(ViewCbPrefix + TEXT("[70]")) ||
+									    Insts[i + Advance + 1].Args[2].Contains(ViewCbPrefix + TEXT("[62]"))))
+									{
+										bSubPreView = true;
+										++Advance;
+										TargetB = SubDstB;
+									}
+								}
+								UMaterialExpressionWorldPosition* WpNode = Spawn<UMaterialExpressionWorldPosition>(8);
+								if (WpNode) WpNode->WorldPositionShaderOffset = bSubPreView ? WPT_Default : WPT_CameraRelative;
+								FExprPin WpPin = { WpNode, TEXT(""), 3, 7, false };
+								FSsaLane Wp4[4] = {
+									PinToLane(ApplyMask(WpPin, TEXT("x"), true)),
+									PinToLane(ApplyMask(WpPin, TEXT("y"), true)),
+									PinToLane(ApplyMask(WpPin, TEXT("z"), true)),
+									MakeConstF(1.0f)
+								};
+								WriteDst(CurState, DstB + TEXT(".xyzw"), Wp4, false, Pred);
+								if (!TargetB.Equals(DstB, ESearchCase::IgnoreCase))
+									WriteDst(CurState, TargetB + TEXT(".") + TargetM, Wp4, false, Pred);
+								i += Advance;
+								continue;
+							}
+						}
+					}
+
+					if (Op == TEXT("discard_nz") || Op == TEXT("discard_z"))
+					{
+						if (Inst.Args.Num() >= 1)
+						{
+							FSsaLane A[4]; ReadOp(CurState, Inst.Args[0], false, A);
+							FSsaLane C = (Op == TEXT("discard_z")) ? EmitUnary(TEXT("Not"), A[0]) : A[0];
+							if (Pred && !Pred->bIsBp) C = ReadBoolAnd(*Pred, C);
+							DiscardConds.Add(C);
+						}
+						continue;
+					}
+
+					if (Op == TEXT("if_nz") || Op == TEXT("if_z"))
+					{
+						int32 Depth = 1, ElseIdx = -1, j = i + 1;
+						while (j < EndIdx)
+						{
+							const FString& O2 = Insts[j].OpCode;
+							if (O2 == TEXT("if_nz") || O2 == TEXT("if_z")) ++Depth;
+							else if (O2 == TEXT("else") && Depth == 1) ElseIdx = j;
+							else if (O2 == TEXT("endif")) { if (--Depth == 0) break; }
+							++j;
+						}
+						FSsaLane CondA[4]; ReadOp(CurState, Inst.Args[0], false, CondA);
+						FSsaLane Cond = (Op == TEXT("if_z")) ? EmitUnary(TEXT("Not"), CondA[0]) : CondA[0];
+						if (Cond.bIsConst)
+						{
+							if (IsTruth(Cond)) Self(Self, i + 1, ElseIdx >= 0 ? ElseIdx : j, CurState, Pred);
+							else if (ElseIdx >= 0) Self(Self, ElseIdx + 1, j, CurState, Pred);
+						}
+						else
+						{
+							TMap<FString, TArray<FSsaLane>> ThenState = CurState;
+							TMap<FString, TArray<FSsaLane>> ElseState = CurState;
+							Self(Self, i + 1, ElseIdx >= 0 ? ElseIdx : j, ThenState, nullptr);
+							if (ElseIdx >= 0) Self(Self, ElseIdx + 1, j, ElseState, nullptr);
+							MergeStates(Cond, CurState, ThenState, ElseState);
+						}
+						i = j;
+						continue;
+					}
+
+					if (Op == TEXT("loop"))
+					{
+						int32 Depth = 1, j = i + 1;
+						while (j < EndIdx)
+						{
+							if (Insts[j].OpCode == TEXT("loop")) ++Depth;
+							else if (Insts[j].OpCode == TEXT("endloop")) { if (--Depth == 0) break; }
+							++j;
+						}
+						// Bounded constant loop unroll (<= 16 iterations) for FXC loop { ige/ilt; breakc_nz; ...; iadd } endloop
+						if (j - i >= 4 && (Insts[i + 1].OpCode == TEXT("ige") || Insts[i + 1].OpCode == TEXT("ilt")) &&
+						    Insts[i + 2].OpCode == TEXT("breakc_nz") && Insts[j - 1].OpCode == TEXT("iadd") &&
+						    Insts[i + 1].Args.Num() >= 3 && Insts[j - 1].Args.Num() >= 3)
+						{
+							FSsaLane CtrArr[4], LimArr[4], StepArr[4];
+							ReadOp(CurState, Insts[i + 1].Args[1], true, CtrArr);
+							ReadOp(CurState, Insts[i + 1].Args[2], true, LimArr);
+							ReadOp(CurState, Insts[j - 1].Args[2], true, StepArr);
+							const int32 Step = StepArr[0].bIsConst ? static_cast<int32>(StepArr[0].ConstU) : 0;
+							const int32 Init = CtrArr[0].bIsConst ? static_cast<int32>(CtrArr[0].ConstU) : 0;
+							const int32 Lim = LimArr[0].bIsConst ? static_cast<int32>(LimArr[0].ConstU) : -1;
+							if (CtrArr[0].bIsConst && LimArr[0].bIsConst && StepArr[0].bIsConst && Step > 0 && Lim >= Init && (Lim - Init) / Step <= 16)
+							{
+								const bool bIsIge = (Insts[i + 1].OpCode == TEXT("ige"));
+								for (int32 Cur = Init; bIsIge ? (Cur < Lim) : (Cur >= Lim); Cur += Step)
+								{
+									FSsaLane Cv = MakeConstU(static_cast<uint32>(Cur));
+									FSsaLane Cv4[4] = { Cv, Cv, Cv, Cv };
+									WriteDst(CurState, Insts[i + 1].Args[1], Cv4, false, Pred);
+									Self(Self, i + 3, j - 1, CurState, Pred);
+								}
+							}
+						}
+						i = j;
+						continue;
+					}
+
+					if (TrySsaRvtBridge(Inst, CurState, Pred, Op.StartsWith(TEXT("sample"))))
+					{
+						continue;
+					}
+
+					if (Op.StartsWith(TEXT("sample")))
+					{
+						SampleSsaTexture(Inst, Inst.Args[0], CurState, Pred);
+						continue;
+					}
+					if (Op.StartsWith(TEXT("ld_structured")) || Op.StartsWith(TEXT("ld_raw")))
+					{
+						if (Inst.Args.Num() >= 4)
+						{
+							FString LDstB, LDstM;
+							SplitRegSwizzle(Inst.Args[0], LDstB, LDstM);
+							const FString ClrM = LDstM.IsEmpty() ? FString(TEXT("xyzw")) : LDstM;
+							FString IdxB, IdxS;
+							SplitRegSwizzle(Inst.Args[1], IdxB, IdxS);
+							const FString IdxP4 = PadSwiz4(IdxS);
+							int32 RowOff = -1;
+							if (const int32* Hit = SsaPrimRowOffsets.Find(IdxB + TEXT(".") + FString::Chr(IdxP4[0]))) RowOff = *Hit;
+							else if (const int32* HitB = SsaPrimRowOffsets.Find(IdxB)) RowOff = *HitB;
+							for (int32 ci = 0; ci < ClrM.Len(); ++ci)
+								SsaPrimRowOffsets.Remove(LDstB + TEXT(".") + FString::Chr(ClrM[ci]));
+
+							int32 ByteOff = 0;
+							const FString ByteTok = Inst.Args[2].TrimStartAndEnd();
+							if (ByteTok.StartsWith(TEXT("l(")) && ByteTok.EndsWith(TEXT(")")))
+								ByteOff = FMath::Clamp(FCString::Atoi(*ByteTok.Mid(2, ByteTok.Len() - 3)) / 4, 0, 3);
+
+							FString ResB, ResS;
+							SplitRegSwizzle(Inst.Args[3], ResB, ResS);
+							const FString ResP4 = PadSwiz4(ResS);
+
+							auto MakeObjPos3 = [&](FSsaLane Out3[3])
+							{
+								if (!CachedObjectPos.IsValid())
+								{
+									UMaterialExpressionObjectPositionWS* ObjPos = Spawn<UMaterialExpressionObjectPositionWS>(8);
+									CachedObjectPos = MakeDemotedWS(ObjPos, 7);
+								}
+								Out3[0] = PinToLane(ApplyMask(CachedObjectPos, TEXT("x"), true));
+								Out3[1] = PinToLane(ApplyMask(CachedObjectPos, TEXT("y"), true));
+								Out3[2] = PinToLane(ApplyMask(CachedObjectPos, TEXT("z"), true));
+							};
+							FSsaLane Vec[4] = { MakeConstF(0.0f), MakeConstF(0.0f), MakeConstF(0.0f), MakeConstF(0.0f) };
+							if (bVertexWpoMode && !VsIdSceneReg.IsEmpty() && ResB.Equals(VsIdSceneReg, ESearchCase::IgnoreCase))
+							{
+								Vec[0] = MakeConstU(0u);
+							}
+							else if (bVertexWpoMode && !VsInstSceneReg.IsEmpty() && ResB.Equals(VsInstSceneReg, ESearchCase::IgnoreCase) && !bVsHasCompressedInstScene)
+							{
+								EnsureVsBasics();
+								FSsaLane IdxA[4]; ReadOp(CurState, Inst.Args[1], true, IdxA);
+								const int32 Row = IdxA[0].bIsConst ? static_cast<int32>(IdxA[0].ConstU) : 0;
+								if (Row == 0) { Vec[0] = MakeConstU(0u); }
+								else if (Row == 1 || Row == 4) { Vec[0] = VsScale[0]; Vec[3] = VsObjPos[0]; }
+								else if (Row == 2 || Row == 5) { Vec[1] = VsScale[1]; Vec[3] = VsObjPos[1]; }
+								else if (Row == 3 || Row == 6) { Vec[2] = VsScale[2]; Vec[3] = VsObjPos[2]; }
+							}
+							else if (RowOff >= 0)
+							{
+								if (SsaPrimStride == 41 || SsaPrimStride == 44)
+								{
+									if (RowOff >= 2 && RowOff <= 4)
+									{
+										const int32 Ax = RowOff - 2;
+										if (bVertexWpoMode) { EnsureVsBasics(); Vec[Ax] = VsScale[Ax]; Vec[3] = VsObjPos[Ax]; }
+										else { MakeObjPos3(Vec); Vec[3] = Vec[Ax]; Vec[0] = MakeConstF(0.0f); Vec[1] = MakeConstF(0.0f); Vec[2] = MakeConstF(0.0f); Vec[Ax] = MakeConstF(1.0f); }
+									}
+									else if (RowOff >= 5 && RowOff <= 7)
+									{
+										const int32 Ax = RowOff - 5;
+										if (bVertexWpoMode)
+										{
+											EnsureVsBasics();
+											if (!VsInvScale[Ax].Pin.IsValid() && !VsInvScale[Ax].bIsConst) VsInvScale[Ax] = EmitUnary(TEXT("Rcp"), VsScale[Ax]);
+											Vec[Ax] = VsInvScale[Ax];
+											Vec[3] = EmitBin(TEXT("Mul"), EmitUnary(TEXT("Neg"), VsObjPos[Ax]), VsInvScale[Ax]);
+										}
+										else { Vec[Ax] = MakeConstF(1.0f); }
+									}
+									else if (RowOff == 17)
+									{
+										if (bVertexWpoMode)
+										{
+											EnsureVsBasics();
+											for (int32 c = 0; c < 3; ++c)
+											{
+												if (!VsInvScale[c].Pin.IsValid() && !VsInvScale[c].bIsConst) VsInvScale[c] = EmitUnary(TEXT("Rcp"), VsScale[c]);
+												Vec[c] = VsInvScale[c];
+											}
+											Vec[3] = MakeConstF(100.0f);
+										}
+										else { Vec[0] = MakeConstF(1.0f); Vec[1] = MakeConstF(1.0f); Vec[2] = MakeConstF(1.0f); Vec[3] = MakeConstF(100.0f); }
+									}
+									else if (RowOff == 18) { Vec[3] = MakeConstF(100.0f); }
+									else if (RowOff == 19 || RowOff == 21) { MakeObjPos3(Vec); Vec[3] = MakeConstF(0.0f); }
+									else if (RowOff == 22) { Vec[1] = MakeConstF(1.0f); }
+									else if (RowOff == 23)
+									{
+										if (bVertexWpoMode) { EnsureVsBasics(); Vec[0] = VsScale[0]; Vec[1] = VsScale[1]; Vec[2] = VsScale[2]; Vec[3] = MakeConstF(1.0f); }
+										else { Vec[0] = MakeConstF(1.0f); Vec[1] = MakeConstF(1.0f); Vec[2] = MakeConstF(1.0f); Vec[3] = MakeConstF(1.0f); }
+									}
+									else if (RowOff == 24 || RowOff == 26) { Vec[0] = MakeConstF(-100.0f); Vec[1] = MakeConstF(-100.0f); Vec[2] = MakeConstF(-100.0f); }
+									else if (RowOff == 25 || RowOff == 27) { Vec[0] = MakeConstF(100.0f); Vec[1] = MakeConstF(100.0f); Vec[2] = MakeConstF(100.0f); }
+								}
+								else if (SsaPrimStride == 37)
+								{
+									if (RowOff == 18) { Vec[3] = MakeConstF(100.0f); }
+									else if (RowOff == 19) { MakeObjPos3(Vec); Vec[3] = MakeConstF(0.0f); }
+									else if (RowOff == 25) { Vec[0] = MakeConstF(-100.0f); Vec[1] = MakeConstF(-100.0f); Vec[2] = MakeConstF(-100.0f); }
+									else if (RowOff == 26) { Vec[0] = MakeConstF(100.0f); Vec[1] = MakeConstF(100.0f); Vec[2] = MakeConstF(100.0f); }
+								}
+								else
+								{
+									if (RowOff >= 0 && RowOff <= 2)
+									{
+										if (bVertexWpoMode) { EnsureVsBasics(); Vec[RowOff] = VsScale[RowOff]; }
+										else { Vec[RowOff] = MakeConstF(1.0f); }
+									}
+									else if (RowOff == 3 || RowOff == 18) { MakeObjPos3(Vec); Vec[3] = MakeConstF(1.0f); }
+									else if (RowOff == 4)
+									{
+										if (bVertexWpoMode)
+										{
+											EnsureVsBasics();
+											for (int32 c = 0; c < 3; ++c)
+											{
+												if (!VsInvScale[c].Pin.IsValid() && !VsInvScale[c].bIsConst) VsInvScale[c] = EmitUnary(TEXT("Rcp"), VsScale[c]);
+												Vec[c] = VsInvScale[c];
+											}
+											Vec[3] = MakeConstF(1.0f);
+										}
+										else { Vec[0] = MakeConstF(1.0f); Vec[1] = MakeConstF(1.0f); Vec[2] = MakeConstF(1.0f); Vec[3] = MakeConstF(1.0f); }
+									}
+									else if (RowOff == 5)
+									{
+										MakeObjPos3(Vec);
+										UMaterialExpressionObjectRadius* ObjRad = Spawn<UMaterialExpressionObjectRadius>(7);
+										Vec[3] = PinToLane({ ObjRad, TEXT(""), 1, 7, false });
+									}
+									else if (RowOff >= 6 && RowOff <= 8)
+									{
+										const int32 Ax = RowOff - 6;
+										if (bVertexWpoMode)
+										{
+											EnsureVsBasics();
+											if (!VsInvScale[Ax].Pin.IsValid() && !VsInvScale[Ax].bIsConst) VsInvScale[Ax] = EmitUnary(TEXT("Rcp"), VsScale[Ax]);
+											Vec[Ax] = VsInvScale[Ax];
+										}
+										else { Vec[Ax] = MakeConstF(1.0f); }
+									}
+									else if (RowOff == 9)
+									{
+										if (bVertexWpoMode)
+										{
+											EnsureVsBasics();
+											for (int32 c = 0; c < 3; ++c)
+											{
+												if (!VsInvScale[c].Pin.IsValid() && !VsInvScale[c].bIsConst) VsInvScale[c] = EmitUnary(TEXT("Rcp"), VsScale[c]);
+												Vec[c] = EmitBin(TEXT("Mul"), EmitUnary(TEXT("Neg"), VsObjPos[c]), VsInvScale[c]);
+											}
+											Vec[3] = MakeConstF(1.0f);
+										}
+										else { Vec[3] = MakeConstF(1.0f); }
+									}
+									else if (RowOff == 20 || RowOff == 21) { Vec[1] = MakeConstF(1.0f); }
+									else if (RowOff == 23 || RowOff == 25) { Vec[0] = MakeConstF(-100.0f); Vec[1] = MakeConstF(-100.0f); Vec[2] = MakeConstF(-100.0f); }
+									else if (RowOff == 24 || RowOff == 26) { Vec[0] = MakeConstF(100.0f); Vec[1] = MakeConstF(100.0f); Vec[2] = MakeConstF(100.0f); }
+								}
+							}
+							FSsaLane Rot[4];
+							for (int32 k = 0; k < 4; ++k) Rot[k] = Vec[(k + ByteOff) & 3];
+							FSsaLane Out[4];
+							for (int32 k = 0; k < 4; ++k) Out[k] = Rot[SwizIdx(ResP4[k])];
+							WriteDst(CurState, Inst.Args[0], Out, false, Pred);
+						}
+						else if (Inst.Args.Num() >= 1)
+						{
+							FSsaLane Z = MakeConstU(0u, true);
+							FSsaLane Z4[4] = { Z, Z, Z, Z };
+							WriteDst(CurState, Inst.Args[0], Z4, false, Pred);
+						}
+						continue;
+					}
+					if (Op.StartsWith(TEXT("ld")))
+					{
+						if (bVertexWpoMode && Op == TEXT("ld_indexable") && Inst.Args.Num() >= 3)
+						{
+							EnsureVsBasics();
+							FString TB, TS;
+							SplitRegSwizzle(Inst.Args[2], TB, TS);
+							const FString TP4 = PadSwiz4(TS);
+							const int32 Tn = (TB.StartsWith(TEXT("t")) && TB.Mid(1).IsNumeric()) ? FCString::Atoi(*TB.Mid(1)) : 1;
+							const int32* KindP = VsLdKindByInst.Find(i);
+							const int32 Kind = KindP ? *KindP : 0;
+							const bool bIsCol = (Kind == 3) || (VsColBufSlot >= 0 && Tn == VsColBufSlot) || (VsColBufSlot < 0 && Kind == 0 && Tn > VsTbBufSlot);
+							FSsaLane Raw4[4] = { MakeConstF(0.0f), MakeConstF(0.0f), MakeConstF(0.0f), MakeConstF(0.0f) };
+							if (Kind == 1) { Raw4[0] = MakeConstF(1.0f); }
+							else if (Kind == 2) { Raw4[2] = MakeConstF(1.0f); Raw4[3] = MakeConstF(1.0f); }
+							else if (bIsCol)
+							{
+								if (!CachedVertexColor) CachedVertexColor = Spawn<UMaterialExpressionVertexColor>(8);
+								FExprPin Vc = { CachedVertexColor, TEXT(""), 4, 8, false };
+								Raw4[0] = PinToLane(ApplyMask(Vc, TEXT("z"), true));
+								Raw4[1] = PinToLane(ApplyMask(Vc, TEXT("y"), true));
+								Raw4[2] = PinToLane(ApplyMask(Vc, TEXT("x"), true));
+								Raw4[3] = PinToLane(ApplyMask(Vc, TEXT("w"), true));
+							}
+							else if (Kind == 4 || Kind == 5)
+							{
+								UMaterialExpressionTextureCoordinate* Tc = Spawn<UMaterialExpressionTextureCoordinate>(8);
+								if (Tc) Tc->CoordinateIndex = (Kind == 5) ? 1 : 0;
+								FSsaLane U = PinToLane(ApplyMask({ Tc, TEXT(""), 2, 8, false }, TEXT("x"), true));
+								FSsaLane V = PinToLane(ApplyMask({ Tc, TEXT(""), 2, 8, false }, TEXT("y"), true));
+								Raw4[0] = U; Raw4[1] = V; Raw4[2] = U; Raw4[3] = V;
+							}
+							else if (Tn == VsTbBufSlot)
+							{
+								if (TS.Equals(TEXT("wxyz"), ESearchCase::IgnoreCase)) { Raw4[0] = MakeConstF(1.0f); }
+								else { Raw4[2] = MakeConstF(1.0f); Raw4[3] = MakeConstF(1.0f); }
+							}
+							FSsaLane Out4[4];
+							for (int32 k = 0; k < 4; ++k) Out4[k] = Raw4[SwizIdx(TP4[k])];
+							WriteDst(CurState, Inst.Args[0], Out4, false, Pred);
+							continue;
+						}
+						// Engine LUT texel loads (e.g. SubsurfaceProfile SSProfilesTexture t1 -> neutral 0.5 so 0.5*2-1=0 leaves Roughness unmodified)
+						if (Inst.Args.Num() >= 3)
+						{
+							FString TB, TS;
+							SplitRegSwizzle(Inst.Args[2], TB, TS);
+							if (!PsTextureSlots.Contains(TB))
+							{
+								FSsaLane Half = MakeConstF(0.5f);
+								FSsaLane H4[4] = { Half, Half, Half, Half };
+								WriteDst(CurState, Inst.Args[0], H4, false, Pred);
+								continue;
+							}
+						}
+						continue;
+					}
+
+					if (Inst.Args.Num() < 2) continue;
+					const FString& Dst = Inst.Args[0];
+					FSsaLane A[4], B[4], C[4], R[4];
+
+					if (Op == TEXT("mov"))
+					{
+						ReadOp(CurState, Inst.Args[1], false, R);
+						WriteDst(CurState, Dst, R, Inst.bSaturate, Pred);
+					}
+					else if (Op == TEXT("swapc") && Inst.Args.Num() >= 5)
+					{
+						ReadOp(CurState, Inst.Args[2], false, A);
+						ReadOp(CurState, Inst.Args[3], false, B);
+						ReadOp(CurState, Inst.Args[4], false, C);
+						FSsaLane R0[4], R1[4];
+						for (int32 k = 0; k < 4; ++k) { R0[k] = EmitSelect(A[k], C[k], B[k]); R1[k] = EmitSelect(A[k], B[k], C[k]); }
+						WriteDst(CurState, Inst.Args[0], R0, false, Pred);
+						WriteDst(CurState, Inst.Args[1], R1, false, Pred);
+					}
+					else if (Op == TEXT("movc") && Inst.Args.Num() >= 4)
+					{
+						ReadOp(CurState, Inst.Args[1], false, A);
+						ReadOp(CurState, Inst.Args[2], false, B);
+						ReadOp(CurState, Inst.Args[3], false, C);
+						for (int32 k = 0; k < 4; ++k) R[k] = EmitSelect(A[k], B[k], C[k]);
+						WriteDst(CurState, Dst, R, Inst.bSaturate, Pred);
+					}
+					else if ((Op == TEXT("add") || Op == TEXT("mul") || Op == TEXT("div") || Op == TEXT("min") || Op == TEXT("max")) && Inst.Args.Num() >= 3)
+					{
+						ReadOp(CurState, Inst.Args[1], false, A);
+						ReadOp(CurState, Inst.Args[2], false, B);
+						const FString Bn = (Op == TEXT("add")) ? TEXT("Add") : (Op == TEXT("mul")) ? TEXT("Mul") : (Op == TEXT("div")) ? TEXT("Div") : (Op == TEXT("min")) ? TEXT("Min") : TEXT("Max");
+						for (int32 k = 0; k < 4; ++k) R[k] = EmitBin(Bn, A[k], B[k]);
+						WriteDst(CurState, Dst, R, Inst.bSaturate, Pred);
+					}
+					else if (Op == TEXT("mad") && Inst.Args.Num() >= 4)
+					{
+						ReadOp(CurState, Inst.Args[1], false, A);
+						ReadOp(CurState, Inst.Args[2], false, B);
+						ReadOp(CurState, Inst.Args[3], false, C);
+						for (int32 k = 0; k < 4; ++k) R[k] = EmitBin(TEXT("Add"), EmitBin(TEXT("Mul"), A[k], B[k]), C[k]);
+						WriteDst(CurState, Dst, R, Inst.bSaturate, Pred);
+					}
+					else if ((Op == TEXT("dp2") || Op == TEXT("dp3") || Op == TEXT("dp4")) && Inst.Args.Num() >= 3)
+					{
+						const int32 N = FCString::Atoi(*Op.Mid(2));
+						ReadOp(CurState, Inst.Args[1], false, A);
+						ReadOp(CurState, Inst.Args[2], false, B);
+						FSsaLane Acc = EmitBin(TEXT("Mul"), A[0], B[0]);
+						for (int32 k = 1; k < N; ++k) Acc = EmitBin(TEXT("Add"), Acc, EmitBin(TEXT("Mul"), A[k], B[k]));
+						for (int32 k = 0; k < 4; ++k) R[k] = Acc;
+						WriteDst(CurState, Dst, R, Inst.bSaturate, Pred);
+					}
+					else if (Op == TEXT("sqrt") || Op == TEXT("rsq") || Op == TEXT("rcp") || Op == TEXT("log") || Op == TEXT("exp") ||
+					         Op == TEXT("frc") || Op == TEXT("round_ni") || Op == TEXT("round_pi") || Op == TEXT("round_ne") || Op == TEXT("round_z") ||
+					         Op.StartsWith(TEXT("deriv_rtx")) || Op.StartsWith(TEXT("deriv_rty")))
+					{
+						ReadOp(CurState, Inst.Args[1], false, A);
+						const FString Un = (Op == TEXT("sqrt")) ? TEXT("Sqrt") : (Op == TEXT("rsq")) ? TEXT("Rsq") : (Op == TEXT("rcp")) ? TEXT("Rcp") :
+						                   (Op == TEXT("log")) ? TEXT("Log2") : (Op == TEXT("exp")) ? TEXT("Exp2") : (Op == TEXT("frc")) ? TEXT("Frac") :
+						                   (Op == TEXT("round_ni")) ? TEXT("Floor") : (Op == TEXT("round_pi")) ? TEXT("Ceil") :
+						                   (Op == TEXT("round_ne")) ? TEXT("Round") : (Op == TEXT("round_z")) ? TEXT("Truncate") :
+						                   Op.StartsWith(TEXT("deriv_rtx")) ? TEXT("DDX") : TEXT("DDY");
+						for (int32 k = 0; k < 4; ++k) R[k] = EmitUnary(Un, A[k]);
+						WriteDst(CurState, Dst, R, Inst.bSaturate, Pred);
+					}
+					else if (Op == TEXT("sincos") && Inst.Args.Num() >= 3)
+					{
+						ReadOp(CurState, Inst.Args[2], false, A);
+						if (!Inst.Args[0].Equals(TEXT("null"), ESearchCase::IgnoreCase))
+						{
+							for (int32 k = 0; k < 4; ++k) R[k] = EmitUnary(TEXT("Sin"), A[k]);
+							WriteDst(CurState, Inst.Args[0], R, Inst.bSaturate, Pred);
+						}
+						if (!Inst.Args[1].Equals(TEXT("null"), ESearchCase::IgnoreCase))
+						{
+							for (int32 k = 0; k < 4; ++k) R[k] = EmitUnary(TEXT("Cos"), A[k]);
+							WriteDst(CurState, Inst.Args[1], R, Inst.bSaturate, Pred);
+						}
+					}
+					else if ((Op == TEXT("lt") || Op == TEXT("ge") || Op == TEXT("eq") || Op == TEXT("ne") ||
+					          Op == TEXT("ilt") || Op == TEXT("ige") || Op == TEXT("ieq") || Op == TEXT("ine") ||
+					          Op == TEXT("ult") || Op == TEXT("uge")) && Inst.Args.Num() >= 3)
+					{
+						const bool bInt = Op.StartsWith(TEXT("i")) || Op.StartsWith(TEXT("u"));
+						const bool bUnsigned = Op.StartsWith(TEXT("u"));
+						const FString Core = bInt ? Op.Mid(1) : Op;
+						const ESsaCmpOp CmpOp = (Core == TEXT("lt")) ? ESsaCmpOp::Lt : (Core == TEXT("ge")) ? ESsaCmpOp::Ge : (Core == TEXT("eq")) ? ESsaCmpOp::Eq : ESsaCmpOp::Ne;
+						ReadOp(CurState, Inst.Args[1], bInt, A);
+						ReadOp(CurState, Inst.Args[2], bInt, B);
+						for (int32 k = 0; k < 4; ++k) R[k] = EmitCmp(CmpOp, A[k], B[k], bInt, bUnsigned);
+						WriteDst(CurState, Dst, R, false, Pred);
+					}
+					else if ((Op == TEXT("and") || Op == TEXT("or") || Op == TEXT("xor")) && Inst.Args.Num() >= 3)
+					{
+						ReadOp(CurState, Inst.Args[1], true, A);
+						ReadOp(CurState, Inst.Args[2], true, B);
+						for (int32 k = 0; k < 4; ++k)
+							R[k] = (Op == TEXT("and")) ? ReadBoolAnd(A[k], B[k]) : (Op == TEXT("or") ? ReadBoolOr(A[k], B[k]) : ReadBoolXor(A[k], B[k]));
+						WriteDst(CurState, Dst, R, false, Pred);
+					}
+					else if (Op == TEXT("not"))
+					{
+						ReadOp(CurState, Inst.Args[1], false, A);
+						for (int32 k = 0; k < 4; ++k) R[k] = EmitUnary(TEXT("Not"), A[k]);
+						WriteDst(CurState, Dst, R, false, Pred);
+					}
+					else if (Op == TEXT("ftou") || Op == TEXT("ftoi"))
+					{
+						ReadOp(CurState, Inst.Args[1], false, A);
+						for (int32 k = 0; k < 4; ++k)
+						{
+							if (A[k].bIsConst)
+								R[k] = MakeConstU(Op == TEXT("ftou") ? static_cast<uint32>(FMath::Max(0.0f, A[k].ConstF)) : static_cast<uint32>(static_cast<int32>(A[k].ConstF)));
+							else
+							{
+								R[k] = EmitUnary(TEXT("Truncate"), A[k]);
+								R[k].bIsUint = true;
+							}
+						}
+						WriteDst(CurState, Dst, R, false, Pred);
+					}
+					else if (Op == TEXT("utof") || Op == TEXT("itof"))
+					{
+						auto ReadIntArg = [&](const FString& RawArg, FSsaLane Out[4])
+						{
+							FString Tok = RawArg.TrimStartAndEnd();
+							bool bNeg = false;
+							if (Tok.StartsWith(TEXT("-"))) { bNeg = true; Tok.RightChopInline(1); }
+							ReadOp(CurState, Tok, true, Out);
+							for (int32 k = 0; k < 4; ++k)
+							{
+								if (Out[k].bIsConst)
+								{
+									if (bNeg) Out[k] = MakeConstU(static_cast<uint32>(-static_cast<int32>(Out[k].ConstU)));
+								}
+								else if (Out[k].bIsBool)
+								{
+									// In DXBC integer ops, runtime bool is 0xFFFFFFFF (-1), whereas our If node emits +1.0f.
+									if (!bNeg) { Out[k] = EmitUnary(TEXT("Neg"), Out[k]); Out[k].bIsBool = false; Out[k].bIsUint = true; }
+									else { Out[k].bIsBool = false; Out[k].bIsUint = true; }
+								}
+								else if (bNeg)
+								{
+									Out[k] = EmitUnary(TEXT("Neg"), Out[k]);
+									Out[k].bIsUint = true;
+								}
+							}
+						};
+						if (Op == TEXT("itof")) ReadIntArg(Inst.Args[1], A);
+						else ReadOp(CurState, Inst.Args[1], true, A);
+						for (int32 k = 0; k < 4; ++k)
+						{
+							if (A[k].bIsConst)
+								R[k] = MakeConstF(Op == TEXT("utof") ? static_cast<float>(A[k].ConstU) : static_cast<float>(static_cast<int32>(A[k].ConstU)));
+							else
+							{
+								R[k] = A[k];
+								R[k].bIsUint = false;
+							}
+						}
+						WriteDst(CurState, Dst, R, Inst.bSaturate, Pred);
+					}
+					else if (Op == TEXT("iadd") && Inst.Args.Num() >= 3)
+					{
+						auto ReadIntArg = [&](const FString& RawArg, FSsaLane Out[4])
+						{
+							FString Tok = RawArg.TrimStartAndEnd();
+							bool bNeg = false;
+							if (Tok.StartsWith(TEXT("-"))) { bNeg = true; Tok.RightChopInline(1); }
+							ReadOp(CurState, Tok, true, Out);
+							for (int32 k = 0; k < 4; ++k)
+							{
+								if (Out[k].bIsConst)
+								{
+									if (bNeg) Out[k] = MakeConstU(static_cast<uint32>(-static_cast<int32>(Out[k].ConstU)));
+								}
+								else if (Out[k].bIsBool)
+								{
+									if (!bNeg) { Out[k] = EmitUnary(TEXT("Neg"), Out[k]); Out[k].bIsBool = false; Out[k].bIsUint = true; }
+									else { Out[k].bIsBool = false; Out[k].bIsUint = true; }
+								}
+								else if (bNeg)
+								{
+									Out[k] = EmitUnary(TEXT("Neg"), Out[k]);
+									Out[k].bIsUint = true;
+								}
+							}
+						};
+						ReadIntArg(Inst.Args[1], A);
+						ReadIntArg(Inst.Args[2], B);
+						for (int32 k = 0; k < 4; ++k)
+						{
+							if (A[k].bIsConst && B[k].bIsConst) R[k] = MakeConstU(A[k].ConstU + B[k].ConstU);
+							else { R[k] = EmitBin(TEXT("Add"), A[k], B[k]); R[k].bIsUint = true; }
+						}
+						WriteDst(CurState, Dst, R, false, Pred);
+					}
+					else if (Op == TEXT("ineg"))
+					{
+						auto ReadIntArg = [&](const FString& RawArg, FSsaLane Out[4])
+						{
+							FString Tok = RawArg.TrimStartAndEnd();
+							bool bNeg = false;
+							if (Tok.StartsWith(TEXT("-"))) { bNeg = true; Tok.RightChopInline(1); }
+							ReadOp(CurState, Tok, true, Out);
+							for (int32 k = 0; k < 4; ++k)
+							{
+								if (Out[k].bIsConst)
+								{
+									if (bNeg) Out[k] = MakeConstU(static_cast<uint32>(-static_cast<int32>(Out[k].ConstU)));
+								}
+								else if (Out[k].bIsBool)
+								{
+									if (!bNeg) { Out[k] = EmitUnary(TEXT("Neg"), Out[k]); Out[k].bIsBool = false; Out[k].bIsUint = true; }
+									else { Out[k].bIsBool = false; Out[k].bIsUint = true; }
+								}
+								else if (bNeg)
+								{
+									Out[k] = EmitUnary(TEXT("Neg"), Out[k]);
+									Out[k].bIsUint = true;
+								}
+							}
+						};
+						ReadIntArg(Inst.Args[1], A);
+						for (int32 k = 0; k < 4; ++k)
+						{
+							if (A[k].bIsConst) R[k] = MakeConstU(static_cast<uint32>(-static_cast<int32>(A[k].ConstU)));
+							else { R[k] = EmitUnary(TEXT("Neg"), A[k]); R[k].bIsUint = true; }
+						}
+						WriteDst(CurState, Dst, R, false, Pred);
+					}
+					else if (Op == TEXT("imul") && Inst.Args.Num() >= 4)
+					{
+						ReadOp(CurState, Inst.Args[2], true, A);
+						ReadOp(CurState, Inst.Args[3], true, B);
+						// Track GPUScene PrimitiveID * Stride -> RowOffset 0 (e.g. imul null, r0.z, v1.x, l(35))
+						if (!Inst.Args[1].Equals(TEXT("null"), ESearchCase::IgnoreCase))
+						{
+							FString DstB, DstM;
+							SplitRegSwizzle(Inst.Args[1], DstB, DstM);
+							if (DstM.IsEmpty()) DstM = TEXT("xyzw");
+							for (int32 m = 0; m < DstM.Len(); ++m)
+							{
+								const int32 Ci = SwizIdx(DstM[m]);
+								const uint32 StrU = B[Ci].bIsConst ? B[Ci].ConstU : (A[Ci].bIsConst ? A[Ci].ConstU : 0u);
+								if (StrU == 27u || StrU == 35u || StrU == 36u || StrU == 37u || StrU == 41u || StrU == 44u)
+								{
+									SsaPrimStride = static_cast<int32>(StrU);
+									SsaPrimRowOffsets.Add(DstB + TEXT(".") + FString::Chr(DstM[m]), 0);
+								}
+							}
+						}
+						FSsaLane Hi[4], Lo[4];
+						for (int32 k = 0; k < 4; ++k)
+						{
+							if (A[k].bIsConst && B[k].bIsConst)
+							{
+								const int64 Prod = static_cast<int64>(static_cast<int32>(A[k].ConstU)) * static_cast<int64>(static_cast<int32>(B[k].ConstU));
+								Lo[k] = MakeConstU(static_cast<uint32>(Prod & 0xFFFFFFFFll));
+								Hi[k] = MakeConstU(static_cast<uint32>((Prod >> 32) & 0xFFFFFFFFll));
+							}
+							else { Lo[k] = EmitBin(TEXT("Mul"), A[k], B[k]); Lo[k].bIsUint = true; Hi[k] = MakeConstU(0u); }
+						}
+						WriteDst(CurState, Inst.Args[0], Hi, false, Pred);
+						WriteDst(CurState, Inst.Args[1], Lo, false, Pred);
+					}
+					else if (Op == TEXT("imad") && Inst.Args.Num() >= 4)
+					{
+						ReadOp(CurState, Inst.Args[1], true, A);
+						ReadOp(CurState, Inst.Args[2], true, B);
+						ReadOp(CurState, Inst.Args[3], true, C);
+						// Track GPUScene PrimitiveID * Stride + RowOffset per-lane (e.g. imad r4.zw, v3.xxxx, l(0,0,36,36), l(0,0,20,26))!
+						{
+							FString Src1B, Src1S;
+							SplitRegSwizzle(Inst.Args[1], Src1B, Src1S);
+							const bool bIsPrimId = bVertexWpoMode || PrimIdRegs.Contains(Src1B);
+							if (bIsPrimId)
+							{
+								FString DstB, DstM;
+								SplitRegSwizzle(Dst, DstB, DstM);
+								if (DstM.IsEmpty()) DstM = TEXT("xyzw");
+								for (int32 m = 0; m < DstM.Len(); ++m)
+								{
+									const int32 Ci = SwizIdx(DstM[m]);
+									if (B[Ci].bIsConst && C[Ci].bIsConst &&
+									    (B[Ci].ConstU == 27u || B[Ci].ConstU == 35u || B[Ci].ConstU == 36u || B[Ci].ConstU == 37u || B[Ci].ConstU == 41u || B[Ci].ConstU == 44u))
+									{
+										SsaPrimStride = static_cast<int32>(B[Ci].ConstU);
+										SsaPrimRowOffsets.Add(DstB + TEXT(".") + FString::Chr(DstM[m]), static_cast<int32>(C[Ci].ConstU) % SsaPrimStride);
+									}
+								}
+							}
+						}
+						for (int32 k = 0; k < 4; ++k)
+						{
+							if (A[k].bIsConst && B[k].bIsConst && C[k].bIsConst) R[k] = MakeConstU(A[k].ConstU * B[k].ConstU + C[k].ConstU);
+							else { R[k] = EmitBin(TEXT("Add"), EmitBin(TEXT("Mul"), A[k], B[k]), C[k]); R[k].bIsUint = true; }
+						}
+						WriteDst(CurState, Dst, R, false, Pred);
+					}
+					else if ((Op == TEXT("ishl") || Op == TEXT("ushr")) && Inst.Args.Num() >= 3)
+					{
+						ReadOp(CurState, Inst.Args[1], true, A);
+						ReadOp(CurState, Inst.Args[2], true, B);
+						for (int32 k = 0; k < 4; ++k)
+						{
+							const uint32 Sh = B[k].bIsConst ? (B[k].ConstU & 31u) : 0u;
+							if (A[k].bIsConst && B[k].bIsConst) R[k] = MakeConstU(Op == TEXT("ishl") ? (A[k].ConstU << Sh) : (A[k].ConstU >> Sh));
+							else if (B[k].bIsConst && Sh <= 23u)
+							{
+								const float MulF = static_cast<float>(1u << Sh);
+								R[k] = (Op == TEXT("ishl")) ? EmitBin(TEXT("Mul"), A[k], MakeConstF(MulF)) : EmitUnary(TEXT("Floor"), EmitBin(TEXT("Div"), A[k], MakeConstF(MulF)));
+								R[k].bIsUint = true;
+							}
+							else R[k] = A[k];
+						}
+						WriteDst(CurState, Dst, R, false, Pred);
+					}
+					else if (Op == TEXT("udiv") && Inst.Args.Num() >= 4)
+					{
+						ReadOp(CurState, Inst.Args[2], true, A);
+						ReadOp(CurState, Inst.Args[3], true, B);
+						FSsaLane Q[4], Rem[4];
+						for (int32 k = 0; k < 4; ++k)
+						{
+							if (A[k].bIsConst && B[k].bIsConst && B[k].ConstU != 0u)
+							{
+								Q[k] = MakeConstU(A[k].ConstU / B[k].ConstU);
+								Rem[k] = MakeConstU(A[k].ConstU % B[k].ConstU);
+							}
+							else if (B[k].bIsConst && B[k].ConstU > 0u)
+							{
+								FSsaLane DivF = MakeConstF(static_cast<float>(B[k].ConstU));
+								Q[k] = EmitUnary(TEXT("Floor"), EmitBin(TEXT("Div"), A[k], DivF));
+								Q[k].bIsUint = true;
+								Rem[k] = EmitBin(TEXT("Fmod"), A[k], DivF);
+								Rem[k].bIsUint = true;
+							}
+							else { Q[k] = MakeConstU(0u); Rem[k] = MakeConstU(0u); }
+						}
+						WriteDst(CurState, Inst.Args[0], Q, false, Pred);
+						WriteDst(CurState, Inst.Args[1], Rem, false, Pred);
+					}
+				}
+			};
+
+			RunBlock(RunBlock, 0, Insts.Num(), State, nullptr);
+
+			if (bVertexWpoMode)
+			{
+				bool bOkWpo = false;
+				if (bVsCapturedFinalTwp)
+				{
+					EnsureVsBasics();
+					FSsaLane Wpo3[3];
+					bool bAllZeroConst = true;
+					for (int32 c = 0; c < 3; ++c)
+					{
+						const FSsaLane& BaseC = (bVsIsUe57PlusGpuScene && !bVsUsesPreView) ? VsWorldPos[c] : VsTwp[c];
+						Wpo3[c] = EmitBin(TEXT("Add"), VsCapturedFinalTwp[c], EmitUnary(TEXT("Neg"), BaseC));
+						if (!(Wpo3[c].bIsConst && FMath::IsNearlyZero(Wpo3[c].ConstF, 1e-5f))) bAllZeroConst = false;
+					}
+#if defined(UEXPLORER_HEADLESS)
+					if (std::getenv("UEX_DBG_WPO"))
+						std::wprintf(L"[WPO_DBG] %ls view=%ls mat=%ls mpc=%ls prim=%ls inst=%ls primS=%ls cap=1 allZ=%d usePv=%d pre418=%d f0c=%d:%g f1c=%d:%g f2c=%d:%g\n",
+							*Material->GetName(), *ViewCbPrefix, *MaterialCbPrefix, *MpcCbPrefix, *VsPrimCbPrefix, *VsInstSceneReg, *VsPrimSceneReg,
+							bAllZeroConst ? 1 : 0, bVsUsesPreView ? 1 : 0, VsPre418ClipSlot,
+							VsCapturedFinalTwp[0].bIsConst ? 1 : 0, VsCapturedFinalTwp[0].ConstF,
+							VsCapturedFinalTwp[1].bIsConst ? 1 : 0, VsCapturedFinalTwp[1].ConstF,
+							VsCapturedFinalTwp[2].bIsConst ? 1 : 0, VsCapturedFinalTwp[2].ConstF);
+#endif
+					if (!bAllZeroConst)
+					{
+						FExprPin WpoPin = CombinePins(CombinePins(EnsurePin(Wpo3[0]), EnsurePin(Wpo3[1])), EnsurePin(Wpo3[2]));
+						if (WpoPin.IsValid())
+						{
+							EmitRoot(MP_WorldPositionOffset, WpoPin.Expr, WpoPin.OutputPin);
+							bOkWpo = true;
+						}
+					}
+				}
+#if defined(UEXPLORER_HEADLESS)
+				else if (std::getenv("UEX_DBG_WPO"))
+				{
+					std::wprintf(L"[WPO_DBG] %ls view=%ls mat=%ls mpc=%ls prim=%ls inst=%ls primS=%ls cap=0 pre418=%d\n",
+						*Material->GetName(), *ViewCbPrefix, *MaterialCbPrefix, *MpcCbPrefix, *VsPrimCbPrefix, *VsInstSceneReg, *VsPrimSceneReg, VsPre418ClipSlot);
+				}
+#endif
+				RestoreVsState();
+				return bOkWpo;
+			}
+
+			// Helper to pack scalar SSA lanes from an output register into a UE5 FExprPin
+			auto GetOutLane = [&](const TCHAR* Reg, int32 Ci, bool& bOutWritten) -> FSsaLane
+			{
+				static const TCHAR Chars[4] = { TEXT('x'), TEXT('y'), TEXT('z'), TEXT('w') };
+				bOutWritten = WrittenOutLanes.Contains(FString::Printf(TEXT("%s.%c"), Reg, Chars[Ci]));
+				if (const TArray<FSsaLane>* Arr = State.Find(Reg); Arr && Arr->Num() == 4)
+					return (*Arr)[Ci];
+				return MakeConstF(0.0f);
+			};
+			auto GetOutVec3 = [&](const TCHAR* Reg) -> FExprPin
+			{
+				bool W0 = false, W1 = false, W2 = false;
+				FSsaLane X = GetOutLane(Reg, 0, W0), Y = GetOutLane(Reg, 1, W1), Z = GetOutLane(Reg, 2, W2);
+				if (!W0 && !W1 && !W2) return FExprPin();
+				if (X.bIsBp && Y.bIsBp && Z.bIsBp) return FExprPin();
+				return CombinePins(CombinePins(EnsurePin(X), EnsurePin(Y)), EnsurePin(Z));
+			};
+			auto GetOutScalar = [&](const TCHAR* Reg, int32 Ci) -> FExprPin
+			{
+				bool W = false;
+				FSsaLane L = GetOutLane(Reg, Ci, W);
+				if (!W || L.bIsBp) return FExprPin();
+				return EnsurePin(L);
+			};
+
+			// Store o0/o0.xyz presence in RegValues so TranslateMaterialShader logging stays consistent
+			FExprPin O0Xyz = GetOutVec3(TEXT("o0"));
+			FExprPin O0W = GetOutScalar(TEXT("o0"), 3);
+			if (O0Xyz.IsValid()) RegValues.Add(TEXT("o0.xyz"), O0Xyz);
+
+			if (DiscardConds.Num() > 0 && Material->MaterialDomain != MD_DeferredDecal)
+			{
+				FSsaLane AnyDisc = DiscardConds[0];
+				for (int32 di = 1; di < DiscardConds.Num(); ++di) AnyDisc = ReadBoolOr(AnyDisc, DiscardConds[di]);
+				CapturedOpacityMaskPin = EnsurePin(EmitSelect(AnyDisc, MakeConstF(0.0f), MakeConstF(1.0f)));
+			}
+
+			if (bSuppressRootConnections) return O0Xyz.IsValid() || O0W.IsValid();
+
+			const bool bIsUnlit = Material->GetShadingModels().HasShadingModel(MSM_Unlit);
+			const bool bIsAddOrTrans =
+				Material->BlendMode == BLEND_Additive ||
+				Material->BlendMode == BLEND_Translucent ||
+				Material->BlendMode == BLEND_AlphaComposite ||
+				Material->BlendMode == BLEND_AlphaHoldout ||
+				bIsUnlit;
+			const EMaterialDomain Domain = Material->MaterialDomain;
+
+			if (Domain == MD_LightFunction)
+			{
+				FExprPin Src = O0Xyz.IsValid() ? O0Xyz : GetOutScalar(TEXT("o0"), 0);
+				if (Src.IsValid()) EmitRoot(MP_EmissiveColor, Src.Expr, Src.OutputPin);
+			}
+			else if (Domain == MD_Volume)
+			{
+				if (O0W.IsValid())
+				{
+					EmitRoot(MP_SubsurfaceColor, O0W.Expr, O0W.OutputPin);
+					if (O0Xyz.IsValid())
+					{
+						UMaterialExpressionMax* SafeExt = Spawn<UMaterialExpressionMax>(1);
+						UMaterialExpressionDivide* Albedo = Spawn<UMaterialExpressionDivide>(0);
+						ConnectSmart(O0W.Expr, O0W.OutputPin, SafeExt, TEXT("A"));
+						SafeExt->ConstB = 0.0001f;
+						ConnectSmart(O0Xyz.Expr, O0Xyz.OutputPin, Albedo, TEXT("A"));
+						ConnectSmart(SafeExt, TEXT(""), Albedo, TEXT("B"));
+						EmitRoot(MP_BaseColor, Albedo, TEXT(""));
+					}
+				}
+				else if (O0Xyz.IsValid()) EmitRoot(MP_BaseColor, O0Xyz.Expr, O0Xyz.OutputPin);
+				FExprPin O1Xyz = GetOutVec3(TEXT("o1"));
+				if (O1Xyz.IsValid()) EmitRoot(MP_EmissiveColor, O1Xyz.Expr, O1Xyz.OutputPin);
+			}
+			else if (Domain == MD_DeferredDecal)
+			{
+				if (O0Xyz.IsValid()) EmitRoot(MP_EmissiveColor, O0Xyz.Expr, O0Xyz.OutputPin);
+				if (!bIsUnlit)
+				{
+					FExprPin BC = GetOutVec3(TEXT("o3"));
+					const bool bFour = BC.IsValid();
+					if (!bFour) BC = GetOutVec3(TEXT("o2"));
+					if (BC.IsValid()) EmitRoot(MP_BaseColor, BC.Expr, BC.OutputPin);
+					const TCHAR* Msr = bFour ? TEXT("o2") : TEXT("o1");
+					if (FExprPin Mx = GetOutScalar(Msr, 0); Mx.IsValid()) EmitRoot(MP_Metallic, Mx.Expr, Mx.OutputPin);
+					if (FExprPin My = GetOutScalar(Msr, 1); My.IsValid()) EmitRoot(MP_Specular, My.Expr, My.OutputPin);
+					if (FExprPin Mz = GetOutScalar(Msr, 2); Mz.IsValid()) EmitRoot(MP_Roughness, Mz.Expr, Mz.OutputPin);
+				}
+				if (O0W.IsValid()) CapturedOpacityPin = O0W;
+				CapturedOpacityMaskPin = FExprPin();
+			}
+			else if (Domain == MD_PostProcess || Domain == MD_UI)
+			{
+				if (Domain == MD_UI) Material->SetShadingModel(MSM_Unlit);
+				if (O0Xyz.IsValid()) EmitRoot(MP_EmissiveColor, O0Xyz.Expr, O0Xyz.OutputPin);
+				// Slate TSlateMaterialShaderPSDefault emits mov o0.w, 0 for BLEND_Additive; do not multiply EmissiveColor by 0.
+				if (O0W.IsValid() && !(Domain == MD_UI && Material->BlendMode == BLEND_Additive)) CapturedOpacityPin = O0W;
+				if (Domain == MD_UI && Material->BlendMode == BLEND_Opaque && CapturedOpacityPin.IsValid())
+					Material->BlendMode = BLEND_Translucent;
+			}
+			else if (bIsRvtOutputShader)
+			{
+				bool bW0 = false, bW1 = false, bW2 = false, bWa = false;
+				FSsaLane RvtBc0 = GetOutLane(TEXT("o0"), 0, bW0);
+				FSsaLane RvtBc1 = GetOutLane(TEXT("o0"), 1, bW1);
+				FSsaLane RvtBc2 = GetOutLane(TEXT("o0"), 2, bW2);
+				FSsaLane RvtAlpha = GetOutLane(TEXT("o0"), 3, bWa);
+				bool bWs = false, bWr = false, bWnx = false, bWny = false, bWnz = false;
+				FSsaLane RvtSpec = GetOutLane(TEXT("o2"), 0, bWs);
+				FSsaLane RvtRough = GetOutLane(TEXT("o2"), 1, bWr);
+				FSsaLane RvtNormX = GetOutLane(TEXT("o1"), 0, bWnx);
+				FSsaLane RvtNormY = GetOutLane(TEXT("o1"), 1, bWny);
+				FSsaLane RvtNormZ = GetOutLane(TEXT("o2"), 2, bWnz);
+
+				const bool bHasVarAlpha = bWa && !RvtAlpha.bIsBp && (!RvtAlpha.bIsConst || !FMath::IsNearlyEqual(RvtAlpha.ConstF, 1.0f, 1e-4f));
+				if (bHasVarAlpha)
+				{
+					FSsaLane SafeAlpha = EmitBin(TEXT("Max"), RvtAlpha, MakeConstF(1e-4f));
+					auto Unpremul = [&](FSsaLane& L) { if (!L.bIsBp) L = EmitBin(TEXT("Div"), L, SafeAlpha); };
+					Unpremul(RvtBc0); Unpremul(RvtBc1); Unpremul(RvtBc2);
+					Unpremul(RvtSpec); Unpremul(RvtRough);
+					Unpremul(RvtNormX); Unpremul(RvtNormY); Unpremul(RvtNormZ);
+				}
+
+				FExprPin RvtBaseColorPin;
+				if ((bW0 || bW1 || bW2) && !(RvtBc0.bIsBp && RvtBc1.bIsBp && RvtBc2.bIsBp))
+				{
+					RvtBaseColorPin = CombinePins(CombinePins(EnsurePin(RvtBc0), EnsurePin(RvtBc1)), EnsurePin(RvtBc2));
+					EmitRoot(MP_BaseColor, RvtBaseColorPin.Expr, RvtBaseColorPin.OutputPin);
+				}
+				FExprPin RvtSpecPin;
+				if (bWs && !RvtSpec.bIsBp)
+				{
+					RvtSpecPin = EnsurePin(RvtSpec);
+					EmitRoot(MP_Specular, RvtSpecPin.Expr, RvtSpecPin.OutputPin);
+				}
+				FExprPin RvtRoughPin;
+				if (bWr && !RvtRough.bIsBp)
+				{
+					RvtRoughPin = EnsurePin(RvtRough);
+					EmitRoot(MP_Roughness, RvtRoughPin.Expr, RvtRoughPin.OutputPin);
+				}
+				FExprPin RvtWorldNormalPin;
+				if ((bWnx || bWny) && bWnz && !RvtNormX.bIsBp && !RvtNormY.bIsBp && !RvtNormZ.bIsBp)
+				{
+					const FSsaLane ScaleN = MakeConstF(255.0f / 127.0f);
+					const FSsaLane OffN = MakeConstF(-1.0f);
+					FSsaLane WnX = EmitBin(TEXT("Add"), EmitBin(TEXT("Mul"), RvtNormX, ScaleN), OffN);
+					FSsaLane WnY = EmitBin(TEXT("Add"), EmitBin(TEXT("Mul"), RvtNormY, ScaleN), OffN);
+					FSsaLane WnZ = EmitBin(TEXT("Add"), EmitBin(TEXT("Mul"), RvtNormZ, ScaleN), OffN);
+					RvtWorldNormalPin = CombinePins(CombinePins(EnsurePin(WnX), EnsurePin(WnY)), EnsurePin(WnZ));
+					Material->bTangentSpaceNormal = false;
+					EmitRoot(MP_Normal, RvtWorldNormalPin.Expr, RvtWorldNormalPin.OutputPin);
+				}
+#if !defined(UEXPLORER_HEADLESS)
+				if (UMaterialExpressionRuntimeVirtualTextureOutput* RvtOut = Spawn<UMaterialExpressionRuntimeVirtualTextureOutput>(0))
+				{
+					if (RvtBaseColorPin.IsValid()) ConnectSmart(RvtBaseColorPin.Expr, RvtBaseColorPin.OutputPin, RvtOut, TEXT("BaseColor"));
+					if (RvtSpecPin.IsValid()) ConnectSmart(RvtSpecPin.Expr, RvtSpecPin.OutputPin, RvtOut, TEXT("Specular"));
+					if (RvtRoughPin.IsValid()) ConnectSmart(RvtRoughPin.Expr, RvtRoughPin.OutputPin, RvtOut, TEXT("Roughness"));
+					if (RvtWorldNormalPin.IsValid()) ConnectSmart(RvtWorldNormalPin.Expr, RvtWorldNormalPin.OutputPin, RvtOut, TEXT("Normal"));
+					if (bHasVarAlpha)
+					{
+						FExprPin AlphaPin = EnsurePin(RvtAlpha);
+						ConnectSmart(AlphaPin.Expr, AlphaPin.OutputPin, RvtOut, TEXT("Opacity"));
+					}
+					if (UMaterialExpressionWorldPosition* Wp = Spawn<UMaterialExpressionWorldPosition>(1))
+					{
+						if (UMaterialExpressionComponentMask* WpZ = Spawn<UMaterialExpressionComponentMask>(1))
+						{
+							WpZ->R = 0; WpZ->G = 0; WpZ->B = 1; WpZ->A = 0;
+							ConnectSmart(Wp, TEXT(""), WpZ, TEXT("Input"));
+							ConnectSmart(WpZ, TEXT(""), RvtOut, TEXT("WorldHeight"));
+						}
+					}
+				}
+#endif
+			}
+			else if (bIsDeferredGBuffer && !bIsAddOrTrans)
+			{
+				if (FExprPin O3 = GetOutVec3(TEXT("o3")); O3.IsValid())
+					EmitRoot(MP_BaseColor, O3.Expr, O3.OutputPin);
+				if (O0Xyz.IsValid())
+					EmitRoot(MP_EmissiveColor, O0Xyz.Expr, O0Xyz.OutputPin);
+				if (FExprPin O1 = GetOutVec3(TEXT("o1")); O1.IsValid())
+				{
+					bool bTmp0 = false, bTmp1 = false, bTmp2 = false;
+					FSsaLane RawO1Z = GetOutLane(TEXT("o1"), 2, bTmp2);
+					// Skip raw GBuffer world-normal write when o1.z is UE 5.7/5.8's packed flag constant (0.000978),
+					// otherwise UE5 re-normalizes (-0.2,-0.2,-0.998) and shifts o1.z from 0.0010 to 0.02..0.06!
+					const bool bIsPackedFlagZ = RawO1Z.bIsConst && RawO1Z.ConstF >= 0.0f && RawO1Z.ConstF <= 0.002f;
+					if (!bIsPackedFlagZ)
+					{
+						Material->bTangentSpaceNormal = false;
+						FSsaLane N0 = EmitBin(TEXT("Add"), EmitBin(TEXT("Mul"), GetOutLane(TEXT("o1"), 0, bTmp0), MakeConstF(2.0f)), MakeConstF(-1.0f));
+						FSsaLane N1 = EmitBin(TEXT("Add"), EmitBin(TEXT("Mul"), GetOutLane(TEXT("o1"), 1, bTmp1), MakeConstF(2.0f)), MakeConstF(-1.0f));
+						FSsaLane N2 = EmitBin(TEXT("Add"), EmitBin(TEXT("Mul"), RawO1Z, MakeConstF(2.0f)), MakeConstF(-1.0f));
+						FExprPin WorldN = CombinePins(CombinePins(EnsurePin(N0), EnsurePin(N1)), EnsurePin(N2));
+						EmitRoot(MP_Normal, WorldN.Expr, WorldN.OutputPin);
+					}
+				}
+				if (FExprPin O2X = GetOutScalar(TEXT("o2"), 0); O2X.IsValid()) EmitRoot(MP_Metallic, O2X.Expr, O2X.OutputPin);
+				if (FExprPin O2Y = GetOutScalar(TEXT("o2"), 1); O2Y.IsValid()) EmitRoot(MP_Specular, O2Y.Expr, O2Y.OutputPin);
+				if (FExprPin O2Z = GetOutScalar(TEXT("o2"), 2); O2Z.IsValid()) EmitRoot(MP_Roughness, O2Z.Expr, O2Z.OutputPin);
+				if (FExprPin O2W = GetOutScalar(TEXT("o2"), 3); O2W.IsValid())
+				{
+					auto ConvertSsaO2W = [&](auto& Self, const FExprPin& InPin, int32& OutStaticId, bool& bOutDyn, bool bUnpacked) -> FExprPin
+					{
+						if (!InPin.IsValid()) return FExprPin();
+						if (const UMaterialExpressionConstant* C = Cast<UMaterialExpressionConstant>(InPin.Expr))
+						{
+							float V = C->R;
+							if (!bUnpacked && V <= 1.01f) V *= 255.0f;
+							OutStaticId = FMath::Clamp(FMath::FloorToInt(V + 0.05f) & 0xF, 0, 11);
+							bOutDyn = false;
+							UMaterialExpressionShadingModel* SmN = Spawn<UMaterialExpressionShadingModel>(1);
+							if (SmN) SmN->ShadingModel = static_cast<EMaterialShadingModel>(OutStaticId);
+							return { SmN, TEXT(""), 1, 1, false };
+						}
+						if (const UMaterialExpressionMultiply* Mul = Cast<UMaterialExpressionMultiply>(InPin.Expr))
+						{
+							UMaterialExpression* Other = nullptr;
+							if (const UMaterialExpressionConstant* CB = Cast<UMaterialExpressionConstant>(Mul->B.Expression); CB && FMath::IsNearlyEqual(CB->R, 1.0f / 255.0f, 1e-4f)) Other = Mul->A.Expression;
+							else if (const UMaterialExpressionConstant* CA = Cast<UMaterialExpressionConstant>(Mul->A.Expression); CA && FMath::IsNearlyEqual(CA->R, 1.0f / 255.0f, 1e-4f)) Other = Mul->B.Expression;
+							else if (Mul->A.Expression && !Mul->B.Expression && FMath::IsNearlyEqual(Mul->ConstB, 1.0f / 255.0f, 1e-4f)) Other = Mul->A.Expression;
+							if (Other) return Self(Self, { Other, TEXT(""), 1, InPin.Depth + 1, false }, OutStaticId, bOutDyn, true);
+						}
+						if (const UMaterialExpressionAdd* AddN = Cast<UMaterialExpressionAdd>(InPin.Expr))
+						{
+							UMaterialExpression* Other = nullptr;
+							if (const UMaterialExpressionConstant* CB = Cast<UMaterialExpressionConstant>(AddN->B.Expression); CB && (CB->R >= 15.0f || (bUnpacked && FMath::IsNearlyEqual(CB->R, 0.5f, 1e-3f)))) Other = AddN->A.Expression;
+							else if (const UMaterialExpressionConstant* CA = Cast<UMaterialExpressionConstant>(AddN->A.Expression); CA && (CA->R >= 15.0f || (bUnpacked && FMath::IsNearlyEqual(CA->R, 0.5f, 1e-3f)))) Other = AddN->B.Expression;
+							if (Other) return Self(Self, { Other, TEXT(""), 1, InPin.Depth + 1, false }, OutStaticId, bOutDyn, true);
+						}
+						if (const UMaterialExpressionIf* IfN = Cast<UMaterialExpressionIf>(InPin.Expr))
+						{
+							int32 S1 = 1, S2 = 1, S3 = 1; bool D1 = false, D2 = false, D3 = false;
+							FExprPin Gt = IfN->AGreaterThanB.Expression ? Self(Self, { IfN->AGreaterThanB.Expression, TEXT(""), 1, InPin.Depth + 1, false }, S1, D1, bUnpacked) : FExprPin();
+							FExprPin Eq = IfN->AEqualsB.Expression ? Self(Self, { IfN->AEqualsB.Expression, TEXT(""), 1, InPin.Depth + 1, false }, S2, D2, bUnpacked) : FExprPin();
+							FExprPin Lt = IfN->ALessThanB.Expression ? Self(Self, { IfN->ALessThanB.Expression, TEXT(""), 1, InPin.Depth + 1, false }, S3, D3, bUnpacked) : FExprPin();
+							if (Gt.IsValid() && Lt.IsValid())
+							{
+								if (!D1 && !D3 && S1 == S3 && (!Eq.IsValid() || (!D2 && S2 == S1))) { OutStaticId = S1; bOutDyn = false; return Gt; }
+								bOutDyn = true;
+								UMaterialExpressionIf* OutIf = Spawn<UMaterialExpressionIf>(FMath::Max(0, InPin.Depth));
+								if (OutIf)
+								{
+									OutIf->ConstB = IfN->ConstB;
+									if (IfN->A.Expression) OutIf->A.Connect(IfN->A.OutputIndex, IfN->A.Expression);
+									if (IfN->B.Expression) OutIf->B.Connect(IfN->B.OutputIndex, IfN->B.Expression);
+									ConnectSmart(Gt.Expr, Gt.OutputPin, OutIf, TEXT("AGreaterThanB"));
+									if (Eq.IsValid()) ConnectSmart(Eq.Expr, Eq.OutputPin, OutIf, TEXT("AEqualsB"));
+									ConnectSmart(Lt.Expr, Lt.OutputPin, OutIf, TEXT("ALessThanB"));
+								}
+								return { OutIf, TEXT(""), 1, FMath::Max(0, InPin.Depth), false };
+							}
+						}
+						return FExprPin();
+					};
+					int32 StaticSmId = 1; bool bIsDynSm = false;
+					FExprPin SmPin = ConvertSsaO2W(ConvertSsaO2W, O2W, StaticSmId, bIsDynSm, false);
+					if (SmPin.IsValid() && !bCaptureRootPinsOnly)
+					{
+						if (bIsDynSm)
+						{
+#if !defined(UEXPLORER_HEADLESS)
+							if (FProperty* SmProp = Material->GetClass()->FindPropertyByName(TEXT("ShadingModel")))
+								SmProp->ImportText_Direct(TEXT("MSM_FromMaterialExpression"), SmProp->ContainerPtrToValuePtr<void>(Material), Material, PPF_None);
+#else
+							Material->SetShadingModel(MSM_FromMaterialExpression);
+#endif
+							EmitRoot(MP_ShadingModel, SmPin.Expr, SmPin.OutputPin);
+							Material->RebuildShadingModelField();
+						}
+						else
+						{
+							if (Material->IsShadingModelFromMaterialExpression())
+							{
+#if !defined(UEXPLORER_HEADLESS)
+								if (FProperty* SmProp = Material->GetClass()->FindPropertyByName(TEXT("ShadingModel")))
+									SmProp->ImportText_Direct(TEXT("MSM_DefaultLit"), SmProp->ContainerPtrToValuePtr<void>(Material), Material, PPF_None);
+#endif
+							}
+							Material->SetShadingModel(static_cast<EMaterialShadingModel>(StaticSmId));
+							if (Material->IsShadingModelFromMaterialExpression()) EmitRoot(MP_ShadingModel, SmPin.Expr, SmPin.OutputPin);
+							Material->RebuildShadingModelField();
+						}
+					}
+				}
+				if (Material->GetShadingModels().HasShadingModel(MSM_ClearCoat))
+				{
+					if (FExprPin O5X = GetOutScalar(TEXT("o5"), 0); O5X.IsValid()) EmitRoot(MP_CustomData0, O5X.Expr, O5X.OutputPin);
+					if (FExprPin O5Y = GetOutScalar(TEXT("o5"), 1); O5Y.IsValid()) EmitRoot(MP_CustomData1, O5Y.Expr, O5Y.OutputPin);
+				}
+				else if (Material->GetShadingModels().HasShadingModel(MSM_Hair))
+				{
+					if (FExprPin O5Z = GetOutScalar(TEXT("o5"), 2); O5Z.IsValid()) EmitRoot(MP_CustomData0, O5Z.Expr, O5Z.OutputPin);
+				}
+				else if (Material->GetShadingModels().HasShadingModel(MSM_Cloth))
+				{
+					FExprPin O5Xyz = GetOutVec3(TEXT("o5"));
+					if (O5Xyz.IsValid())
+					{
+						UMaterialExpressionMultiply* Sq = Spawn<UMaterialExpressionMultiply>(FMath::Max(0, O5Xyz.Depth - 1));
+						ConnectSmart(O5Xyz.Expr, O5Xyz.OutputPin, Sq, TEXT("A"));
+						ConnectSmart(O5Xyz.Expr, O5Xyz.OutputPin, Sq, TEXT("B"));
+						EmitRoot(MP_SubsurfaceColor, Sq, TEXT(""));
+					}
+					if (FExprPin O5W = GetOutScalar(TEXT("o5"), 3); O5W.IsValid()) EmitRoot(MP_CustomData0, O5W.Expr, O5W.OutputPin);
+				}
+				else if (Material->GetShadingModels().HasShadingModel(MSM_Eye))
+				{
+					if (FExprPin O5W = GetOutScalar(TEXT("o5"), 3); O5W.IsValid())
+					{
+						UMaterialExpressionOneMinus* Om = Spawn<UMaterialExpressionOneMinus>(FMath::Max(0, O5W.Depth - 1));
+						ConnectSmart(O5W.Expr, O5W.OutputPin, Om, TEXT(""));
+						EmitRoot(MP_CustomData0, Om, TEXT(""));
+					}
+				}
+				else if (Material->GetShadingModels().HasShadingModel(MSM_SubsurfaceProfile))
+				{
+					if (FExprPin O5W = GetOutScalar(TEXT("o5"), 3); O5W.IsValid())
+					{
+						const UMaterialExpressionConstant* Cw = Cast<UMaterialExpressionConstant>(O5W.Expr);
+						if (!Cw || !FMath::IsNearlyEqual(Cw->R, 1.0f, 1e-4f))
+							EmitRoot(MP_Opacity, O5W.Expr, O5W.OutputPin);
+					}
+				}
+				else
+				{
+					FExprPin O5Xyz = GetOutVec3(TEXT("o5"));
+					if (O5Xyz.IsValid())
+					{
+						UMaterialExpressionMultiply* Sq = Spawn<UMaterialExpressionMultiply>(FMath::Max(0, O5Xyz.Depth - 1));
+						ConnectSmart(O5Xyz.Expr, O5Xyz.OutputPin, Sq, TEXT("A"));
+						ConnectSmart(O5Xyz.Expr, O5Xyz.OutputPin, Sq, TEXT("B"));
+						EmitRoot(MP_SubsurfaceColor, Sq, TEXT(""));
+					}
+					if (FExprPin O5W = GetOutScalar(TEXT("o5"), 3); O5W.IsValid())
+					{
+						const UMaterialExpressionConstant* Cw = Cast<UMaterialExpressionConstant>(O5W.Expr);
+						if (!Cw || !FMath::IsNearlyEqual(Cw->R, 1.0f, 1e-4f))
+							EmitRoot(MP_Opacity, O5W.Expr, O5W.OutputPin);
+					}
+				}
+			}
+			else
+			{
+				if (O0Xyz.IsValid())
+				{
+					// Single-RT (o0-only, no o1/o3) shaders write final SceneColor/Emissive into o0 (e.g. UE4.19 forward/SSS-profile TBasePassPS).
+					// 2-RT (o0+o1) shaders (e.g. UE4.17 normal+roughness) must not route o0 into EmissiveColor.
+					const bool bHasO1 = WrittenOutLanes.Contains(TEXT("o1.x")) || WrittenOutLanes.Contains(TEXT("o1.y")) || WrittenOutLanes.Contains(TEXT("o1.z"));
+					EmitRoot((bIsAddOrTrans || Domain == MD_PostProcess || !bHasO1) ? MP_EmissiveColor : MP_BaseColor, O0Xyz.Expr, O0Xyz.OutputPin);
+					if (bIsUnlit && Domain != MD_PostProcess)
+						EmitRoot(MP_BaseColor, O0Xyz.Expr, O0Xyz.OutputPin);
+				}
+				if (O0W.IsValid() && (Material->BlendMode == BLEND_Translucent || Material->BlendMode == BLEND_AlphaComposite || Material->BlendMode == BLEND_AlphaHoldout))
+					CapturedOpacityPin = O0W;
+			}
+
+			if (CapturedOpacityPin.IsValid() && Material->BlendMode != BLEND_Opaque && Material->BlendMode != BLEND_Masked &&
+			    (Material->BlendMode != BLEND_Additive || Domain == MD_UI))
+				EmitRoot(MP_Opacity, CapturedOpacityPin.Expr, CapturedOpacityPin.OutputPin);
+			if (CapturedOpacityMaskPin.IsValid() && Material->BlendMode == BLEND_Masked)
+				EmitRoot(MP_OpacityMask, CapturedOpacityMaskPin.Expr, CapturedOpacityMaskPin.OutputPin);
+
+			return NodeCounter > 0;
 		}
 
 		// Translate Distortion pass PS (FDistortionMeshPS) -> MP_Refraction
@@ -13644,6 +17241,208 @@ namespace
 	}
 }
 
+bool FUExplorerShaderTranslator::TranslateMaterialShaderWithSwitchVariants(
+	UMaterial* TargetMaterial,
+	const TArray<FSwitchVariantInput>& Variants,
+	const TMap<FString, UTexture2D*>& ImportedTextures,
+	const TMap<FString, UTexture*>* ImportedAnyTextures)
+{
+#if defined(UEXPLORER_HEADLESS)
+	if (!TargetMaterial || Variants.Num() == 0) return false;
+	return TranslateMaterialShader(TargetMaterial, Variants[0].PixelShaderAsm, Variants[0].MatObj, ImportedTextures, ImportedAnyTextures);
+#else
+	if (!TargetMaterial || Variants.Num() == 0) return false;
+	if (Variants.Num() == 1)
+		return TranslateMaterialShader(TargetMaterial, Variants[0].PixelShaderAsm, Variants[0].MatObj, ImportedTextures, ImportedAnyTextures);
+
+	const EBlendMode SavedBlend = TargetMaterial->BlendMode;
+	const bool SavedTangentSpace = TargetMaterial->bTangentSpaceNormal;
+	const bool SavedUseFromExpr = TargetMaterial->IsShadingModelFromMaterialExpression();
+	const EMaterialShadingModel SavedSm = TargetMaterial->GetShadingModels().GetFirstShadingModel();
+
+	TArray<TMap<EMaterialProperty, FExprPin>> VariantRoots;
+	VariantRoots.SetNum(Variants.Num());
+	int32 TotalNodes = 0;
+	bool bAnyWorldNormal = false;
+
+	for (int32 vi = 0; vi < Variants.Num(); ++vi)
+	{
+		const FSwitchVariantInput& V = Variants[vi];
+		if (V.PixelShaderAsm.IsEmpty()) continue;
+		TargetMaterial->bTangentSpaceNormal = SavedTangentSpace;
+		FDxbcTranslatorContext Ctx(TargetMaterial, V.MatObj, ImportedTextures, ImportedAnyTextures);
+		Ctx.bCaptureRootPinsOnly = true;
+		const FString EffectivePsAsm = Ctx.RemapViewCbInAsm(V.PixelShaderAsm, Ctx.PsViewCbSlot);
+		Ctx.TranslatePixelShaderSsa(EffectivePsAsm);
+		if (!TargetMaterial->bTangentSpaceNormal) bAnyWorldNormal = true;
+		FString VertexShaderAsm;
+		if (V.MatObj.IsValid() && V.MatObj->TryGetStringField(TEXT("VertexShaderAsm"), VertexShaderAsm) && !VertexShaderAsm.IsEmpty())
+		{
+			const FString EffectiveVsAsm = Ctx.RemapViewCbInAsm(VertexShaderAsm, Ctx.VsViewCbSlot);
+			Ctx.TranslateVertexWpo(EffectiveVsAsm);
+		}
+		VariantRoots[vi] = MoveTemp(Ctx.CapturedRoots);
+		TotalNodes += Ctx.NodeCounter;
+	}
+
+	// Restore root variant base flags; MI BasePropertyOverrides govern any per-MI differences.
+	TargetMaterial->BlendMode = SavedBlend;
+	TargetMaterial->bTangentSpaceNormal = bAnyWorldNormal ? false : SavedTangentSpace;
+	if (!SavedUseFromExpr && SavedSm != MSM_FromMaterialExpression)
+	{
+		TargetMaterial->SetShadingModel(SavedSm);
+		TargetMaterial->RebuildShadingModelField();
+	}
+
+	// Collect all switch names that actually vary across Variants (missing key = root default or false).
+	TMap<FString, bool> RootDefaults = Variants[0].Switches;
+	TSet<FString> AllSwitchNames;
+	for (const FSwitchVariantInput& V : Variants)
+		for (const auto& KV : V.Switches) AllSwitchNames.Add(KV.Key);
+	TArray<FString> VaryingSwitches;
+	for (const FString& SwName : AllSwitchNames)
+	{
+		bool bAnyT = false, bAnyF = false;
+		const bool Def = RootDefaults.FindRef(SwName);
+		for (const FSwitchVariantInput& V : Variants)
+		{
+			const bool* Found = V.Switches.Find(SwName);
+			const bool Val = Found ? *Found : Def;
+			bAnyT = bAnyT || Val;
+			bAnyF = bAnyF || !Val;
+		}
+		if (bAnyT && bAnyF) VaryingSwitches.Add(SwName);
+	}
+	VaryingSwitches.Sort();
+
+	auto MakeDefaultForProp = [&](EMaterialProperty Prop) -> FExprPin
+	{
+		if (Prop == MP_Normal)
+		{
+			UMaterialExpressionConstant3Vector* C3 = NewObject<UMaterialExpressionConstant3Vector>(TargetMaterial);
+			C3->Constant = FLinearColor(0.0f, 0.0f, 1.0f, 0.0f);
+			TargetMaterial->GetExpressionCollection().AddExpression(C3);
+			return { C3, TEXT(""), 3, 0, false };
+		}
+		if (Prop == MP_BaseColor || Prop == MP_EmissiveColor || Prop == MP_WorldPositionOffset || Prop == MP_SubsurfaceColor)
+		{
+			UMaterialExpressionConstant3Vector* C3 = NewObject<UMaterialExpressionConstant3Vector>(TargetMaterial);
+			C3->Constant = FLinearColor(0.0f, 0.0f, 0.0f, 0.0f);
+			TargetMaterial->GetExpressionCollection().AddExpression(C3);
+			return { C3, TEXT(""), 3, 0, false };
+		}
+		UMaterialExpressionConstant* C = NewObject<UMaterialExpressionConstant>(TargetMaterial);
+		C->R = (Prop == MP_OpacityMask || Prop == MP_Opacity) ? 1.0f : ((Prop == MP_Specular || Prop == MP_Roughness) ? 0.5f : 0.0f);
+		TargetMaterial->GetExpressionCollection().AddExpression(C);
+		return { C, TEXT(""), 1, 0, false };
+	};
+
+	auto ConnectPinToInput = [&](const FExprPin& Src, FExpressionInput& Dst)
+	{
+		if (!Src.Expr) return;
+		if (!Src.OutputPin.IsEmpty())
+		{
+			const TArray<FExpressionOutput>& Outs = Src.Expr->GetOutputs();
+			for (int32 oi = 0; oi < Outs.Num(); ++oi)
+			{
+				if (Outs[oi].OutputName.ToString().Equals(Src.OutputPin, ESearchCase::IgnoreCase))
+				{
+					Dst.Connect(oi, Src.Expr);
+					return;
+				}
+			}
+		}
+		Dst.Connect(0, Src.Expr);
+	};
+
+	int32 SwitchNodesCreated = 0;
+	auto BuildSwitchTree = [&](auto& Self, const TArray<int32>& Subset, EMaterialProperty Prop) -> FExprPin
+	{
+		if (Subset.Num() == 0) return FExprPin();
+		if (Subset.Num() == 1)
+			return VariantRoots[Subset[0]].FindRef(Prop);
+
+		bool bAnyValid = false;
+		for (int32 Idx : Subset)
+			if (VariantRoots[Idx].Contains(Prop)) { bAnyValid = true; break; }
+		if (!bAnyValid) return FExprPin();
+
+		FString BestSw;
+		int32 BestScore = MAX_int32;
+		TArray<int32> BestT, BestF;
+		for (const FString& SwName : VaryingSwitches)
+		{
+			const bool Def = RootDefaults.FindRef(SwName);
+			TArray<int32> Ts, Fs;
+			for (int32 Idx : Subset)
+			{
+				const bool* Found = Variants[Idx].Switches.Find(SwName);
+				if (Found ? *Found : Def) Ts.Add(Idx);
+				else Fs.Add(Idx);
+			}
+			if (Ts.Num() == 0 || Fs.Num() == 0) continue;
+			const int32 Score = FMath::Abs(Ts.Num() - Fs.Num());
+			if (Score < BestScore)
+			{
+				BestScore = Score;
+				BestSw = SwName;
+				BestT = MoveTemp(Ts);
+				BestF = MoveTemp(Fs);
+			}
+		}
+		if (BestSw.IsEmpty())
+			return VariantRoots[Subset[0]].FindRef(Prop);
+
+		FExprPin TruePin = Self(Self, BestT, Prop);
+		FExprPin FalsePin = Self(Self, BestF, Prop);
+		if (TruePin.Expr == FalsePin.Expr && TruePin.OutputPin == FalsePin.OutputPin)
+			return TruePin;
+		if (!TruePin.Expr) TruePin = MakeDefaultForProp(Prop);
+		if (!FalsePin.Expr) FalsePin = MakeDefaultForProp(Prop);
+
+		UMaterialExpressionStaticSwitchParameter* SwNode = NewObject<UMaterialExpressionStaticSwitchParameter>(TargetMaterial);
+		SwNode->ParameterName = FName(*BestSw);
+		SwNode->DefaultValue = RootDefaults.FindRef(BestSw);
+		SwNode->Group = FName(TEXT("Static Switches"));
+		ConnectPinToInput(TruePin, SwNode->A);
+		ConnectPinToInput(FalsePin, SwNode->B);
+		TargetMaterial->GetExpressionCollection().AddExpression(SwNode);
+		++SwitchNodesCreated;
+		return { SwNode, TEXT(""), 0, 0, false };
+	};
+
+	static const EMaterialProperty Props[] = {
+		MP_BaseColor, MP_Metallic, MP_Specular, MP_Roughness, MP_EmissiveColor,
+		MP_Opacity, MP_OpacityMask, MP_Normal, MP_WorldPositionOffset,
+		MP_SubsurfaceColor, MP_CustomData0, MP_CustomData1
+	};
+	TArray<int32> AllIdx;
+	for (int32 vi = 0; vi < Variants.Num(); ++vi)
+		if (!Variants[vi].PixelShaderAsm.IsEmpty()) AllIdx.Add(vi);
+
+	int32 ConnectedProps = 0;
+	for (EMaterialProperty Prop : Props)
+	{
+		bool bHasAny = false;
+		for (int32 Idx : AllIdx)
+			if (VariantRoots[Idx].Contains(Prop)) { bHasAny = true; break; }
+		if (!bHasAny) continue;
+		FExprPin RootPin = BuildSwitchTree(BuildSwitchTree, AllIdx, Prop);
+		if (RootPin.Expr)
+		{
+			ConnectToRootSmart(RootPin.Expr, RootPin.OutputPin, Prop);
+			++ConnectedProps;
+		}
+	}
+
+	const int32 PrunedCount = PruneUnusedAndLayoutMaterial(TargetMaterial);
+	UE_LOG(LogUExplorerShaderTranslator, Display,
+		TEXT("Merged %d static-switch variants into '%s': %d StaticSwitchParameter nodes, %d root props, %d pruned, %d expressions"),
+		Variants.Num(), *TargetMaterial->GetName(), SwitchNodesCreated, ConnectedProps, PrunedCount, TargetMaterial->GetExpressions().Num());
+	return TotalNodes > 0 && ConnectedProps > 0;
+#endif
+}
+
 bool FUExplorerShaderTranslator::TranslateMaterialShader(
 	UMaterial* TargetMaterial,
 	const FString& PixelShaderAsm,
@@ -13658,7 +17457,13 @@ bool FUExplorerShaderTranslator::TranslateMaterialShader(
 
 	FDxbcTranslatorContext Ctx(TargetMaterial, MatObj, ImportedTextures, ImportedAnyTextures);
 	const FString EffectivePsAsm = Ctx.RemapViewCbInAsm(PixelShaderAsm, Ctx.PsViewCbSlot);
-	Ctx.ParseAndBuild(EffectivePsAsm);
+	// OLD LEGACY TRANSLATOR (kept per request — comment out TranslatePixelShaderSsa and uncomment below to revert):
+	// Ctx.ParseAndBuild(EffectivePsAsm);
+	const bool bSsaOk = Ctx.TranslatePixelShaderSsa(EffectivePsAsm);
+	if (!bSsaOk)
+	{
+		UE_LOG(LogUExplorerShaderTranslator, Warning, TEXT("TranslateMaterialShader '%s': SSA lowering returned false"), *TargetMaterial->GetName());
+	}
 	const bool bHasO0 = Ctx.RegValues.Contains(TEXT("o0")) || Ctx.RegValues.Contains(TEXT("o0.xyz"));
 
 	bool bConnectedWpo = false;
@@ -13666,7 +17471,19 @@ bool FUExplorerShaderTranslator::TranslateMaterialShader(
 	if (MatObj.IsValid() && MatObj->TryGetStringField(TEXT("VertexShaderAsm"), VertexShaderAsm) && !VertexShaderAsm.IsEmpty())
 	{
 		const FString EffectiveVsAsm = Ctx.RemapViewCbInAsm(VertexShaderAsm, Ctx.VsViewCbSlot);
-		bConnectedWpo = Ctx.TranslateVertexWpo(EffectiveVsAsm);
+		if (EffectiveVsAsm.Contains(TEXT("0x0019660d")))
+		{
+			// Prefer proven legacy Rand3DPCG16 3-limb uint32 decomposition when present in VS.
+			bConnectedWpo = Ctx.TranslateVertexWpo(EffectiveVsAsm);
+			if (!bConnectedWpo)
+				bConnectedWpo = Ctx.TranslateVertexWpoSsa(EffectiveVsAsm);
+		}
+		else
+		{
+			bConnectedWpo = Ctx.TranslateVertexWpoSsa(EffectiveVsAsm);
+			if (!bConnectedWpo)
+				bConnectedWpo = Ctx.TranslateVertexWpo(EffectiveVsAsm);
+		}
 	}
 	else
 	{
@@ -13691,6 +17508,46 @@ bool FUExplorerShaderTranslator::TranslateMaterialShader(
 		bConnectedWpo ? 1 : 0,
 		bConnectedRefraction ? 1 : 0);
 
+	return Ctx.NodeCounter > 0;
+}
+
+bool FUExplorerShaderTranslator::TranslateMaterialShaderLegacy(
+	UMaterial* TargetMaterial,
+	const FString& PixelShaderAsm,
+	const TSharedPtr<FJsonObject>& MatObj,
+	const TMap<FString, UTexture2D*>& ImportedTextures,
+	const TMap<FString, UTexture*>* ImportedAnyTextures)
+{
+	if (!TargetMaterial || PixelShaderAsm.IsEmpty())
+	{
+		return false;
+	}
+	FDxbcTranslatorContext Ctx(TargetMaterial, MatObj, ImportedTextures, ImportedAnyTextures);
+	const FString EffectivePsAsm = Ctx.RemapViewCbInAsm(PixelShaderAsm, Ctx.PsViewCbSlot);
+	Ctx.ParseAndBuild(EffectivePsAsm);
+	const bool bHasO0 = Ctx.RegValues.Contains(TEXT("o0")) || Ctx.RegValues.Contains(TEXT("o0.xyz"));
+
+	bool bConnectedWpo = false;
+	FString VertexShaderAsm;
+	if (MatObj.IsValid() && MatObj->TryGetStringField(TEXT("VertexShaderAsm"), VertexShaderAsm) && !VertexShaderAsm.IsEmpty())
+	{
+		const FString EffectiveVsAsm = Ctx.RemapViewCbInAsm(VertexShaderAsm, Ctx.VsViewCbSlot);
+		bConnectedWpo = Ctx.TranslateVertexWpo(EffectiveVsAsm);
+	}
+
+	bool bConnectedRefraction = false;
+	FString DistortionShaderAsm;
+	if (MatObj.IsValid() && MatObj->TryGetStringField(TEXT("DistortionShaderAsm"), DistortionShaderAsm) && !DistortionShaderAsm.IsEmpty())
+	{
+		const FString EffectiveDistAsm = Ctx.RemapViewCbInAsm(DistortionShaderAsm, Ctx.DistViewCbSlot);
+		bConnectedRefraction = Ctx.TranslateDistortionRefraction(EffectiveDistAsm, MatObj);
+	}
+
+	const int32 PrunedCount = PruneUnusedAndLayoutMaterial(TargetMaterial);
+	UE_LOG(LogUExplorerShaderTranslator, Log,
+		TEXT("Legacy DXBC translated '%s' -> %d UE5 nodes (%d pruned, %d remaining; o0=%d, Opacity=%d, WPO=%d, Refraction=%d)"),
+		*TargetMaterial->GetName(), Ctx.NodeCounter, PrunedCount, TargetMaterial->GetExpressions().Num(),
+		bHasO0 ? 1 : 0, Ctx.CapturedOpacityPin.IsValid() ? 1 : 0, bConnectedWpo ? 1 : 0, bConnectedRefraction ? 1 : 0);
 	return Ctx.NodeCounter > 0;
 }
 

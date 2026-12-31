@@ -44,6 +44,9 @@ namespace CUE4Parse.UE4.Versions
 
         public bool bExplicitVer { get; private set; }
 
+        /// <summary>Read material resources with the stock CUE4Parse readers instead of the R8 legacy/extra-build paths.</summary>
+        public bool StockMaterialReader { get; init; }
+
         public FCustomVersionContainer? CustomVersions;
         public readonly Dictionary<string, bool> Options = new();
         public readonly Dictionary<string, KeyValuePair<string, string>> MapStructTypes = new();
@@ -142,6 +145,6 @@ namespace CUE4Parse.UE4.Versions
             set => Options[optionKey] = value;
         }
 
-        public object Clone() => new VersionContainer(Game, Platform, Ver, CustomVersions, _optionOverrides, _mapStructTypesOverrides) { bExplicitVer = bExplicitVer };
+        public object Clone() => new VersionContainer(Game, Platform, Ver, CustomVersions, _optionOverrides, _mapStructTypesOverrides) { bExplicitVer = bExplicitVer, StockMaterialReader = StockMaterialReader };
     }
 }

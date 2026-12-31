@@ -260,16 +260,22 @@ public sealed class GameMountService : IDisposable
                 }
 
                 // Repair known broken .usmap schemas (e.g. Fortnite 21.51 UExPakings dumps
-                // MaterialCachedParameterEntry.ParameterInfoSet as ByteProperty instead of SetProperty<MaterialParameterInfo>)
+                // MaterialCachedParameterEntry.ParameterInfoSet as ByteProperty instead of SetProperty<MaterialParameterInfo>).
+                // UsmapRepair already handles full-size lossy dumps that keep the Set element type; this
+                // covers the partially repaired dump whose element type is also missing.
                 if (provider.MappingsContainer?.MappingsForGame?.Types is { } mappingTypes &&
-                    mappingTypes.TryGetValue("MaterialCachedParameterEntry", out var cachedParamEntry) &&
-                    cachedParamEntry.Properties.TryGetValue(0, out var paramInfoSetProp) &&
-                    paramInfoSetProp.Name == "ParameterInfoSet" &&
-                    paramInfoSetProp.MappingType.Type == "ByteProperty")
+                    mappingTypes.TryGetValue("MaterialCachedParameterEntry", out var cachedParamEntry))
                 {
-                    paramInfoSetProp.MappingType = new CUE4Parse.MappingsProvider.PropertyType(
-                        "SetProperty",
-                        innerType: new CUE4Parse.MappingsProvider.PropertyType("StructProperty", structType: "MaterialParameterInfo"));
+                    foreach (var paramInfoSetProp in cachedParamEntry.Properties.Values)
+                    {
+                        if (paramInfoSetProp.Name == "ParameterInfoSet" &&
+                            paramInfoSetProp.MappingType.Type == "ByteProperty")
+                        {
+                            paramInfoSetProp.MappingType = new CUE4Parse.MappingsProvider.PropertyType(
+                                "SetProperty",
+                                innerType: new CUE4Parse.MappingsProvider.PropertyType("StructProperty", structType: "MaterialParameterInfo"));
+                        }
+                    }
                 }
 
                 myCts.Token.ThrowIfCancellationRequested();

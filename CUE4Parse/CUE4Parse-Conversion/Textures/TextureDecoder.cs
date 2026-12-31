@@ -1,4 +1,4 @@
-using System.Buffers;
+﻿using System.Buffers;
 using System.Runtime.InteropServices;
 using AssetRipper.TextureDecoder.Astc;
 using AssetRipper.TextureDecoder.Bc;
@@ -28,6 +28,16 @@ public static class TextureDecoder
 
     public static CTexture? Decode(this UTexture texture, ExportOptions options, CancellationToken cancellationToken = default)
         => texture.DecodeMip(texture.GetFirstMipIndex(), options, cancellationToken: cancellationToken);
+
+    public static CTexture? Decode(this UTexture texture, FTexture2DMipMap? mip, ExportOptions options, int zLayer = 0, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (mip is null) return null;
+        if (texture.PlatformData is { FirstMipToSerialize: >= 0, VTData: { } vt } && vt.IsInitialized())
+            return DecodeVT(texture, vt);
+        DecodeTexture(texture, mip, options, out var data, out var colorType, out var sizeX, out var sizeY, out _);
+        return new CTexture(sizeX, sizeY, colorType, data);
+    }
 
     public static CTexture? DecodeMip(this UTexture texture, int mipIndex, ExportOptions options, int zLayer = 0, CancellationToken cancellationToken = default)
     {

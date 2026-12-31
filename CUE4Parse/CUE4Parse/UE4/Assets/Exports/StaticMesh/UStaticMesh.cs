@@ -190,6 +190,210 @@ public class UStaticMesh : UObject
         }
 
         // https://github.com/EpicGames/UnrealEngine/blob/ue5-main/Engine/Source/Runtime/Engine/Private/StaticMesh.cpp#L6701
+        ReadRenderTailWithLayouts(Ar, validPos);
+    }
+
+    private static int _layoutHint;
+    private static readonly (string Name, bool VisibleInRayTracing, bool RayTracingGeometry, bool SectionForceOpaque)[] MeshLayouts =
+    [
+        ("stock", true, true, true),
+        ("no-visible-in-ray-tracing", false, true, true),
+        ("no-visible-in-ray-tracing,no-ray-tracing-geometry", false, false, true),
+        ("no-ray-tracing-geometry", true, false, true),
+        ("no-force-opaque,no-visible-in-ray-tracing", false, true, false),
+        ("no-force-opaque,no-visible-in-ray-tracing,no-ray-tracing-geometry", false, false, false),
+        ("no-force-opaque", true, true, false),
+        ("no-force-opaque,no-ray-tracing-geometry", true, false, false),
+    ];
+
+    private void ReadRenderTailWithLayouts(FAssetArchive Ar, long validPos)
+    {
+        var probe = bCooked && Ar.Game is >= GAME_UE4_25 and < GAME_UE5_0;
+        var tailStart = Ar.Position;
+        if (!probe)
+        {
+            if (!bCooked || Ar.Game < GAME_UE4_25)
+            {
+                ReadRenderTail(Ar, validPos);
+                return;
+            }
+            try
+            {
+                ReadRenderTail(Ar, validPos);
+                if (RenderData?.LODs is not { Length: 0 }) return;
+            }
+            catch (Exception ex) when (IsLayoutFailure(ex))
+            {
+                var failedAt = Ar.Position;
+                if (TryOtherMinLodLayout(Ar, validPos, tailStart)) return;
+                Ar.Position = failedAt;
+                throw;
+            }
+            if (TryOtherMinLodLayout(Ar, validPos, tailStart)) return;
+            Ar.Position = tailStart;
+            ReadRenderTail(Ar, validPos);
+            return;
+        }
+
+        var original = Ar.Versions;
+        var hint = Math.Clamp(Volatile.Read(ref _layoutHint), 0, MeshLayouts.Length - 1);
+        var order = new List<int> { hint };
+        for (var i = 0; i < MeshLayouts.Length; i++)
+            if (i != hint) order.Add(i);
+
+        // Early UE 4.25 (e.g. Fortnite 12.41) predates RawIndexBuffer.HasShouldExpandTo32Bit.
+        const int early425 = -1;
+        if (Ar.Game == GAME_UE4_25 && original["RawIndexBuffer.HasShouldExpandTo32Bit"])
+            order.Insert(1, early425);
+
+        Exception? firstError = null;
+        var parsedButUnverified = -1;
+        foreach (var index in order)
+        {
+            var layout = index == early425
+                ? (Name: "early-4.25", VisibleInRayTracing: false, RayTracingGeometry: false, SectionForceOpaque: false)
+                : MeshLayouts[index];
+            Ar.Position = tailStart;
+            RenderData = null;
+            StaticMaterials = [];
+            Materials = [];
+            var versions = index == 0 ? original : (CUE4Parse.UE4.Versions.VersionContainer)original.Clone();
+            if (index != 0)
+            {
+                foreach (var (key, value) in original.Options) versions.Options[key] = value;
+                versions.Options["StaticMesh.HasVisibleInRayTracing"] = layout.VisibleInRayTracing;
+                versions.Options["StaticMesh.HasRayTracingGeometry"] = layout.RayTracingGeometry;
+                versions.Options["StaticMesh.HasSectionForceOpaque"] = layout.SectionForceOpaque;
+                if (index == early425) versions.Options["RawIndexBuffer.HasShouldExpandTo32Bit"] = false;
+            }
+            Ar.Versions = versions;
+            try
+            {
+                ReadRenderTail(Ar, validPos);
+                if (LayoutLooksValid(Ar, validPos) && (index != early425 || CheckIndexRanges()))
+                {
+                    if (index != early425) Volatile.Write(ref _layoutHint, index);
+                    return;
+                }
+                if (index != early425 && parsedButUnverified < 0) parsedButUnverified = index;
+                firstError ??= new CUE4Parse.UE4.Exceptions.ParserException(Ar, $"Static mesh layout '{layout.Name}' parsed but geometry is inconsistent");
+            }
+            catch (Exception ex) when (IsLayoutFailure(ex))
+            {
+                firstError ??= ex;
+            }
+            finally
+            {
+                Ar.Versions = original;
+            }
+        }
+
+        if (parsedButUnverified >= 0)
+        {
+            var layout = MeshLayouts[parsedButUnverified];
+            Ar.Position = tailStart;
+            var versions = parsedButUnverified == 0 ? original : (CUE4Parse.UE4.Versions.VersionContainer)original.Clone();
+            if (parsedButUnverified != 0)
+            {
+                foreach (var (key, value) in original.Options) versions.Options[key] = value;
+                versions.Options["StaticMesh.HasVisibleInRayTracing"] = layout.VisibleInRayTracing;
+                versions.Options["StaticMesh.HasRayTracingGeometry"] = layout.RayTracingGeometry;
+                versions.Options["StaticMesh.HasSectionForceOpaque"] = layout.SectionForceOpaque;
+            }
+            Ar.Versions = versions;
+            try { ReadRenderTail(Ar, validPos); return; }
+            finally { Ar.Versions = original; }
+        }
+
+        if (TryOtherMinLodLayout(Ar, validPos, tailStart)) return;
+
+        Ar.Position = tailStart;
+        RenderData = null;
+        if (firstError is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(firstError).Throw();
+        throw new CUE4Parse.UE4.Exceptions.ParserException(Ar, "No static mesh layout matched");
+    }
+
+    private static bool IsLayoutFailure(Exception ex) =>
+        ex is CUE4Parse.UE4.Exceptions.ParserException or InvalidDataException or EndOfStreamException
+            or ArgumentException or OverflowException or IndexOutOfRangeException or OutOfMemoryException;
+
+    private bool TryOtherMinLodLayout(FAssetArchive Ar, long validPos, long tailStart)
+    {
+        const string minLodOption = "StaticMesh.KeepMobileMinLODSettingOnDesktop";
+        var original = Ar.Versions;
+        var (render, statics, materials) = (RenderData, StaticMaterials, Materials);
+        var versions = (CUE4Parse.UE4.Versions.VersionContainer)original.Clone();
+        foreach (var (key, value) in original.Options) versions.Options[key] = value;
+        versions.Options[minLodOption] = !original[minLodOption];
+        var accepted = false;
+        try
+        {
+            Ar.Position = tailStart;
+            RenderData = null;
+            StaticMaterials = [];
+            Materials = [];
+            Ar.Versions = versions;
+            ReadRenderTail(Ar, validPos);
+            accepted = LayoutLooksValid(Ar, validPos);
+        }
+        catch (Exception ex) when (IsLayoutFailure(ex)) { }
+        finally
+        {
+            Ar.Versions = original;
+            if (!accepted) (RenderData, StaticMaterials, Materials) = (render, statics, materials);
+        }
+        return accepted;
+    }
+
+    private bool CheckIndexRanges()
+    {
+        foreach (var lod in RenderData!.LODs!)
+        {
+            if (lod.SkipLod) continue;
+            if (lod.Sections.Length == 0 || lod.PositionVertexBuffer?.Verts is null ||
+                lod.VertexBuffer?.NumVertices != lod.PositionVertexBuffer.NumVertices)
+                return false;
+            var buffer = lod.IndexBuffer!.Buffer!;
+            long covered = 0;
+            foreach (var section in lod.Sections)
+            {
+                var end = section.FirstIndex + 3 * section.NumTriangles;
+                covered += 3L * section.NumTriangles;
+                if (covered > buffer.Length) return false;
+                for (var i = section.FirstIndex; i < end; i++)
+                    if (buffer[i] < section.MinVertexIndex || buffer[i] > section.MaxVertexIndex) return false;
+            }
+            if (covered != buffer.Length) return false;
+        }
+        return true;
+    }
+
+    private bool LayoutLooksValid(FAssetArchive Ar, long validPos)
+    {
+        if (Ar.Position > validPos || Ar.Position > Ar.Length) return false;
+        var lods = RenderData?.LODs;
+        if (lods is null || lods.Length is 0 or > 16) return false;
+        var anyGeometry = false;
+        foreach (var lod in lods)
+        {
+            if (lod.SkipLod) continue;
+            var vertices = lod.PositionVertexBuffer?.NumVertices ?? 0;
+            var indices = lod.IndexBuffer?.Buffer?.Length ?? 0;
+            if (vertices <= 0 || indices <= 0 || indices % 3 != 0) return false;
+            foreach (var section in lod.Sections)
+            {
+                if (section.FirstIndex < 0 || section.NumTriangles < 0) return false;
+                if ((long)section.FirstIndex + (long)section.NumTriangles * 3 > indices) return false;
+                if (section.NumTriangles > 0 && (section.MinVertexIndex < 0 || section.MaxVertexIndex >= vertices || section.MinVertexIndex > section.MaxVertexIndex))
+                    return false;
+            }
+            anyGeometry = true;
+        }
+        return anyGeometry;
+    }
+
+    private void ReadRenderTail(FAssetArchive Ar, long validPos)
+    {
         if (bCooked)
         {
             RenderData = Ar.Game switch

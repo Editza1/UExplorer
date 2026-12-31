@@ -137,6 +137,10 @@ public class UsmapParser
         }
 
         Mappings = mappings;
+        mappings.RepairedProperties = UsmapRepair.Apply(mappings);
+        if (mappings.RepairedProperties > 0)
+            Log.Warning("Mapping {Name} lost weak object, set and class types when it was dumped. Restored {Count} properties. A mapping from another dumper is still the better fix.",
+                archive.Name, mappings.RepairedProperties);
         archive.Dispose();
     }
 }

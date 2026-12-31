@@ -10,7 +10,8 @@
 class FUExplorerPakSession
 {
 public:
-	/** Mounts with the current settings on a worker thread; OnDone runs on the game thread. */
+	/** Mounts with the current settings on a worker thread; OnDone runs on the game thread.
+	 *  If a mount is already in progress, OnDone is queued and invoked with the same result when it completes. */
 	static void MountAsync(TFunction<void(TSharedPtr<FJsonObject>)> OnDone);
 
 	static bool IsMounted()  { return bMounted; }

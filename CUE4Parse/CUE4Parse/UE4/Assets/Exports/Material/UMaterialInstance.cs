@@ -34,7 +34,8 @@ public class UMaterialInstance : UMaterialInterface
         BasePropertyOverrides = GetOrDefault<FMaterialInstanceBasePropertyOverrides>(nameof(BasePropertyOverrides));
         StaticParameters = GetOrDefault(nameof(StaticParameters), GetOrDefault<FStaticParameterSet>("StaticParametersRuntime"));
 
-        var bSavedCachedData = FUE5MainStreamObjectVersion.Get(Ar) >= FUE5MainStreamObjectVersion.Type.MaterialSavedCachedData && Ar.ReadBoolean();
+        var bSavedCachedData = FUE5MainStreamObjectVersion.Get(Ar) >= FUE5MainStreamObjectVersion.Type.MaterialSavedCachedData &&
+                               ReadSavedCachedDataFlag(Ar, validPos);
         if (bSavedCachedData)
         {
             CachedData = new FStructFallback(Ar, "MaterialInstanceCachedData");
@@ -105,6 +106,18 @@ public class UMaterialInstance : UMaterialInterface
             CustomGameData = Ar.ReadArray(() => new FRKWStaticSwitchParameter(Ar));
             Ar.Position += 4;
         }
+    }
+
+    // Early UE 5.0 branches (e.g. Fortnite 19.30) predate MaterialSavedCachedData while still using
+    // UE 5.0 release custom versions; reading the absent flag as a bool throws "Invalid bool value".
+    private static bool ReadSavedCachedDataFlag(FAssetArchive Ar, long validPos)
+    {
+        if (validPos - Ar.Position < sizeof(int)) return false;
+        var saved = Ar.Position;
+        var value = Ar.Read<int>();
+        if (value is 0 or 1) return value == 1;
+        Ar.Position = saved;
+        return false;
     }
 
     public override void GetParams(CMaterialParams2 parameters, EMaterialDepth depth)

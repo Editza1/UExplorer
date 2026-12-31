@@ -146,12 +146,19 @@ public static class NativeMaterialUniforms
             var isScalar = p.ParameterType is EMaterialParameterType.Scalar or EMaterialParameterType.StaticSwitch;
             var count = isScalar ? 1 : 4;
             var eval = ReadEval(constants, off, count);
+            var paramVal = p.ParameterType switch
+            {
+                EMaterialParameterType.Scalar or EMaterialParameterType.StaticSwitch => new[] { scalarParameter(evalEntry.ParameterIndex), scalarParameter(evalEntry.ParameterIndex), scalarParameter(evalEntry.ParameterIndex), scalarParameter(evalEntry.ParameterIndex) },
+                EMaterialParameterType.Vector or EMaterialParameterType.DoubleVector => ToArr(vectorParameter(evalEntry.ParameterIndex)),
+                _ => eval
+            };
+            static float[] ToArr(Vector4 v) => [v.X, v.Y, v.Z, v.W];
             float[] defVal = p.ParameterType switch
             {
                 EMaterialParameterType.Scalar => p.Value is float f ? [f, f, f, f] : [0f, 0f, 0f, 0f],
                 EMaterialParameterType.Vector when p.Value is FLinearColor lc => [lc.R, lc.G, lc.B, lc.A],
                 EMaterialParameterType.DoubleVector when p.Value is FVector4 v4 => [(float) v4.X, (float) v4.Y, (float) v4.Z, (float) v4.W],
-                _ => eval
+                _ => paramVal
             };
             var op = p.ParameterType switch
             {
@@ -161,7 +168,7 @@ public static class NativeMaterialUniforms
             };
             var node = new PreshaderAstNode(
                 op,
-                ConstValue: eval,
+                ConstValue: paramVal,
                 DefaultValue: defVal,
                 ParamName: hasName ? name : null,
                 ParamAssociation: assoc,
@@ -196,7 +203,7 @@ public static class NativeMaterialUniforms
             var eval = ReadEval(constants, off, count);
             var start = (int) h.OpcodeOffset;
             var end = Math.Min(start + (int) h.OpcodeSize, code.Length);
-            var root = EvaluateUe52Ast(set, code, start, end, names, eval, out var summary);
+            var root = EvaluateUe52Ast(set, code, start, end, names, scalarParameter, vectorParameter, eval, out var summary);
             result.Add(new PreshaderSlotAst(off, off / 16, (off % 16) / 4, count, count == 1, eval, summary, root));
         }
 
@@ -467,6 +474,8 @@ public static class NativeMaterialUniforms
         int start,
         int end,
         CUE4Parse.UE4.Objects.UObject.FName[] names,
+        Func<int, float> scalarParameter,
+        Func<int, Vector4> vectorParameter,
         float[] slotEvalFallback,
         out string summary)
     {
@@ -494,7 +503,9 @@ public static class NativeMaterialUniforms
                     if (ptr >= end) { ptr = end; break; }
                     var (vt, numComp, _) = ReadUe5PreshaderType(set, code, ref ptr, end);
                     var vals = ReadUe5ConstantPayload(vt, numComp, code, ref ptr, end);
-                    var f4 = new[] { vals.Length > 0 ? (float) vals[0] : 0f, vals.Length > 1 ? (float) vals[1] : 0f, vals.Length > 2 ? (float) vals[2] : 0f, vals.Length > 3 ? (float) vals[3] : 0f };
+                    var f4 = numComp == 1
+                        ? (vals.Length > 0 ? new[] { (float) vals[0], (float) vals[0], (float) vals[0], (float) vals[0] } : [0f, 0f, 0f, 0f])
+                        : new[] { vals.Length > 0 ? (float) vals[0] : 0f, vals.Length > 1 ? (float) vals[1] : 0f, vals.Length > 2 ? (float) vals[2] : 0f, vals.Length > 3 ? (float) vals[3] : 0f };
                     ops.Add("Const");
                     stack.Push(new PreshaderAstNode("Const", ConstValue: f4));
                     break;
@@ -516,15 +527,22 @@ public static class NativeMaterialUniforms
                         EMaterialParameterType.Vector or EMaterialParameterType.DoubleVector when valid => "VectorParam",
                         _ => "Const"
                     };
+                    float[] evalF = p is null
+                        ? slotEvalFallback
+                        : (isScalar
+                            ? new[] { scalarParameter(idx) }
+                            : new[] { vectorParameter(idx).X, vectorParameter(idx).Y, vectorParameter(idx).Z, vectorParameter(idx).W });
+                    if (evalF.Length == 1)
+                        evalF = [evalF[0], evalF[0], evalF[0], evalF[0]];
                     float[] defF = p?.ParameterType switch
                     {
                         EMaterialParameterType.Scalar when p.Value is float sf => [sf, sf, sf, sf],
                         EMaterialParameterType.Vector when p.Value is FLinearColor lc => [lc.R, lc.G, lc.B, lc.A],
                         EMaterialParameterType.DoubleVector when p.Value is FVector4 v4 => [(float) v4.X, (float) v4.Y, (float) v4.Z, (float) v4.W],
-                        _ => slotEvalFallback
+                        _ => evalF
                     };
                     ops.Add(valid ? $"{(isScalar ? "Scalar" : "Vec")}({pName})" : $"Param#{idx}");
-                    stack.Push(new PreshaderAstNode(astOp, ConstValue: slotEvalFallback, DefaultValue: defF, ParamName: valid ? pName : null, ParamAssociation: pAssoc, ParamIndex: pIndex, HasDynamicParam: astOp != "Const"));
+                    stack.Push(new PreshaderAstNode(astOp, ConstValue: evalF, DefaultValue: defF, ParamName: valid ? pName : null, ParamAssociation: pAssoc, ParamIndex: pIndex, HasDynamicParam: astOp != "Const"));
                     break;
                 }
                 case EPreshaderOpcodeUe52.Add:

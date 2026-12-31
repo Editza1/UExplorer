@@ -42,6 +42,8 @@
     <EmbeddedResource Include="Resources\ShaderHashedNames.json" />
     <None Remove="Resources\MogKeyPool.bin" />
     <EmbeddedResource Include="Resources\MogKeyPool.bin" />
+    <None Remove="Resources\UsmapTypeHints.txt" />
+    <EmbeddedResource Include="Resources\UsmapTypeHints.txt" />
   </ItemGroup>
 
   <PropertyGroup>

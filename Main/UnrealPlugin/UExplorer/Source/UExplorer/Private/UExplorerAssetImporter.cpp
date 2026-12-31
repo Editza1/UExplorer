@@ -29,9 +29,11 @@
 #include "Materials/MaterialExpressionWorldPosition.h"
 #include "Materials/MaterialExpressionConstant3Vector.h"
 #include "Materials/MaterialExpressionConstant4Vector.h"
+#include "Materials/MaterialExpressionStaticSwitchParameter.h"
 #include "Materials/MaterialExpressionComment.h"
 #include "MaterialEditingLibrary.h"
 #include "NiagaraSystem.h"
+#include "NiagaraParameterCollection.h"
 #include "NiagaraEmitter.h"
 #include "NiagaraSpriteRendererProperties.h"
 #include "NiagaraRibbonRendererProperties.h"
@@ -42,6 +44,7 @@
 #include "NiagaraGraph.h"
 #include "NiagaraNodeOutput.h"
 #include "NiagaraNodeFunctionCall.h"
+#include "NiagaraConstants.h"
 #include "NiagaraNodeAssignment.h"
 #include "NiagaraNodeCustomHlsl.h"
 #include "NiagaraScriptSource.h"
@@ -62,6 +65,8 @@
 #include "Curves/CurveLinearColorAtlas.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/SkeletalMesh.h"
+#include "Animation/SkeletalMeshActor.h"
+#include "Components/SkeletalMeshComponent.h"
 #include "Rendering/SkeletalMeshModel.h"
 #include "Rendering/SkeletalMeshLODModel.h"
 #include "Animation/Skeleton.h"
@@ -85,6 +90,14 @@
 #include "WorldPartition/WorldPartitionConverter.h"
 #include "Components/StaticMeshComponent.h"
 #include "Components/SplineMeshComponent.h"
+#include "PhysicsEngine/BodySetup.h"
+#include "PhysicsEngine/AggregateGeom.h"
+#include "PhysicsEngine/BodyInstance.h"
+#include "PhysicsEngine/BoxElem.h"
+#include "PhysicsEngine/SphereElem.h"
+#include "PhysicsEngine/SphylElem.h"
+#include "PhysicsEngine/TaperedCapsuleElem.h"
+#include "PhysicsEngine/ConvexElem.h"
 #include "VT/RuntimeVirtualTexture.h"
 #include "VT/RuntimeVirtualTextureVolume.h"
 #include "Components/RuntimeVirtualTextureComponent.h"
@@ -94,6 +107,8 @@
 #include "Engine/SimpleConstructionScript.h"
 #include "Engine/SCS_Node.h"
 #include "Kismet2/KismetEditorUtilities.h"
+#include "Misc/App.h"
+#include "Framework/Application/SlateApplication.h"
 #include "Components/PointLightComponent.h"
 #include "Components/SpotLightComponent.h"
 #include "Components/RectLightComponent.h"
@@ -127,9 +142,65 @@ static TAutoConsoleVariable<FString> CVarUExplorerTranslatorMode(
 
 static TAutoConsoleVariable<FString> CVarUExplorerNiagaraMode(
 	TEXT("uexplorer.NiagaraMode"),
-	TEXT("baked"),
-	TEXT("Niagara import backend: 'baked' (default NiagaraMotionBaker modules) or 'vmhlsl' (VectorVM->UNiagaraNodeCustomHlsl with baked fallback)."),
+	TEXT("vmhlsl"),
+	TEXT("Niagara import backend: 'vmhlsl' (default VectorVM->UNiagaraNodeCustomHlsl with automatic baked fallback) or 'baked' (NiagaraMotionBaker modules)."),
 	ECVF_Default);
+
+// UE 5.6-5.8 UMaterialEditingLibrary::DeleteAllMaterialExpressions() iterates the
+// live ExpressionCollection view while DeleteMaterialExpression() removes entries
+// from it, which can skip or invalidate entries when rebuilding an existing asset.
+// Copy first so every old expression is removed on all engine versions.
+static void ClearAllMaterialExpressionsSafe(UMaterial* Material)
+{
+	if (!Material)
+	{
+		return;
+	}
+	TArray<UMaterialExpression*> ToDelete;
+	for (UMaterialExpression* Expr : Material->GetExpressions())
+	{
+		if (Expr)
+		{
+			ToDelete.Add(Expr);
+		}
+	}
+	for (UMaterialExpression* Expr : ToDelete)
+	{
+		UMaterialEditingLibrary::DeleteMaterialExpression(Material, Expr);
+	}
+}
+
+// UE 5.7's AssetTools.cpp routes Interchange imports through Content Browser sync
+// (Interchange.FeatureFlags.Import.SyncToBrowser defaults to true) even in
+// commandlets with no Slate application, asserting on FSlateApplication::Get().
+// UE 5.8+ fixed this engine-side. Force the flag off around automated imports so
+// headless commandlet imports (texture/static mesh/skeletal mesh/audio) work on 5.7.
+struct FScopedDisableInterchangeBrowserSync
+{
+	IConsoleVariable* CVar = nullptr;
+	int32 PrevValue = 0;
+
+	FScopedDisableInterchangeBrowserSync()
+	{
+		if (IsRunningCommandlet() || !FSlateApplication::IsInitialized())
+		{
+			CVar = IConsoleManager::Get().FindConsoleVariable(TEXT("Interchange.FeatureFlags.Import.SyncToBrowser"));
+			if (CVar)
+			{
+				PrevValue = CVar->GetInt();
+				CVar->Set(0, ECVF_SetByCode);
+			}
+		}
+	}
+
+	~FScopedDisableInterchangeBrowserSync()
+	{
+		if (CVar)
+		{
+			CVar->Set(PrevValue, ECVF_SetByCode);
+		}
+	}
+};
 
 TSharedPtr<FJsonObject> FUExplorerAssetImporter::LoadJsonObjectFromFile(const FString& FilePath)
 {
@@ -433,6 +504,14 @@ bool FUExplorerAssetImporter::ImportManifestJson(const FString& JsonText)
 	{
 		return ImportCurveFromJson((*FilesObj)->GetStringField(TEXT("CurveJson"))) != nullptr;
 	}
+	if (Kind.Equals(TEXT("NiagaraParameterCollection"), ESearchCase::IgnoreCase))
+	{
+		return ImportNiagaraParameterCollectionFromJson((*FilesObj)->GetStringField(TEXT("NpcJson"))) != nullptr;
+	}
+	if (Kind.Equals(TEXT("NiagaraParameterCollectionInstance"), ESearchCase::IgnoreCase))
+	{
+		return ImportNiagaraParameterCollectionInstanceFromJson((*FilesObj)->GetStringField(TEXT("NpcInstanceJson"))) != nullptr;
+	}
 	if (Kind.Equals(TEXT("Niagara"), ESearchCase::IgnoreCase))
 	{
 		return ImportNiagaraFromJson((*FilesObj)->GetStringField(TEXT("NiagaraJson")));
@@ -472,9 +551,67 @@ bool FUExplorerAssetImporter::ImportManifestJson(const FString& JsonText)
 	{
 		return ImportTextureFromJson((*FilesObj)->GetStringField(TEXT("TextureJson"))) != nullptr;
 	}
+	if (Kind.Equals(TEXT("TextureData"), ESearchCase::IgnoreCase))
+	{
+		const FString TdPath = (*FilesObj)->GetStringField(TEXT("TextureDataJson"));
+		TSharedPtr<FJsonObject> TdObj = LoadJsonObjectFromFile(TdPath);
+		if (!TdObj.IsValid()) return false;
+		bool bImportedAny = false;
+		FString PathVal;
+		if (TdObj->TryGetStringField(TEXT("DiffuseJson"), PathVal) && !PathVal.IsEmpty())
+			bImportedAny |= ImportTextureFromJson(PathVal) != nullptr;
+		if (TdObj->TryGetStringField(TEXT("NormalJson"), PathVal) && !PathVal.IsEmpty())
+			bImportedAny |= ImportTextureFromJson(PathVal) != nullptr;
+		if (TdObj->TryGetStringField(TEXT("SpecularJson"), PathVal) && !PathVal.IsEmpty())
+			bImportedAny |= ImportTextureFromJson(PathVal) != nullptr;
+		if (TdObj->TryGetStringField(TEXT("OverrideMaterialJson"), PathVal) && !PathVal.IsEmpty())
+			bImportedAny |= ImportMaterialFromJson(PathVal) != nullptr;
+		return bImportedAny;
+	}
 
 	UE_LOG(LogUExplorerImporter, Warning, TEXT("Unhandled AssetKind in manifest: %s"), *Kind);
 	return false;
+}
+
+namespace
+{
+	// Per-import cache (active during World / mesh / Niagara / bulk calls) to avoid re-reading and
+	// re-importing the same multi-MB material.json, static mesh, texture, or Niagara files repeatedly.
+	TMap<FString, TWeakObjectPtr<UMaterialInterface>>* GActiveMaterialImportCache = nullptr;
+	TMap<FString, TWeakObjectPtr<UStaticMesh>>* GActiveStaticMeshImportCache = nullptr;
+	TMap<FString, TWeakObjectPtr<UTexture2D>>* GActiveTextureImportCache = nullptr;
+	TSet<FString>* GActiveNiagaraImportCache = nullptr;
+	bool GbInBatchImport = false;
+
+	struct FScopedMaterialImportCache
+	{
+		TMap<FString, TWeakObjectPtr<UMaterialInterface>> Map;
+		TMap<FString, TWeakObjectPtr<UStaticMesh>> MeshMap;
+		TMap<FString, TWeakObjectPtr<UTexture2D>> TexMap;
+		TSet<FString> NiagaraSet;
+		TMap<FString, TWeakObjectPtr<UMaterialInterface>>* Prev = nullptr;
+		TMap<FString, TWeakObjectPtr<UStaticMesh>>* PrevMesh = nullptr;
+		TMap<FString, TWeakObjectPtr<UTexture2D>>* PrevTex = nullptr;
+		TSet<FString>* PrevNiagara = nullptr;
+		bool bPrevBatch = false;
+		explicit FScopedMaterialImportCache(bool bSetBatch = true)
+		{
+			if (!GActiveMaterialImportCache) { Prev = GActiveMaterialImportCache; GActiveMaterialImportCache = &Map; }
+			if (!GActiveStaticMeshImportCache) { PrevMesh = GActiveStaticMeshImportCache; GActiveStaticMeshImportCache = &MeshMap; }
+			if (!GActiveTextureImportCache) { PrevTex = GActiveTextureImportCache; GActiveTextureImportCache = &TexMap; }
+			if (!GActiveNiagaraImportCache) { PrevNiagara = GActiveNiagaraImportCache; GActiveNiagaraImportCache = &NiagaraSet; }
+			bPrevBatch = GbInBatchImport;
+			if (bSetBatch) GbInBatchImport = true;
+		}
+		~FScopedMaterialImportCache()
+		{
+			if (GActiveMaterialImportCache == &Map) GActiveMaterialImportCache = Prev;
+			if (GActiveStaticMeshImportCache == &MeshMap) GActiveStaticMeshImportCache = PrevMesh;
+			if (GActiveTextureImportCache == &TexMap) GActiveTextureImportCache = PrevTex;
+			if (GActiveNiagaraImportCache == &NiagaraSet) GActiveNiagaraImportCache = PrevNiagara;
+			GbInBatchImport = bPrevBatch;
+		}
+	};
 }
 
 UTexture2D* FUExplorerAssetImporter::ImportTexturePng(const FString& PngFilePath, const FString& DestFolder, bool bIsNormalMap, bool bIsMask, bool bDeferPostEditChange, bool* OutWasNewlyImported)
@@ -490,8 +627,18 @@ UTexture2D* FUExplorerAssetImporter::ImportTexturePng(const FString& PngFilePath
 
 	const FString AssetName = SanitizeAssetName(FPaths::GetBaseFilename(PngFilePath));
 	const FString FullAssetPath = FString::Printf(TEXT("%s/%s.%s"), *DestFolder, *AssetName, *AssetName);
+	if (GActiveTextureImportCache)
+	{
+		if (const TWeakObjectPtr<UTexture2D>* CachedTex = GActiveTextureImportCache->Find(FullAssetPath))
+		{
+			if (CachedTex->IsValid())
+				return CachedTex->Get();
+		}
+	}
 	if (UTexture2D* Existing = LoadObject<UTexture2D>(nullptr, *FullAssetPath))
 	{
+		if (GActiveTextureImportCache)
+			GActiveTextureImportCache->Add(FullAssetPath, Existing);
 		return Existing;
 	}
 
@@ -501,6 +648,7 @@ UTexture2D* FUExplorerAssetImporter::ImportTexturePng(const FString& PngFilePath
 	ImportData->DestinationPath = DestFolder;
 	ImportData->Filenames.Add(PngFilePath);
 
+	FScopedDisableInterchangeBrowserSync ScopeDisableBrowserSync;
 	TArray<UObject*> Imported = AssetTools.ImportAssetsAutomated(ImportData);
 	for (UObject* Obj : Imported)
 	{
@@ -524,6 +672,8 @@ UTexture2D* FUExplorerAssetImporter::ImportTexturePng(const FString& PngFilePath
 			{
 				Tex->PostEditChange();
 			}
+			if (GActiveTextureImportCache)
+				GActiveTextureImportCache->Add(FullAssetPath, Tex);
 			return Tex;
 		}
 	}
@@ -811,51 +961,37 @@ UMaterialFunction* FUExplorerAssetImporter::ImportMaterialFunctionFromJson(const
 	MF->UpdateDependentFunctionCandidates();
 	MF->PostEditChange();
 	MF->MarkPackageDirty();
-	UEditorLoadingAndSavingUtils::SavePackages({ MF->GetOutermost() }, false);
+	if (!GbInBatchImport)
+	{
+		UEditorLoadingAndSavingUtils::SavePackages({ MF->GetOutermost() }, false);
+	}
 
 	UE_LOG(LogUExplorerImporter, Log, TEXT("Imported UMaterialFunction '%s' -> %s (%d expressions)"),
 		*AssetName, *FullPath, MF->GetExpressions().Num());
 	return MF;
 }
 
-namespace
-{
-	// Per-import cache (active only during ImportWorldFromJson / bulk calls) to avoid re-reading and
-	// re-parsing the same multi-MB material.json / static mesh files for every actor sharing an asset.
-	TMap<FString, TWeakObjectPtr<UMaterialInterface>>* GActiveMaterialImportCache = nullptr;
-	TMap<FString, TWeakObjectPtr<UStaticMesh>>* GActiveStaticMeshImportCache = nullptr;
+static TMap<FString, FString> GBuiltSwitchTreeSigs;
+static FString GActiveSwitchIndexOverride;
 
-	struct FScopedMaterialImportCache
+static FString ComputeSwitchIndexSignature(const TSharedPtr<FJsonObject>& IdxObj)
+{
+	if (!IdxObj.IsValid()) return FString();
+	const TArray<TSharedPtr<FJsonValue>>* Vars = nullptr;
+	if (!IdxObj->TryGetArrayField(TEXT("Variants"), Vars) || !Vars) return FString();
+	TArray<FString> Keys;
+	for (const TSharedPtr<FJsonValue>& V : *Vars)
 	{
-		TMap<FString, TWeakObjectPtr<UMaterialInterface>> Map;
-		TMap<FString, TWeakObjectPtr<UStaticMesh>> MeshMap;
-		TMap<FString, TWeakObjectPtr<UMaterialInterface>>* Prev = nullptr;
-		TMap<FString, TWeakObjectPtr<UStaticMesh>>* PrevMesh = nullptr;
-		FScopedMaterialImportCache()
+		if (const TSharedPtr<FJsonObject> VO = V.IsValid() ? V->AsObject() : nullptr)
 		{
-			if (!GActiveMaterialImportCache)
-			{
-				Prev = GActiveMaterialImportCache;
-				GActiveMaterialImportCache = &Map;
-			}
-			if (!GActiveStaticMeshImportCache)
-			{
-				PrevMesh = GActiveStaticMeshImportCache;
-				GActiveStaticMeshImportCache = &MeshMap;
-			}
+			FString PK, Nm;
+			VO->TryGetStringField(TEXT("PermKey"), PK);
+			VO->TryGetStringField(TEXT("Name"), Nm);
+			Keys.Add(PK + TEXT(":") + Nm);
 		}
-		~FScopedMaterialImportCache()
-		{
-			if (GActiveMaterialImportCache == &Map)
-			{
-				GActiveMaterialImportCache = Prev;
-			}
-			if (GActiveStaticMeshImportCache == &MeshMap)
-			{
-				GActiveStaticMeshImportCache = PrevMesh;
-			}
-		}
-	};
+	}
+	Keys.Sort();
+	return FString::Join(Keys, TEXT("|"));
 }
 
 UMaterialInterface* FUExplorerAssetImporter::ImportMaterialFromJson(const FString& MaterialJsonPath, bool bForceRebuild)
@@ -900,12 +1036,25 @@ UMaterialInterface* FUExplorerAssetImporter::ImportMaterialFromJson(const FStrin
 	const FString FallbackTexDestFolder = TEXT("/Game/UExplorer/Textures");
 	const FString FullPath = FString::Printf(TEXT("%s/%s.%s"), *DestFolder, *AssetName, *AssetName);
 
+	if (!bForceRebuild && GActiveMaterialImportCache)
+	{
+		if (const TWeakObjectPtr<UMaterialInterface>* Cached = GActiveMaterialImportCache->Find(FullPath))
+		{
+			if (Cached->IsValid())
+			{
+				GActiveMaterialImportCache->Add(MaterialJsonPath, Cached->Get());
+				return Cached->Get();
+			}
+		}
+	}
+
 	UMaterialInterface* Existing = LoadObject<UMaterialInterface>(nullptr, *FullPath);
 	if (Existing && !bForceRebuild)
 	{
 		if (GActiveMaterialImportCache)
 		{
 			GActiveMaterialImportCache->Add(MaterialJsonPath, Existing);
+			GActiveMaterialImportCache->Add(FullPath, Existing);
 		}
 		return Existing;
 	}
@@ -1141,11 +1290,14 @@ UMaterialInterface* FUExplorerAssetImporter::ImportMaterialFromJson(const FStrin
 		}
 	}
 
-	// 1b. Auto-export any referenced non-Engine MaterialFunctions that aren't in the UE project yet!
+	// 1b. Auto-export any referenced non-Engine MaterialFunctions that aren't in the UE project yet.
+	// Skip during batch/world/mesh imports: DXBC shader translation compiles materials directly without calling
+	// these SingleCallerStub functions, and synchronous host round-trips + SavePackages took >140s on 18.40 levels.
 	const TArray<TSharedPtr<FJsonValue>>* RefMfs = nullptr;
-	if (MatObj->TryGetArrayField(TEXT("ReferencedMaterialFunctions"), RefMfs) && RefMfs && RefMfs->Num() > 0)
+	if (!GbInBatchImport && MatObj->TryGetArrayField(TEXT("ReferencedMaterialFunctions"), RefMfs) && RefMfs && RefMfs->Num() > 0)
 	{
 		static TSet<FString> ActiveAutoExportMfs;
+		static TSet<FString> AttemptedAutoExportMfs;
 		for (const TSharedPtr<FJsonValue>& MfVal : *RefMfs)
 		{
 			const TSharedPtr<FJsonObject> MfRef = MfVal.IsValid() ? MfVal->AsObject() : nullptr;
@@ -1158,9 +1310,11 @@ UMaterialInterface* FUExplorerAssetImporter::ImportMaterialFromJson(const FStrin
 			const FString SafeMfName = SanitizeAssetName(MfName);
 			const FString MfDestFolder = PackagePathToDestFolder(MfPakPath, TEXT("/Game/UExplorer/MaterialFunctions"));
 			const FString FullMfPath = FString::Printf(TEXT("%s/%s.%s"), *MfDestFolder, *SafeMfName, *SafeMfName);
+			if (AttemptedAutoExportMfs.Contains(MfPakPath)) continue;
 			if (LoadObject<UMaterialFunction>(nullptr, *FullMfPath)) continue;
 			if (ActiveAutoExportMfs.Contains(MfPakPath)) continue;
 
+			AttemptedAutoExportMfs.Add(MfPakPath);
 			ActiveAutoExportMfs.Add(MfPakPath);
 			TSharedRef<FJsonObject> ExpReq = MakeShared<FJsonObject>();
 			ExpReq->SetStringField(TEXT("cmd"), TEXT("export"));
@@ -1186,8 +1340,61 @@ UMaterialInterface* FUExplorerAssetImporter::ImportMaterialFromJson(const FStrin
 	if (MatObj->TryGetBoolField(TEXT("IsMaterialInstance"), bIsMaterialInstance) && bIsMaterialInstance &&
 		MatObj->TryGetStringField(TEXT("ParentMaterialJson"), ParentMaterialJson) && !ParentMaterialJson.IsEmpty())
 	{
-		// Never force-rebuild an already-imported parent master when importing an MI; prevents repeated full shader recompiles.
-		if (UMaterialInterface* ParentMat = ImportMaterialFromJson(ParentMaterialJson, /*bForceRebuild=*/false))
+		FString SwitchIndexJson;
+		MatObj->TryGetStringField(TEXT("StaticSwitchIndexJson"), SwitchIndexJson);
+		bool bRebuildParentForSwitches = false;
+		FString DesiredSig;
+		if (!SwitchIndexJson.IsEmpty() && FPaths::FileExists(SwitchIndexJson))
+		{
+			TSharedPtr<FJsonObject> IdxObj = LoadJsonObjectFromFile(SwitchIndexJson);
+			const TArray<TSharedPtr<FJsonValue>>* Vars = nullptr;
+			if (IdxObj.IsValid() && IdxObj->TryGetArrayField(TEXT("Variants"), Vars) && Vars && Vars->Num() >= 2 && Vars->Num() <= 16)
+			{
+				DesiredSig = ComputeSwitchIndexSignature(IdxObj);
+				TSharedPtr<FJsonObject> ParentObj = LoadJsonObjectFromFile(ParentMaterialJson);
+				if (ParentObj.IsValid())
+				{
+					FString ParentPkg, ParentRawName;
+					ParentObj->TryGetStringField(TEXT("PackagePath"), ParentPkg);
+					ParentObj->TryGetStringField(TEXT("Name"), ParentRawName);
+					const FString ParentAssetName = SanitizeAssetName(ParentRawName);
+					const FString ParentDest = PackagePathToDestFolder(ParentPkg, TEXT("/Game/UExplorer/Materials"));
+					const FString ParentFullPath = FString::Printf(TEXT("%s/%s.%s"), *ParentDest, *ParentAssetName, *ParentAssetName);
+					const FString* BuiltSig = GBuiltSwitchTreeSigs.Find(ParentFullPath);
+					bool bSigMatches = (BuiltSig && *BuiltSig == DesiredSig);
+					if (!bSigMatches)
+					{
+						if (UMaterial* LoadedParentMat = LoadObject<UMaterial>(nullptr, *ParentFullPath))
+						{
+							for (UMaterialExpressionComment* Cmt : LoadedParentMat->GetExpressionCollection().EditorComments)
+							{
+								if (Cmt && Cmt->Text == (TEXT("UExplorerSwitchSig:") + DesiredSig))
+								{
+									bSigMatches = true;
+									GBuiltSwitchTreeSigs.Add(ParentFullPath, DesiredSig);
+									break;
+								}
+							}
+						}
+					}
+					if (!bSigMatches) bRebuildParentForSwitches = true;
+				}
+			}
+		}
+
+		UMaterialInterface* ParentMat = nullptr;
+		if (bRebuildParentForSwitches)
+		{
+			const FString PrevOverride = GActiveSwitchIndexOverride;
+			GActiveSwitchIndexOverride = SwitchIndexJson;
+			ParentMat = ImportMaterialFromJson(ParentMaterialJson, /*bForceRebuild=*/true);
+			GActiveSwitchIndexOverride = PrevOverride;
+		}
+		else
+		{
+			ParentMat = ImportMaterialFromJson(ParentMaterialJson, /*bForceRebuild=*/false);
+		}
+		if (ParentMat)
 		{
 			UMaterialInstanceConstant* MI = nullptr;
 			if (Existing)
@@ -1346,7 +1553,15 @@ UMaterialInterface* FUExplorerAssetImporter::ImportMaterialFromJson(const FStrin
 
 				bool bUsesVariantParent = ParentMaterialJson.Contains(TEXT("__Perm_"));
 				MatObj->TryGetBoolField(TEXT("UsesStaticVariantParent"), bUsesVariantParent);
-				if (!bUsesVariantParent && !ParentMaterialJson.Contains(TEXT("__Perm_")))
+				bool bParentHasSwitchNodes = false;
+				if (UMaterial* RootMat = ParentMat->GetMaterial())
+				{
+					for (UMaterialExpression* Expr : RootMat->GetExpressions())
+					{
+						if (Cast<UMaterialExpressionStaticSwitchParameter>(Expr)) { bParentHasSwitchNodes = true; break; }
+					}
+				}
+				if (bParentHasSwitchNodes || (!bUsesVariantParent && !ParentMaterialJson.Contains(TEXT("__Perm_"))))
 				{
 					const TSharedPtr<FJsonObject>* StaticSwitchOverrides = nullptr;
 					if (MatObj->TryGetObjectField(TEXT("StaticSwitchParameters"), StaticSwitchOverrides) && StaticSwitchOverrides)
@@ -1363,11 +1578,71 @@ UMaterialInterface* FUExplorerAssetImporter::ImportMaterialFromJson(const FStrin
 					}
 				}
 
+				const TSharedPtr<FJsonObject>* BaseOvObj = nullptr;
+				if (MatObj->TryGetObjectField(TEXT("BasePropertyOverrides"), BaseOvObj) && BaseOvObj && BaseOvObj->IsValid())
+				{
+					bool bOv = false;
+					if ((*BaseOvObj)->TryGetBoolField(TEXT("bOverride_BlendMode"), bOv) && bOv)
+					{
+						FString BmStr;
+						if ((*BaseOvObj)->TryGetStringField(TEXT("BlendMode"), BmStr))
+						{
+							MI->BasePropertyOverrides.bOverride_BlendMode = true;
+							if (BmStr.Contains(TEXT("Masked"))) MI->BasePropertyOverrides.BlendMode = BLEND_Masked;
+							else if (BmStr.Contains(TEXT("Translucent"))) MI->BasePropertyOverrides.BlendMode = BLEND_Translucent;
+							else if (BmStr.Contains(TEXT("Additive"))) MI->BasePropertyOverrides.BlendMode = BLEND_Additive;
+							else if (BmStr.Contains(TEXT("Modulate"))) MI->BasePropertyOverrides.BlendMode = BLEND_Modulate;
+							else if (BmStr.Contains(TEXT("AlphaComposite"))) MI->BasePropertyOverrides.BlendMode = BLEND_AlphaComposite;
+							else if (BmStr.Contains(TEXT("AlphaHoldout"))) MI->BasePropertyOverrides.BlendMode = BLEND_AlphaHoldout;
+							else MI->BasePropertyOverrides.BlendMode = BLEND_Opaque;
+						}
+					}
+					if ((*BaseOvObj)->TryGetBoolField(TEXT("bOverride_ShadingModel"), bOv) && bOv)
+					{
+						FString SmStr;
+						if ((*BaseOvObj)->TryGetStringField(TEXT("ShadingModel"), SmStr))
+						{
+							MI->BasePropertyOverrides.bOverride_ShadingModel = true;
+							if (SmStr.Contains(TEXT("Unlit"))) MI->BasePropertyOverrides.ShadingModel = MSM_Unlit;
+							else if (SmStr.Contains(TEXT("SubsurfaceProfile"))) MI->BasePropertyOverrides.ShadingModel = MSM_SubsurfaceProfile;
+							else if (SmStr.Contains(TEXT("Subsurface"))) MI->BasePropertyOverrides.ShadingModel = MSM_Subsurface;
+							else if (SmStr.Contains(TEXT("ClearCoat"))) MI->BasePropertyOverrides.ShadingModel = MSM_ClearCoat;
+							else if (SmStr.Contains(TEXT("TwoSidedFoliage"))) MI->BasePropertyOverrides.ShadingModel = MSM_TwoSidedFoliage;
+							else if (SmStr.Contains(TEXT("Cloth"))) MI->BasePropertyOverrides.ShadingModel = MSM_Cloth;
+							else if (SmStr.Contains(TEXT("Hair"))) MI->BasePropertyOverrides.ShadingModel = MSM_Hair;
+							else if (SmStr.Contains(TEXT("Eye"))) MI->BasePropertyOverrides.ShadingModel = MSM_Eye;
+							else MI->BasePropertyOverrides.ShadingModel = MSM_DefaultLit;
+						}
+					}
+					if ((*BaseOvObj)->TryGetBoolField(TEXT("bOverride_TwoSided"), bOv) && bOv)
+					{
+						bool bTs = false;
+						(*BaseOvObj)->TryGetBoolField(TEXT("TwoSided"), bTs);
+						MI->BasePropertyOverrides.bOverride_TwoSided = true;
+						MI->BasePropertyOverrides.TwoSided = bTs;
+					}
+					if ((*BaseOvObj)->TryGetBoolField(TEXT("bOverride_OpacityMaskClipValue"), bOv) && bOv)
+					{
+						double Clip = 0.3333;
+						(*BaseOvObj)->TryGetNumberField(TEXT("OpacityMaskClipValue"), Clip);
+						MI->BasePropertyOverrides.bOverride_OpacityMaskClipValue = true;
+						MI->BasePropertyOverrides.OpacityMaskClipValue = static_cast<float>(Clip);
+					}
+					if ((*BaseOvObj)->TryGetBoolField(TEXT("bOverride_CastDynamicShadowAsMasked"), bOv) && bOv)
+					{
+						bool bCast = false;
+						(*BaseOvObj)->TryGetBoolField(TEXT("CastDynamicShadowAsMasked"), bCast);
+						MI->BasePropertyOverrides.bOverride_CastDynamicShadowAsMasked = true;
+						MI->BasePropertyOverrides.bCastDynamicShadowAsMasked = bCast;
+					}
+				}
+
 				MI->PostEditChange();
 				MI->MarkPackageDirty();
 				if (GActiveMaterialImportCache)
 				{
 					GActiveMaterialImportCache->Add(MaterialJsonPath, MI);
+					GActiveMaterialImportCache->Add(FullPath, MI);
 				}
 				UE_LOG(LogUExplorerImporter, Log, TEXT("Imported Material Instance '%s' (Parent: '%s')"), *AssetName, *ParentMat->GetName());
 				return MI;
@@ -1385,7 +1660,7 @@ UMaterialInterface* FUExplorerAssetImporter::ImportMaterialFromJson(const FStrin
 			UE_LOG(LogUExplorerImporter, Warning, TEXT("Asset '%s' is a MaterialInstanceConstant but re-export expects UMaterial (static permutation); delete the old UE asset and re-export."), *FullPath);
 			return Existing;
 		}
-		UMaterialEditingLibrary::DeleteAllMaterialExpressions(NewMat);
+		ClearAllMaterialExpressionsSafe(NewMat);
 	}
 	else
 	{
@@ -1544,6 +1819,19 @@ UMaterialInterface* FUExplorerAssetImporter::ImportMaterialFromJson(const FStrin
 		{
 			NewMat->bUsedWithStaticLighting = true;
 		}
+#if !UE_VERSION_OLDER_THAN(5, 0, 0)
+		if (VertexShaderAsm.Contains(TEXT("FNanite")) || (MatObj->TryGetBoolField(TEXT("HasNanite"), bBoolProp) && bBoolProp))
+		{
+			NewMat->bUsedWithNanite = true;
+		}
+		else
+		{
+			FString SourceFactory;
+			MatObj->TryGetStringField(TEXT("PsVertexFactory"), SourceFactory);
+			if (SourceFactory.Contains(TEXT("Nanite")))
+				NewMat->bUsedWithNanite = true;
+		}
+#endif
 	}
 
 	// Prefer native C++ DXBC PixelShaderAsm -> UE5 Material Expression translator (or side-by-side Custom HLSL lifter)
@@ -1551,22 +1839,115 @@ UMaterialInterface* FUExplorerAssetImporter::ImportMaterialFromJson(const FStrin
 	{
 		const bool bUseHlslLifter = CVarUExplorerTranslatorMode.GetValueOnAnyThread().Equals(TEXT("hlsl"), ESearchCase::IgnoreCase)
 			|| FParse::Param(FCommandLine::Get(), TEXT("UExplorerHlslLifter"));
-		const bool bTranslated = bUseHlslLifter
-			? FUExplorerShaderTranslator::TranslateMaterialShaderCustomHlsl(NewMat, PixelShaderAsm, MatObj, ImportedTextures)
-			: FUExplorerShaderTranslator::TranslateMaterialShader(NewMat, PixelShaderAsm, MatObj, ImportedTextures, &ImportedAnyTextures);
+		bool bTranslated = false;
+
+		FString SwitchIdxToUse = GActiveSwitchIndexOverride;
+		if (SwitchIdxToUse.IsEmpty()) MatObj->TryGetStringField(TEXT("StaticSwitchIndexJson"), SwitchIdxToUse);
+		if (!bUseHlslLifter && !SwitchIdxToUse.IsEmpty() && FPaths::FileExists(SwitchIdxToUse))
+		{
+			TSharedPtr<FJsonObject> IdxObj = LoadJsonObjectFromFile(SwitchIdxToUse);
+			const TArray<TSharedPtr<FJsonValue>>* VarArr = nullptr;
+			if (IdxObj.IsValid() && IdxObj->TryGetArrayField(TEXT("Variants"), VarArr) && VarArr && VarArr->Num() >= 2 && VarArr->Num() <= 16)
+			{
+				TArray<FUExplorerShaderTranslator::FSwitchVariantInput> SwVars;
+				for (const TSharedPtr<FJsonValue>& VV : *VarArr)
+				{
+					const TSharedPtr<FJsonObject> VO = VV.IsValid() ? VV->AsObject() : nullptr;
+					if (!VO.IsValid()) continue;
+					FString VJsonPath;
+					if (!VO->TryGetStringField(TEXT("MaterialJsonPath"), VJsonPath) || !FPaths::FileExists(VJsonPath)) continue;
+					TSharedPtr<FJsonObject> VMatObj = LoadJsonObjectFromFile(VJsonPath);
+					if (!VMatObj.IsValid()) continue;
+					FUExplorerShaderTranslator::FSwitchVariantInput In;
+					VO->TryGetStringField(TEXT("PermKey"), In.PermKey);
+					VO->TryGetStringField(TEXT("Name"), In.Name);
+					VMatObj->TryGetStringField(TEXT("PixelShaderAsm"), In.PixelShaderAsm);
+					In.MatObj = VMatObj;
+					const TSharedPtr<FJsonObject>* SwObj = nullptr;
+					if (VO->TryGetObjectField(TEXT("StaticSwitchParameters"), SwObj) && SwObj)
+					{
+						for (const auto& KV : (*SwObj)->Values)
+						{
+							bool bSw = false;
+							if (KV.Value.IsValid() && KV.Value->TryGetBool(bSw)) In.Switches.Add(FString(KV.Key), bSw);
+						}
+					}
+					// Import any textures referenced exclusively by this switch branch.
+					const TSharedPtr<FJsonObject>* VTexs = nullptr;
+					const TSharedPtr<FJsonObject>* VTexPaths = nullptr;
+					VMatObj->TryGetObjectField(TEXT("TexturePaths"), VTexPaths);
+					if (VMatObj->TryGetObjectField(TEXT("Textures"), VTexs) && VTexs)
+					{
+						for (const auto& TP : (*VTexs)->Values)
+						{
+							const FString VTexName(TP.Key);
+							if (ImportedAnyTextures.Contains(VTexName)) continue;
+							FString VPng = TP.Value->AsString();
+							FString VTexPkg;
+							if (VTexPaths && (*VTexPaths).IsValid()) (*VTexPaths)->TryGetStringField(VTexName, VTexPkg);
+							bool bDummyNew = false;
+							const bool bIsNrm = VTexName.Contains(TEXT("Normal")) || VTexName.EndsWith(TEXT("_N"));
+							const bool bIsMsk = !bIsNrm && (VTexName.Contains(TEXT("_S")) || VTexName.Contains(TEXT("Mask")) || VTexName.Contains(TEXT("ARM")) || VTexName.Contains(TEXT("ORM")));
+							if (UTexture2D* VTex = ImportTexturePng(VPng, PackagePathToDestFolder(VTexPkg, FallbackTexDestFolder), bIsNrm, bIsMsk, /*bDeferPostEditChange=*/false, &bDummyNew))
+							{
+								ImportedTextures.Add(VTexName, VTex);
+								ImportedAnyTextures.Add(VTexName, VTex);
+							}
+						}
+					}
+					SwVars.Add(MoveTemp(In));
+				}
+				if (SwVars.Num() >= 2)
+				{
+					bTranslated = FUExplorerShaderTranslator::TranslateMaterialShaderWithSwitchVariants(NewMat, SwVars, ImportedTextures, &ImportedAnyTextures);
+					if (bTranslated)
+					{
+						const FString Sig = ComputeSwitchIndexSignature(IdxObj);
+						GBuiltSwitchTreeSigs.Add(FullPath, Sig);
+						if (UMaterialExpressionComment* SigCmt = NewObject<UMaterialExpressionComment>(NewMat))
+						{
+							SigCmt->Text = TEXT("UExplorerSwitchSig:") + Sig;
+							SigCmt->MaterialExpressionEditorX = -2000;
+							SigCmt->MaterialExpressionEditorY = -2000;
+							SigCmt->SizeX = 256;
+							SigCmt->SizeY = 64;
+							NewMat->GetExpressionCollection().AddComment(SigCmt);
+						}
+					}
+				}
+			}
+		}
+
+		if (!bTranslated)
+		{
+			bTranslated = bUseHlslLifter
+				? FUExplorerShaderTranslator::TranslateMaterialShaderCustomHlsl(NewMat, PixelShaderAsm, MatObj, ImportedTextures)
+				: FUExplorerShaderTranslator::TranslateMaterialShader(NewMat, PixelShaderAsm, MatObj, ImportedTextures, &ImportedAnyTextures);
+		}
 		if (bTranslated)
 		{
 			UMaterialEditingLibrary::RecompileMaterial(NewMat);
-			const FMaterialStatistics MatStats = UMaterialEditingLibrary::GetStatistics(NewMat);
-			if (MatStats.NumPixelShaderInstructions <= 0)
+			if (!GbInBatchImport || IsRunningCommandlet())
 			{
-				UE_LOG(LogUExplorerImporter, Warning, TEXT("[UExplorerBridge] Translated material '%s' reported 0 PS instructions after compile."), *NewMat->GetName());
-			}
-			else
-			{
-				UE_LOG(LogUExplorerImporter, Display, TEXT("[UExplorerBridge] Translated material '%s': VS=%d PS=%d Samplers=%d TexSamples=%d"),
-					*NewMat->GetName(), MatStats.NumVertexShaderInstructions, MatStats.NumPixelShaderInstructions,
-					MatStats.NumSamplers, MatStats.NumPixelTextureSamples);
+				const FMaterialStatistics MatStats = UMaterialEditingLibrary::GetStatistics(NewMat);
+				if (MatStats.NumPixelShaderInstructions <= 0)
+				{
+					if (FApp::CanEverRender())
+					{
+						UE_LOG(LogUExplorerImporter, Warning, TEXT("[UExplorerBridge] Translated material '%s' reported 0 PS instructions after compile."), *NewMat->GetName());
+					}
+					else
+					{
+						// GetStatistics() requires a renderer; in -nullrhi commandlets it always returns zero.
+						UE_LOG(LogUExplorerImporter, Display, TEXT("[UExplorerBridge] Translated material '%s' shader statistics unavailable (rendering disabled); see generated HLSL report."), *NewMat->GetName());
+					}
+				}
+				else
+				{
+					UE_LOG(LogUExplorerImporter, Display, TEXT("[UExplorerBridge] Translated material '%s': VS=%d PS=%d Samplers=%d TexSamples=%d"),
+						*NewMat->GetName(), MatStats.NumVertexShaderInstructions, MatStats.NumPixelShaderInstructions,
+						MatStats.NumSamplers, MatStats.NumPixelTextureSamples);
+				}
 			}
 			if (IsRunningCommandlet() || FParse::Param(FCommandLine::Get(), TEXT("UExplorerWriteReports")))
 			{
@@ -1578,6 +1959,7 @@ UMaterialInterface* FUExplorerAssetImporter::ImportMaterialFromJson(const FStrin
 			if (GActiveMaterialImportCache)
 			{
 				GActiveMaterialImportCache->Add(MaterialJsonPath, NewMat);
+				GActiveMaterialImportCache->Add(FullPath, NewMat);
 			}
 			return NewMat;
 		}
@@ -1821,7 +2203,15 @@ UMaterialInterface* FUExplorerAssetImporter::ImportMaterialFromJson(const FStrin
 	const FMaterialStatistics MatStats = UMaterialEditingLibrary::GetStatistics(NewMat);
 	if (MatStats.NumPixelShaderInstructions <= 0)
 	{
-		UE_LOG(LogTemp, Error, TEXT("[UExplorerBridge] Material '%s' failed to compile (0 PS instructions)."), *NewMat->GetName());
+		if (FApp::CanEverRender())
+		{
+			UE_LOG(LogTemp, Error, TEXT("[UExplorerBridge] Material '%s' failed to compile (0 PS instructions)."), *NewMat->GetName());
+		}
+		else
+		{
+			// GetStatistics() requires a renderer; in -nullrhi commandlets it always returns zero.
+			UE_LOG(LogUExplorerImporter, Display, TEXT("[UExplorerBridge] Material '%s' shader statistics unavailable (rendering disabled)."), *NewMat->GetName());
+		}
 	}
 	else
 	{
@@ -1954,6 +2344,7 @@ static int32 ResolveStaticMeshSlotIndex(UStaticMesh* Mesh, int32 OrigSlotIdx)
 
 UStaticMesh* FUExplorerAssetImporter::ImportStaticMeshFromJson(const FString& MeshJsonPath, bool bForceRebuild)
 {
+	FScopedMaterialImportCache LocalMeshCache(/*bSetBatch=*/true);
 	if (!bForceRebuild && GActiveStaticMeshImportCache)
 	{
 		if (const TWeakObjectPtr<UStaticMesh>* Cached = GActiveStaticMeshImportCache->Find(MeshJsonPath))
@@ -1997,6 +2388,7 @@ UStaticMesh* FUExplorerAssetImporter::ImportStaticMeshFromJson(const FString& Me
 		ImportData->DestinationPath = DestFolder;
 		ImportData->Filenames.Add(ObjFile);
 
+		FScopedDisableInterchangeBrowserSync ScopeDisableBrowserSync;
 		TArray<UObject*> Imported = AssetTools.ImportAssetsAutomated(ImportData);
 		for (UObject* Obj : Imported)
 		{
@@ -2013,6 +2405,24 @@ UStaticMesh* FUExplorerAssetImporter::ImportStaticMeshFromJson(const FString& Me
 		UE_LOG(LogUExplorerImporter, Warning, TEXT("ImportStaticMeshFromJson: failed to load/import '%s' (ObjFile='%s')"), *AssetName, *ObjFile);
 		return nullptr;
 	}
+
+	// Disable Nanite on imported OBJ/fallback meshes: older UE versions lack Nanite, and UE 5.x Nanite defaults
+	// can break fallback geometry, UVs, normals, WPO, or masked/translucent materials.
+#if !UE_VERSION_OLDER_THAN(5, 7, 0)
+	{
+		FMeshNaniteSettings NaniteCfg = Mesh->GetNaniteSettings();
+		if (NaniteCfg.bEnabled)
+		{
+			NaniteCfg.bEnabled = false;
+			Mesh->SetNaniteSettings(NaniteCfg);
+		}
+	}
+#elif !UE_VERSION_OLDER_THAN(5, 0, 0)
+	if (Mesh->NaniteSettings.bEnabled)
+	{
+		Mesh->NaniteSettings.bEnabled = false;
+	}
+#endif
 
 	bool bAppliedAttribs = false;
 	// Apply extra UV channels (UV1+, e.g. BaseSimple_4Layers layer index) & VertexColors from mesh_attribs.bin
@@ -2110,6 +2520,202 @@ UStaticMesh* FUExplorerAssetImporter::ImportStaticMeshFromJson(const FString& Me
 	}
 
 	if (bAppliedAttribs || bAssignedMats)
+	{
+		Mesh->PostEditChange();
+		Mesh->MarkPackageDirty();
+	}
+
+	bool bAppliedCollision = false;
+	// Rebuild simple collision (AggGeom) + collision trace/settings from mesh.json Collision.
+	if (const TSharedPtr<FJsonObject>* ColObjPtr = nullptr; MeshObj->TryGetObjectField(TEXT("Collision"), ColObjPtr) && ColObjPtr && ColObjPtr->IsValid())
+	{
+		const TSharedPtr<FJsonObject>& ColObj = *ColObjPtr;
+		auto ReadVec3 = [&](const TCHAR* Key, const FVector& Def) -> FVector
+		{
+			const TArray<TSharedPtr<FJsonValue>>* A = nullptr;
+			if (ColObj->TryGetArrayField(Key, A) && A && A->Num() >= 3)
+				return FVector((*A)[0]->AsNumber(), (*A)[1]->AsNumber(), (*A)[2]->AsNumber());
+			return Def;
+		};
+		auto ReadRot = [&](const TSharedPtr<FJsonObject>& Obj, const TCHAR* Key) -> FRotator
+		{
+			const TArray<TSharedPtr<FJsonValue>>* A = nullptr;
+			if (Obj->TryGetArrayField(Key, A) && A && A->Num() >= 3)
+				return FRotator((*A)[0]->AsNumber(), (*A)[1]->AsNumber(), (*A)[2]->AsNumber());
+			return FRotator::ZeroRotator;
+		};
+
+		Mesh->CreateBodySetup();
+		UBodySetup* BS = Mesh->GetBodySetup();
+		if (BS)
+		{
+			BS->Modify();
+			BS->AggGeom.SphereElems.Reset();
+			BS->AggGeom.BoxElems.Reset();
+			BS->AggGeom.SphylElems.Reset();
+			BS->AggGeom.ConvexElems.Reset();
+			BS->AggGeom.TaperedCapsuleElems.Reset();
+
+			auto ReadShapeCommon = [](const TSharedPtr<FJsonObject>& Obj, FKShapeElem& Elem)
+			{
+				FString ElemName;
+				if (Obj->TryGetStringField(TEXT("Name"), ElemName) && !ElemName.IsEmpty())
+					Elem.SetName(FName(*ElemName));
+				double Num = 0.0;
+				if (Obj->TryGetNumberField(TEXT("RestOffset"), Num)) Elem.RestOffset = static_cast<float>(Num);
+				bool bMass = true;
+				if (Obj->TryGetBoolField(TEXT("bContributeToMass"), bMass)) Elem.SetContributeToMass(bMass);
+				if (Obj->TryGetNumberField(TEXT("CollisionEnabled"), Num))
+					Elem.SetCollisionEnabled(static_cast<ECollisionEnabled::Type>(static_cast<uint8>(Num)));
+			};
+
+			const TArray<TSharedPtr<FJsonValue>>* Arr = nullptr;
+			if (ColObj->TryGetArrayField(TEXT("Boxes"), Arr) && Arr)
+			{
+				for (const TSharedPtr<FJsonValue>& V : *Arr)
+				{
+					const TSharedPtr<FJsonObject> O = V->AsObject();
+					if (!O.IsValid()) continue;
+					FKBoxElem E;
+					ReadShapeCommon(O, E);
+					E.Center = ReadVec3(TEXT("Center"), FVector::ZeroVector);
+					E.Rotation = ReadRot(O, TEXT("Rotation"));
+					double N = 0.0;
+					if (O->TryGetNumberField(TEXT("X"), N)) E.X = static_cast<float>(N);
+					if (O->TryGetNumberField(TEXT("Y"), N)) E.Y = static_cast<float>(N);
+					if (O->TryGetNumberField(TEXT("Z"), N)) E.Z = static_cast<float>(N);
+					BS->AggGeom.BoxElems.Add(E);
+				}
+			}
+			if (ColObj->TryGetArrayField(TEXT("Spheres"), Arr) && Arr)
+			{
+				for (const TSharedPtr<FJsonValue>& V : *Arr)
+				{
+					const TSharedPtr<FJsonObject> O = V->AsObject();
+					if (!O.IsValid()) continue;
+					FKSphereElem E;
+					ReadShapeCommon(O, E);
+					E.Center = ReadVec3(TEXT("Center"), FVector::ZeroVector);
+					double N = 0.0;
+					if (O->TryGetNumberField(TEXT("Radius"), N)) E.Radius = static_cast<float>(N);
+					BS->AggGeom.SphereElems.Add(E);
+				}
+			}
+			if (ColObj->TryGetArrayField(TEXT("Capsules"), Arr) && Arr)
+			{
+				for (const TSharedPtr<FJsonValue>& V : *Arr)
+				{
+					const TSharedPtr<FJsonObject> O = V->AsObject();
+					if (!O.IsValid()) continue;
+					FKSphylElem E;
+					ReadShapeCommon(O, E);
+					E.Center = ReadVec3(TEXT("Center"), FVector::ZeroVector);
+					E.Rotation = ReadRot(O, TEXT("Rotation"));
+					double N = 0.0;
+					if (O->TryGetNumberField(TEXT("Radius"), N)) E.Radius = static_cast<float>(N);
+					if (O->TryGetNumberField(TEXT("Length"), N)) E.Length = static_cast<float>(N);
+					BS->AggGeom.SphylElems.Add(E);
+				}
+			}
+			if (ColObj->TryGetArrayField(TEXT("TaperedCapsules"), Arr) && Arr)
+			{
+				for (const TSharedPtr<FJsonValue>& V : *Arr)
+				{
+					const TSharedPtr<FJsonObject> O = V->AsObject();
+					if (!O.IsValid()) continue;
+					FKTaperedCapsuleElem E;
+					ReadShapeCommon(O, E);
+					E.Center = ReadVec3(TEXT("Center"), FVector::ZeroVector);
+					E.Rotation = ReadRot(O, TEXT("Rotation"));
+					double N = 0.0;
+					if (O->TryGetNumberField(TEXT("Radius0"), N)) E.Radius0 = static_cast<float>(N);
+					if (O->TryGetNumberField(TEXT("Radius1"), N)) E.Radius1 = static_cast<float>(N);
+					if (O->TryGetNumberField(TEXT("Length"), N)) E.Length = static_cast<float>(N);
+					BS->AggGeom.TaperedCapsuleElems.Add(E);
+				}
+			}
+			if (ColObj->TryGetArrayField(TEXT("Convex"), Arr) && Arr)
+			{
+				for (const TSharedPtr<FJsonValue>& V : *Arr)
+				{
+					const TSharedPtr<FJsonObject> O = V->AsObject();
+					if (!O.IsValid()) continue;
+					FKConvexElem E;
+					ReadShapeCommon(O, E);
+					const TArray<TSharedPtr<FJsonValue>>* Verts = nullptr;
+					if (O->TryGetArrayField(TEXT("VertexData"), Verts) && Verts)
+					{
+						const int32 NumVerts = Verts->Num() / 3;
+						E.VertexData.Reserve(NumVerts);
+						for (int32 vi = 0; vi < NumVerts; ++vi)
+						{
+							E.VertexData.Add(FVector(
+								(*Verts)[vi * 3]->AsNumber(),
+								(*Verts)[vi * 3 + 1]->AsNumber(),
+								(*Verts)[vi * 3 + 2]->AsNumber()));
+						}
+					}
+					const TArray<TSharedPtr<FJsonValue>>* Idx = nullptr;
+					if (O->TryGetArrayField(TEXT("IndexData"), Idx) && Idx)
+					{
+						E.IndexData.Reserve(Idx->Num());
+						for (const TSharedPtr<FJsonValue>& IV : *Idx)
+							E.IndexData.Add(static_cast<int32>(IV->AsNumber()));
+					}
+					const TSharedPtr<FJsonObject>* XfObj = nullptr;
+					if (O->TryGetObjectField(TEXT("Transform"), XfObj) && XfObj && XfObj->IsValid())
+					{
+						auto ReadV3 = [&](const TCHAR* Key, const FVector& Def) -> FVector
+						{
+							const TArray<TSharedPtr<FJsonValue>>* A = nullptr;
+							if ((*XfObj)->TryGetArrayField(Key, A) && A && A->Num() >= 3)
+								return FVector((*A)[0]->AsNumber(), (*A)[1]->AsNumber(), (*A)[2]->AsNumber());
+							return Def;
+						};
+						FVector Loc = ReadV3(TEXT("Location"), FVector::ZeroVector);
+						FVector Scl = ReadV3(TEXT("Scale3D"), FVector::OneVector);
+						FQuat Rot = FQuat::Identity;
+						const TArray<TSharedPtr<FJsonValue>>* QA = nullptr;
+						if ((*XfObj)->TryGetArrayField(TEXT("Rotation"), QA) && QA && QA->Num() >= 4)
+							Rot = FQuat((*QA)[0]->AsNumber(), (*QA)[1]->AsNumber(), (*QA)[2]->AsNumber(), (*QA)[3]->AsNumber());
+						E.SetTransform(FTransform(Rot, Loc, Scl));
+					}
+					E.UpdateElemBox();
+					BS->AggGeom.ConvexElems.Add(E);
+				}
+			}
+
+			double Num = 0.0;
+			if (ColObj->TryGetNumberField(TEXT("CollisionTraceFlag"), Num))
+				BS->CollisionTraceFlag = static_cast<ECollisionTraceFlag>(static_cast<int32>(Num));
+			bool bDbl = false;
+			if (ColObj->TryGetBoolField(TEXT("DoubleSidedGeometry"), bDbl))
+				BS->bDoubleSidedGeometry = bDbl;
+
+			// DefaultInstance: profile name, collision enabled, object type.
+			// Apply explicit values first, then the profile last (mirrors UE's FixupData -> LoadProfileData):
+			// a valid profile owns/derives CollisionEnabled/ObjectType/Responses while keeping the profile name;
+			// an unknown profile falls back to Custom without discarding the explicit values above.
+			if (ColObj->TryGetNumberField(TEXT("CollisionEnabled"), Num))
+				BS->DefaultInstance.SetCollisionEnabled(static_cast<ECollisionEnabled::Type>(static_cast<uint8>(Num)));
+			Num = 0.0;
+			if (ColObj->TryGetNumberField(TEXT("ObjectType"), Num))
+				BS->DefaultInstance.SetObjectType(static_cast<ECollisionChannel>(static_cast<uint8>(Num)));
+			bool bSim = false;
+			if (ColObj->TryGetBoolField(TEXT("SimulatePhysics"), bSim))
+				BS->DefaultInstance.bSimulatePhysics = bSim;
+			FString Profile;
+			if (ColObj->TryGetStringField(TEXT("CollisionProfileName"), Profile) && !Profile.IsEmpty())
+				BS->DefaultInstance.SetCollisionProfileName(FName(*Profile));
+
+			BS->InvalidatePhysicsData();
+			BS->CreatePhysicsMeshes();
+			BS->MarkPackageDirty();
+			bAppliedCollision = true;
+		}
+	}
+
+	if (bAppliedAttribs || bAssignedMats || bAppliedCollision)
 	{
 		Mesh->PostEditChange();
 		Mesh->MarkPackageDirty();
@@ -2375,9 +2981,12 @@ USkeletalMesh* FUExplorerAssetImporter::ImportSkeletalMeshFromJson(const FString
 		FString BoneStr(Conv.Length(), Conv.Get());
 		if (BoneStr.IsEmpty()) BoneStr = FString::Printf(TEXT("Bone_%d"), i);
 		const int32 Parent = ReadI32();
-		const FVector Pos(ReadF32(), ReadF32(), ReadF32());
-		const FQuat Rot(ReadF32(), ReadF32(), ReadF32(), ReadF32());
-		const FVector Scl(ReadF32(), ReadF32(), ReadF32());
+		const float PX = ReadF32(), PY = ReadF32(), PZ = ReadF32();
+		const float RX = ReadF32(), RY = ReadF32(), RZ = ReadF32(), RW = ReadF32();
+		const float SX = ReadF32(), SY = ReadF32(), SZ = ReadF32();
+		const FVector Pos(PX, PY, PZ);
+		const FQuat Rot(RX, RY, RZ, RW);
+		const FVector Scl(SX, SY, SZ);
 		Bones.Add({ FName(*BoneStr), (i == 0 ? INDEX_NONE : Parent), FTransform(Rot.GetNormalized(), Pos, Scl) });
 	}
 
@@ -2396,10 +3005,14 @@ USkeletalMesh* FUExplorerAssetImporter::ImportSkeletalMeshFromJson(const FString
 	{
 		if (!CanRead(49)) return nullptr;
 		FVertRec V;
-		V.Pos = FVector3f(ReadF32(), ReadF32(), ReadF32());
-		V.Normal = FVector3f(ReadF32(), ReadF32(), ReadF32());
-		V.Tangent = FVector4f(ReadF32(), ReadF32(), ReadF32(), ReadF32());
-		V.UV0 = FVector2f(ReadF32(), ReadF32());
+		const float VX = ReadF32(), VY = ReadF32(), VZ = ReadF32();
+		const float NX = ReadF32(), NY = ReadF32(), NZ = ReadF32();
+		const float TX = ReadF32(), TY = ReadF32(), TZ = ReadF32(), TW = ReadF32();
+		const float U0 = ReadF32(), V0 = ReadF32();
+		V.Pos = FVector3f(VX, VY, VZ);
+		V.Normal = FVector3f(NX, NY, NZ);
+		V.Tangent = FVector4f(TX, TY, TZ, TW);
+		V.UV0 = FVector2f(U0, V0);
 		const uint8 NumInf = ReadU8();
 		if (!CanRead(NumInf * 6)) return nullptr;
 		V.Weights.Reserve(NumInf);
@@ -2423,7 +3036,10 @@ USkeletalMesh* FUExplorerAssetImporter::ImportSkeletalMeshFromJson(const FString
 		if (!CanRead(VertCount * 8)) return nullptr;
 		ExtraUvs[c].Reserve(VertCount);
 		for (int32 v = 0; v < VertCount; ++v)
-			ExtraUvs[c].Add(FVector2f(ReadF32(), ReadF32()));
+		{
+			const float EU = ReadF32(), EV = ReadF32();
+			ExtraUvs[c].Add(FVector2f(EU, EV));
+		}
 	}
 
 	TArray<FColor> VColors;
@@ -2658,8 +3274,215 @@ USkeletalMesh* FUExplorerAssetImporter::ImportSkeletalMeshFromJson(const FString
 	return Mesh;
 }
 
+namespace
+{
+	FNiagaraTypeDefinition ResolveNiagaraParamTypeDef(const FString& PType)
+	{
+		if (PType.Contains(TEXT("Bool"), ESearchCase::IgnoreCase)) return FNiagaraTypeDefinition::GetBoolDef();
+		if (PType.Contains(TEXT("Int"), ESearchCase::IgnoreCase)) return FNiagaraTypeDefinition::GetIntDef();
+		if (PType.Contains(TEXT("Vector2"), ESearchCase::IgnoreCase)) return FNiagaraTypeDefinition::GetVec2Def();
+		if (PType.Contains(TEXT("LinearColor"), ESearchCase::IgnoreCase)) return FNiagaraTypeDefinition::GetColorDef();
+		if (PType.Contains(TEXT("Vector4"), ESearchCase::IgnoreCase)) return FNiagaraTypeDefinition::GetVec4Def();
+		if (PType.Contains(TEXT("Quat"), ESearchCase::IgnoreCase)) return FNiagaraTypeDefinition::GetQuatDef();
+		if (PType.EndsWith(TEXT("Position"), ESearchCase::IgnoreCase)) return FNiagaraTypeDefinition::GetPositionDef();
+		if (PType.Contains(TEXT("Vector3"), ESearchCase::IgnoreCase) || PType.EndsWith(TEXT("Vector"), ESearchCase::IgnoreCase)) return FNiagaraTypeDefinition::GetVec3Def();
+		if (PType.Contains(TEXT("Float"), ESearchCase::IgnoreCase) || PType.Contains(TEXT("Double"), ESearchCase::IgnoreCase)) return FNiagaraTypeDefinition::GetFloatDef();
+		return FNiagaraTypeDefinition();
+	}
+
+	void ApplyJsonValToNiagaraStore(FNiagaraParameterStore& Store, const FNiagaraVariable& Var, const TSharedPtr<FJsonValue>& RawVal)
+	{
+		if (!RawVal.IsValid() || RawVal->IsNull()) return;
+		const FNiagaraTypeDefinition VarType = Var.GetType();
+		const TArray<TSharedPtr<FJsonValue>>* Arr = nullptr;
+		if (VarType == FNiagaraTypeDefinition::GetFloatDef() && RawVal->Type == EJson::Number)
+			Store.SetParameterValue<float>(static_cast<float>(RawVal->AsNumber()), Var, true);
+		else if (VarType == FNiagaraTypeDefinition::GetBoolDef())
+		{
+			const bool bV = (RawVal->Type == EJson::Boolean) ? RawVal->AsBool() : (RawVal->AsNumber() != 0.0);
+			Store.SetParameterValue<FNiagaraBool>(FNiagaraBool(bV), Var, true);
+		}
+		else if (VarType == FNiagaraTypeDefinition::GetIntDef() && RawVal->Type == EJson::Number)
+			Store.SetParameterValue<int32>(static_cast<int32>(RawVal->AsNumber()), Var, true);
+		else if (VarType == FNiagaraTypeDefinition::GetVec2Def() && RawVal->TryGetArray(Arr) && Arr && Arr->Num() >= 2)
+			Store.SetParameterValue<FVector2f>(FVector2f(static_cast<float>((*Arr)[0]->AsNumber()), static_cast<float>((*Arr)[1]->AsNumber())), Var, true);
+		else if (VarType == FNiagaraTypeDefinition::GetColorDef() && RawVal->TryGetArray(Arr) && Arr && Arr->Num() >= 4)
+			Store.SetParameterValue<FLinearColor>(FLinearColor(static_cast<float>((*Arr)[0]->AsNumber()), static_cast<float>((*Arr)[1]->AsNumber()), static_cast<float>((*Arr)[2]->AsNumber()), static_cast<float>((*Arr)[3]->AsNumber())), Var, true);
+		else if (VarType == FNiagaraTypeDefinition::GetVec4Def() && RawVal->TryGetArray(Arr) && Arr && Arr->Num() >= 4)
+			Store.SetParameterValue<FVector4f>(FVector4f(static_cast<float>((*Arr)[0]->AsNumber()), static_cast<float>((*Arr)[1]->AsNumber()), static_cast<float>((*Arr)[2]->AsNumber()), static_cast<float>((*Arr)[3]->AsNumber())), Var, true);
+		else if (VarType == FNiagaraTypeDefinition::GetQuatDef() && RawVal->TryGetArray(Arr) && Arr && Arr->Num() >= 4)
+			Store.SetParameterValue<FQuat4f>(FQuat4f(static_cast<float>((*Arr)[0]->AsNumber()), static_cast<float>((*Arr)[1]->AsNumber()), static_cast<float>((*Arr)[2]->AsNumber()), static_cast<float>((*Arr)[3]->AsNumber())), Var, true);
+		else if (VarType == FNiagaraTypeDefinition::GetPositionDef() && RawVal->TryGetArray(Arr) && Arr && Arr->Num() >= 3)
+			Store.SetParameterValue<FNiagaraPosition>(FNiagaraPosition(static_cast<float>((*Arr)[0]->AsNumber()), static_cast<float>((*Arr)[1]->AsNumber()), static_cast<float>((*Arr)[2]->AsNumber())), Var, true);
+		else if (VarType == FNiagaraTypeDefinition::GetVec3Def() && RawVal->TryGetArray(Arr) && Arr && Arr->Num() >= 3)
+			Store.SetParameterValue<FVector3f>(FVector3f(static_cast<float>((*Arr)[0]->AsNumber()), static_cast<float>((*Arr)[1]->AsNumber()), static_cast<float>((*Arr)[2]->AsNumber())), Var, true);
+	}
+}
+
+UObject* FUExplorerAssetImporter::ImportNiagaraParameterCollectionFromJson(const FString& NpcJsonPath)
+{
+	TSharedPtr<FJsonObject> Root = LoadJsonObjectFromFile(NpcJsonPath);
+	if (!Root.IsValid()) return nullptr;
+
+	const FString AssetName = SanitizeAssetName(Root->GetStringField(TEXT("Name")));
+	FString PkgPath, NsName;
+	Root->TryGetStringField(TEXT("PackagePath"), PkgPath);
+	Root->TryGetStringField(TEXT("Namespace"), NsName);
+	const FString DestFolder = PackagePathToDestFolder(PkgPath, TEXT("/Game/UExplorer/Niagara"));
+	const FString PackageName = FString::Printf(TEXT("%s/%s"), *DestFolder, *AssetName);
+	const FString FullPath = FString::Printf(TEXT("%s.%s"), *PackageName, *AssetName);
+
+	UNiagaraParameterCollection* Npc = LoadObject<UNiagaraParameterCollection>(nullptr, *FullPath, nullptr, LOAD_NoWarn | LOAD_Quiet);
+	bool bCreated = false;
+	if (!Npc)
+	{
+		UPackage* Pkg = CreatePackage(*PackageName);
+		Pkg->FullyLoad();
+		Npc = NewObject<UNiagaraParameterCollection>(Pkg, *AssetName, RF_Public | RF_Standalone | RF_Transactional);
+		bCreated = true;
+	}
+	if (!Npc) return nullptr;
+	Npc->Modify();
+
+	if (!NsName.IsEmpty())
+	{
+		if (FNameProperty* NsProp = FindFProperty<FNameProperty>(UNiagaraParameterCollection::StaticClass(), TEXT("Namespace")))
+		{
+			NsProp->SetPropertyValue_InContainer(Npc, FName(*NsName));
+		}
+	}
+
+	Npc->GetParameters().Empty();
+	UNiagaraParameterCollectionInstance* DefInst = Npc->GetDefaultInstance();
+	if (DefInst) DefInst->Empty();
+
+	const TArray<TSharedPtr<FJsonValue>>* ParamsArr = nullptr;
+	int32 AddedCount = 0;
+	if (Root->TryGetArrayField(TEXT("Parameters"), ParamsArr) && ParamsArr)
+	{
+		for (const TSharedPtr<FJsonValue>& PV : *ParamsArr)
+		{
+			const TSharedPtr<FJsonObject> PObj = PV.IsValid() ? PV->AsObject() : nullptr;
+			if (!PObj.IsValid()) continue;
+			FString PName, PType;
+			if (!PObj->TryGetStringField(TEXT("Name"), PName) || PName.IsEmpty()) continue;
+			PObj->TryGetStringField(TEXT("Type"), PType);
+			const FNiagaraTypeDefinition VarType = ResolveNiagaraParamTypeDef(PType);
+			if (!VarType.IsValid()) continue;
+
+			// Strip any existing "NPC.<Namespace>." prefix before ConditionalAddFullNamespace so renamed namespaces don't double-prefix.
+			FString FriendlyName = PName;
+			if (FriendlyName.StartsWith(TEXT("NPC."), ESearchCase::IgnoreCase))
+			{
+				FString AfterNpc = FriendlyName.Mid(4);
+				int32 DotIdx = INDEX_NONE;
+				if (AfterNpc.FindChar(TEXT('.'), DotIdx))
+					FriendlyName = AfterNpc.Mid(DotIdx + 1);
+			}
+			const FName FullParamName = Npc->ConditionalAddFullNamespace(FName(*FriendlyName));
+			const FNiagaraVariable Var(VarType, FullParamName);
+			Npc->AddParameter(Var);
+			++AddedCount;
+			if (DefInst)
+			{
+				FNiagaraParameterStore& Store = DefInst->GetParameterStore();
+				Store.AddParameter(Var, true, false);
+				ApplyJsonValToNiagaraStore(Store, Var, PObj->TryGetField(TEXT("Value")));
+			}
+		}
+	}
+
+	if (DefInst)
+	{
+		DefInst->SetParent(Npc);
+		DefInst->GetParameterStore().PostLoad(DefInst);
+	}
+	Npc->RefreshCompileId();
+	if (bCreated) FAssetRegistryModule::AssetCreated(Npc);
+	Npc->PostEditChange();
+	Npc->MarkPackageDirty();
+	UEditorLoadingAndSavingUtils::SavePackages({ Npc->GetOutermost() }, false);
+	UE_LOG(LogUExplorerImporter, Display, TEXT("Imported NiagaraParameterCollection '%s' (ns='%s', %d params)"), *Npc->GetPathName(), *NsName, AddedCount);
+	return Npc;
+}
+
+UObject* FUExplorerAssetImporter::ImportNiagaraParameterCollectionInstanceFromJson(const FString& NpciJsonPath)
+{
+	TSharedPtr<FJsonObject> Root = LoadJsonObjectFromFile(NpciJsonPath);
+	if (!Root.IsValid()) return nullptr;
+
+	const FString AssetName = SanitizeAssetName(Root->GetStringField(TEXT("Name")));
+	FString PkgPath, ParentNpcJson;
+	Root->TryGetStringField(TEXT("PackagePath"), PkgPath);
+	Root->TryGetStringField(TEXT("ParentNpcJson"), ParentNpcJson);
+	const FString DestFolder = PackagePathToDestFolder(PkgPath, TEXT("/Game/UExplorer/Niagara"));
+	const FString PackageName = FString::Printf(TEXT("%s/%s"), *DestFolder, *AssetName);
+	const FString FullPath = FString::Printf(TEXT("%s.%s"), *PackageName, *AssetName);
+
+	UNiagaraParameterCollection* ParentNpc = nullptr;
+	if (!ParentNpcJson.IsEmpty() && FPaths::FileExists(ParentNpcJson))
+		ParentNpc = Cast<UNiagaraParameterCollection>(ImportNiagaraParameterCollectionFromJson(ParentNpcJson));
+
+	UNiagaraParameterCollectionInstance* Inst = LoadObject<UNiagaraParameterCollectionInstance>(nullptr, *FullPath, nullptr, LOAD_NoWarn | LOAD_Quiet);
+	bool bCreated = false;
+	if (!Inst)
+	{
+		UPackage* Pkg = CreatePackage(*PackageName);
+		Pkg->FullyLoad();
+		Inst = NewObject<UNiagaraParameterCollectionInstance>(Pkg, *AssetName, RF_Public | RF_Standalone | RF_Transactional);
+		bCreated = true;
+	}
+	if (!Inst) return nullptr;
+	Inst->Modify();
+	if (ParentNpc) Inst->SetParent(ParentNpc);
+
+	TSet<FString> Overrides;
+	const TArray<TSharedPtr<FJsonValue>>* OvArr = nullptr;
+	if (Root->TryGetArrayField(TEXT("OverridenParameters"), OvArr) && OvArr)
+		for (const TSharedPtr<FJsonValue>& V : *OvArr)
+			if (V.IsValid() && V->Type == EJson::String) Overrides.Add(V->AsString());
+
+	const TArray<TSharedPtr<FJsonValue>>* ParamsArr = nullptr;
+	int32 Applied = 0;
+	if (Root->TryGetArrayField(TEXT("Parameters"), ParamsArr) && ParamsArr)
+	{
+		FNiagaraParameterStore& Store = Inst->GetParameterStore();
+		for (const TSharedPtr<FJsonValue>& PV : *ParamsArr)
+		{
+			const TSharedPtr<FJsonObject> PObj = PV.IsValid() ? PV->AsObject() : nullptr;
+			if (!PObj.IsValid()) continue;
+			FString PName, PType;
+			if (!PObj->TryGetStringField(TEXT("Name"), PName) || PName.IsEmpty()) continue;
+			PObj->TryGetStringField(TEXT("Type"), PType);
+			const FNiagaraTypeDefinition VarType = ResolveNiagaraParamTypeDef(PType);
+			if (!VarType.IsValid()) continue;
+
+			const FName FullParamName = ParentNpc ? ParentNpc->ConditionalAddFullNamespace(FName(*PName)) : FName(*PName);
+			const FNiagaraVariable Var(VarType, FullParamName);
+			Store.AddParameter(Var, true, false);
+			ApplyJsonValToNiagaraStore(Store, Var, PObj->TryGetField(TEXT("Value")));
+			if (Overrides.Contains(PName) || Overrides.Contains(FullParamName.ToString()))
+				Inst->SetOverridesParameter(Var, true);
+			++Applied;
+		}
+		Store.PostLoad(Inst);
+	}
+
+	if (bCreated) FAssetRegistryModule::AssetCreated(Inst);
+	Inst->PostEditChange();
+	Inst->MarkPackageDirty();
+	UEditorLoadingAndSavingUtils::SavePackages({ Inst->GetOutermost() }, false);
+	UE_LOG(LogUExplorerImporter, Display, TEXT("Imported NiagaraParameterCollectionInstance '%s' (%d params)"), *Inst->GetPathName(), Applied);
+	return Inst;
+}
+
 bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPath)
 {
+	FScopedMaterialImportCache LocalNiagaraCache(/*bSetBatch=*/true);
+	if (GActiveNiagaraImportCache && GActiveNiagaraImportCache->Contains(NiagaraJsonPath))
+	{
+		return true;
+	}
 	TSharedPtr<FJsonObject> NObj = LoadJsonObjectFromFile(NiagaraJsonPath);
 	if (!NObj.IsValid())
 	{
@@ -2681,8 +3504,7 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 		(*Completeness)->TryGetBoolField(TEXT("HasGpuEmitters"), bGpu);
 		if (bGpu)
 		{
-			UE_LOG(LogUExplorerImporter, Error, TEXT("Niagara '%s' contains GPU emitters; descriptor import would be lossy"), *NObj->GetStringField(TEXT("Name")));
-			return false;
+			UE_LOG(LogUExplorerImporter, Warning, TEXT("Niagara '%s' contains GPU emitters; importing best-effort approximation"), *NObj->GetStringField(TEXT("Name")));
 		}
 	}
 
@@ -2867,6 +3689,12 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 		FString AttrName;
 		FString SlotKey;
 	};
+	struct FVmHlslUserInput
+	{
+		FString Name;
+		FString PinName;
+		FString NiagaraType;
+	};
 	struct FVmHlslScript
 	{
 		bool bValid = false;
@@ -2874,12 +3702,28 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 		FString Hlsl;
 		TArray<FVmHlslPin> Inputs;
 		TArray<FVmHlslPin> Outputs;
+		TArray<FVmHlslUserInput> UserInputs;
 	};
 	struct FVmHlslEmitter
 	{
 		FVmHlslScript Spawn;
 		FVmHlslScript Update;
 		FString SkipReason;
+	};
+
+	auto ResolveUserParamType = [](const FString& PType) -> FNiagaraTypeDefinition
+	{
+		if (PType.Contains(TEXT("Float"), ESearchCase::IgnoreCase)) return FNiagaraTypeDefinition::GetFloatDef();
+		if (PType.Contains(TEXT("Bool"), ESearchCase::IgnoreCase)) return FNiagaraTypeDefinition::GetBoolDef();
+		if (PType.Contains(TEXT("Int"), ESearchCase::IgnoreCase)) return FNiagaraTypeDefinition::GetIntDef();
+		if (PType.Contains(TEXT("Vector2"), ESearchCase::IgnoreCase)) return FNiagaraTypeDefinition::GetVec2Def();
+		if (PType.Contains(TEXT("LinearColor"), ESearchCase::IgnoreCase)) return FNiagaraTypeDefinition::GetColorDef();
+		if (PType.Contains(TEXT("Vector4"), ESearchCase::IgnoreCase)) return FNiagaraTypeDefinition::GetVec4Def();
+		if (PType.Contains(TEXT("Quat"), ESearchCase::IgnoreCase)) return FNiagaraTypeDefinition::GetQuatDef();
+		if (PType.EndsWith(TEXT("Position"), ESearchCase::IgnoreCase)) return FNiagaraTypeDefinition::GetPositionDef();
+		if (PType.Contains(TEXT("Vector3"), ESearchCase::IgnoreCase) || PType.EndsWith(TEXT("Vector"), ESearchCase::IgnoreCase))
+			return FNiagaraTypeDefinition::GetVec3Def();
+		return FNiagaraTypeDefinition();
 	};
 
 	auto ParseVmHlslScript = [](const TSharedPtr<FJsonObject>& Obj, const TCHAR* FieldName, FVmHlslScript& Out)
@@ -2907,6 +3751,20 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 		};
 		ReadPins(TEXT("Inputs"), Out.Inputs);
 		ReadPins(TEXT("Outputs"), Out.Outputs);
+		const TArray<TSharedPtr<FJsonValue>>* UArr = nullptr;
+		if (S->TryGetArrayField(TEXT("UserInputs"), UArr) && UArr)
+		{
+			for (const TSharedPtr<FJsonValue>& UV : *UArr)
+			{
+				const TSharedPtr<FJsonObject> UO = UV.IsValid() ? UV->AsObject() : nullptr;
+				if (!UO.IsValid()) continue;
+				FVmHlslUserInput U;
+				UO->TryGetStringField(TEXT("Name"), U.Name);
+				UO->TryGetStringField(TEXT("PinName"), U.PinName);
+				UO->TryGetStringField(TEXT("NiagaraType"), U.NiagaraType);
+				if (!U.Name.IsEmpty() && !U.PinName.IsEmpty()) Out.UserInputs.Add(MoveTemp(U));
+			}
+		}
 		Out.bValid = !Out.Hlsl.IsEmpty() && Out.Outputs.Num() > 0;
 	};
 
@@ -3240,6 +4098,73 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 		for (const FNiagaraEmitterHandle& OldHandle : System->GetEmitterHandles())
 			OldIds.Add(OldHandle.GetId());
 		System->RemoveEmitterHandlesById(OldIds);
+	}
+
+	// Register exposed User.* parameters BEFORE building emitters/ApplyVmHlslStage so GetNode pins bind real typed User vars.
+	if (System)
+	{
+		const TArray<TSharedPtr<FJsonValue>>* UserParamsArr = nullptr;
+		if (NObj->TryGetArrayField(TEXT("UserParameters"), UserParamsArr) && UserParamsArr)
+		{
+			FNiagaraParameterStore& Exposed = System->GetExposedParameters();
+			for (const TSharedPtr<FJsonValue>& ValPtr : *UserParamsArr)
+			{
+				const TSharedPtr<FJsonObject> PObj = ValPtr.IsValid() ? ValPtr->AsObject() : nullptr;
+				if (!PObj.IsValid()) continue;
+				FString PName, PType, DiClassName;
+				if (!PObj->TryGetStringField(TEXT("Name"), PName) || PName.IsEmpty()) continue;
+				PObj->TryGetStringField(TEXT("Type"), PType);
+				PObj->TryGetStringField(TEXT("DataInterfaceClass"), DiClassName);
+
+				if (PType.Contains(TEXT("DataInterface"), ESearchCase::IgnoreCase))
+				{
+					if (DiClassName.IsEmpty()) DiClassName = PType;
+					UClass* DiClass = FindFirstObject<UClass>(*DiClassName, EFindFirstObjectOptions::EnsureIfAmbiguous);
+					if (!DiClass) DiClass = LoadObject<UClass>(nullptr, *(TEXT("/Script/Niagara.") + DiClassName));
+					if (DiClass && DiClass->IsChildOf(UNiagaraDataInterface::StaticClass()))
+					{
+						const FNiagaraTypeDefinition DiType(DiClass);
+						const FNiagaraVariable DiVar(DiType, FName(*PName));
+						Exposed.AddParameter(DiVar, true, false);
+						if (UNiagaraDataInterface* DiObj = NewObject<UNiagaraDataInterface>(System, DiClass))
+							Exposed.SetDataInterface(DiObj, DiVar);
+					}
+					continue;
+				}
+
+				const FNiagaraTypeDefinition VarType = ResolveUserParamType(PType);
+				if (!VarType.IsValid()) continue;
+				const FNiagaraVariable UserVar(VarType, FName(*PName));
+				Exposed.AddParameter(UserVar, true, false);
+
+				const TSharedPtr<FJsonValue> RawVal = PObj->TryGetField(TEXT("Value"));
+				if (!RawVal.IsValid() || RawVal->IsNull()) continue;
+				const TArray<TSharedPtr<FJsonValue>>* Arr = nullptr;
+				if (VarType == FNiagaraTypeDefinition::GetFloatDef() && RawVal->Type == EJson::Number)
+					Exposed.SetParameterValue<float>(static_cast<float>(RawVal->AsNumber()), UserVar, true);
+				else if (VarType == FNiagaraTypeDefinition::GetBoolDef())
+				{
+					const bool bV = (RawVal->Type == EJson::Boolean) ? RawVal->AsBool() : (RawVal->AsNumber() != 0.0);
+					Exposed.SetParameterValue<FNiagaraBool>(FNiagaraBool(bV), UserVar, true);
+				}
+				else if (VarType == FNiagaraTypeDefinition::GetIntDef() && RawVal->Type == EJson::Number)
+					Exposed.SetParameterValue<int32>(static_cast<int32>(RawVal->AsNumber()), UserVar, true);
+				else if (VarType == FNiagaraTypeDefinition::GetVec2Def() && RawVal->TryGetArray(Arr) && Arr && Arr->Num() >= 2)
+					Exposed.SetParameterValue<FVector2f>(FVector2f((*Arr)[0]->AsNumber(), (*Arr)[1]->AsNumber()), UserVar, true);
+				else if (VarType == FNiagaraTypeDefinition::GetColorDef() && RawVal->TryGetArray(Arr) && Arr && Arr->Num() >= 4)
+					Exposed.SetParameterValue<FLinearColor>(FLinearColor((*Arr)[0]->AsNumber(), (*Arr)[1]->AsNumber(), (*Arr)[2]->AsNumber(), (*Arr)[3]->AsNumber()), UserVar, true);
+				else if (VarType == FNiagaraTypeDefinition::GetVec4Def() && RawVal->TryGetArray(Arr) && Arr && Arr->Num() >= 4)
+					Exposed.SetParameterValue<FVector4f>(FVector4f((*Arr)[0]->AsNumber(), (*Arr)[1]->AsNumber(), (*Arr)[2]->AsNumber(), (*Arr)[3]->AsNumber()), UserVar, true);
+				else if (VarType == FNiagaraTypeDefinition::GetQuatDef() && RawVal->TryGetArray(Arr) && Arr && Arr->Num() >= 4)
+					Exposed.SetParameterValue<FQuat4f>(FQuat4f((*Arr)[0]->AsNumber(), (*Arr)[1]->AsNumber(), (*Arr)[2]->AsNumber(), (*Arr)[3]->AsNumber()), UserVar, true);
+				else if (VarType == FNiagaraTypeDefinition::GetPositionDef() && RawVal->TryGetArray(Arr) && Arr && Arr->Num() >= 3)
+					Exposed.SetParameterValue<FNiagaraPosition>(FNiagaraPosition(static_cast<float>((*Arr)[0]->AsNumber()), static_cast<float>((*Arr)[1]->AsNumber()), static_cast<float>((*Arr)[2]->AsNumber())), UserVar, true);
+				else if (VarType == FNiagaraTypeDefinition::GetVec3Def() && RawVal->TryGetArray(Arr) && Arr && Arr->Num() >= 3)
+					Exposed.SetParameterValue<FVector3f>(FVector3f(static_cast<float>((*Arr)[0]->AsNumber()), static_cast<float>((*Arr)[1]->AsNumber()), static_cast<float>((*Arr)[2]->AsNumber())), UserVar, true);
+			}
+			Exposed.PostLoad(System);
+			UE_LOG(LogUExplorerImporter, Display, TEXT("[UExplorerBridge] Registered %d exposed User.* params on '%s'"), Exposed.ReadParameterVariables().Num(), *AssetName);
+		}
 	}
 
 	if (System && System->GetNumEmitters() == 0)
@@ -3939,7 +4864,10 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 					if (Inner.Equals(TEXT("Position"), ESearchCase::IgnoreCase)) return FNiagaraTypeDefinition::GetPositionDef();
 					if (Inner.Equals(TEXT("Color"), ESearchCase::IgnoreCase)) return FNiagaraTypeDefinition::GetColorDef();
 					if (Inner.Equals(TEXT("MeshOrientation"), ESearchCase::IgnoreCase)) return FNiagaraTypeDefinition::GetQuatDef();
-					if (Inner.Equals(TEXT("DynamicMaterialParameter"), ESearchCase::IgnoreCase)) return FNiagaraTypeDefinition::GetVec4Def();
+					if (Inner.Equals(TEXT("DynamicMaterialParameter"), ESearchCase::IgnoreCase) ||
+						Inner.Equals(TEXT("DynamicMaterialParameter1"), ESearchCase::IgnoreCase) ||
+						Inner.Equals(TEXT("DynamicMaterialParameter2"), ESearchCase::IgnoreCase) ||
+						Inner.Equals(TEXT("DynamicMaterialParameter3"), ESearchCase::IgnoreCase)) return FNiagaraTypeDefinition::GetVec4Def();
 					if (Inner.Equals(TEXT("Velocity"), ESearchCase::IgnoreCase) || Inner.Equals(TEXT("Scale"), ESearchCase::IgnoreCase)) return FNiagaraTypeDefinition::GetVec3Def();
 					if (Inner.Equals(TEXT("SpriteSize"), ESearchCase::IgnoreCase)) return FNiagaraTypeDefinition::GetVec2Def();
 					if (Inner.Equals(TEXT("ID"), ESearchCase::IgnoreCase)) return FNiagaraTypeDefinition::GetIDDef();
@@ -4035,6 +4963,20 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 				BuildGroups(S.Inputs, false, InGroups, InOrder);
 				BuildGroups(S.Outputs, true, OutGroups, OutOrder);
 				if (OutOrder.Num() == 0) return false;
+				// Unify type width for any attribute present in both InGroups and OutGroups (prevents vec2->vec4 / vec3->vec4 HLSL errors).
+				for (const FString& Key : OutOrder)
+				{
+					FAttrGroup& OG = OutGroups[Key];
+					if (FAttrGroup* IG = InGroups.Find(Key))
+					{
+						const int32 MaxC = FMath::Max(IG->MaxCompIdx, OG.MaxCompIdx);
+						const bool bComp = IG->bHasComp || OG.bHasComp;
+						const bool bInt = IG->bIsInt || OG.bIsInt;
+						const FNiagaraTypeDefinition Unified = ResolveVarType(OG.BaseAttr, MaxC, bComp, bInt);
+						IG->MaxCompIdx = MaxC; IG->bHasComp = bComp; IG->bIsInt = bInt; IG->TypeDef = Unified;
+						OG.MaxCompIdx = MaxC; OG.bHasComp = bComp; OG.bIsInt = bInt; OG.TypeDef = Unified;
+					}
+				}
 				if (InGroups.Contains(TEXT("ID")))
 					EmitterData->bRequiresPersistentIDs = true;
 
@@ -4107,6 +5049,8 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 						Wrapped += FString::Printf(TEXT("%s = float4(0.0f, 0.0f, 0.0f, 1.0f);\n"), *OutPinStr);
 					else if (G.TypeDef == FNiagaraTypeDefinition::GetIntDef())
 						Wrapped += FString::Printf(TEXT("%s = 0;\n"), *OutPinStr);
+					else if (G.TypeDef == FNiagaraTypeDefinition::GetIDDef())
+						Wrapped += FString::Printf(TEXT("%s.Index = 0; %s.AcquireTag = 0;\n"), *OutPinStr, *OutPinStr);
 					else
 						Wrapped += FString::Printf(TEXT("%s = 0.0f;\n"), *OutPinStr);
 
@@ -4218,6 +5162,30 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 				if (!ConnectGetInput(FNiagaraVariable(FNiagaraTypeDefinition::GetFloatDef(), FName(TEXT("Engine.Time"))), FName(TEXT("VM_Time")))) return false;
 				if (!ConnectGetInput(FNiagaraVariable(FNiagaraTypeDefinition::GetIntDef(), FName(TEXT("Particles.UniqueID"))), FName(TEXT("VM_UID")))) return false;
 				if (bUsesExecIndex && !ConnectGetInput(FNiagaraVariable(FNiagaraTypeDefinition::GetIntDef(), FName(TEXT("Engine.ExecIndex"))), FName(TEXT("VM_ExecIndex")))) return false;
+				// Wire live Engine.* constants referenced by NiagaraVmHlslLifter (instead of frozen Identity/0 templates).
+				if (BodyHlsl.Contains(TEXT("VM_SystemAge")) && !ConnectGetInput(SYS_PARAM_ENGINE_SYSTEM_AGE, FName(TEXT("VM_SystemAge")))) return false;
+				if (BodyHlsl.Contains(TEXT("VM_EmitterAge")) && !ConnectGetInput(FNiagaraVariable(FNiagaraTypeDefinition::GetFloatDef(), FName(TEXT("Emitter.Age"))), FName(TEXT("VM_EmitterAge")))) return false;
+				if (BodyHlsl.Contains(TEXT("VM_EmitterNumParticles")) && !ConnectGetInput(SYS_PARAM_ENGINE_EMITTER_NUM_PARTICLES, FName(TEXT("VM_EmitterNumParticles")))) return false;
+				if (BodyHlsl.Contains(TEXT("VM_EmitterTotalSpawned")) && !ConnectGetInput(SYS_PARAM_ENGINE_EMITTER_TOTAL_SPAWNED_PARTICLES, FName(TEXT("VM_EmitterTotalSpawned")))) return false;
+				if (BodyHlsl.Contains(TEXT("VM_EmitterSpawnScale")) && !ConnectGetInput(SYS_PARAM_ENGINE_EMITTER_SPAWN_COUNT_SCALE, FName(TEXT("VM_EmitterSpawnScale")))) return false;
+				if (BodyHlsl.Contains(TEXT("VM_EmitterSeed")) && !ConnectGetInput(SYS_PARAM_ENGINE_EMITTER_INSTANCE_SEED, FName(TEXT("VM_EmitterSeed")))) return false;
+				if (BodyHlsl.Contains(TEXT("VM_OwnerL2W")) && !ConnectGetInput(SYS_PARAM_ENGINE_LOCAL_TO_WORLD, FName(TEXT("VM_OwnerL2W")))) return false;
+				if (BodyHlsl.Contains(TEXT("VM_OwnerW2L")) && !ConnectGetInput(SYS_PARAM_ENGINE_WORLD_TO_LOCAL, FName(TEXT("VM_OwnerW2L")))) return false;
+				if (BodyHlsl.Contains(TEXT("VM_OwnerRot")) && !ConnectGetInput(SYS_PARAM_ENGINE_ROTATION, FName(TEXT("VM_OwnerRot")))) return false;
+				if (BodyHlsl.Contains(TEXT("VM_OwnerPos")) && !ConnectGetInput(SYS_PARAM_ENGINE_POSITION, FName(TEXT("VM_OwnerPos")))) return false;
+				if (BodyHlsl.Contains(TEXT("VM_OwnerXAxis")) && !ConnectGetInput(SYS_PARAM_ENGINE_X_AXIS, FName(TEXT("VM_OwnerXAxis")))) return false;
+				if (BodyHlsl.Contains(TEXT("VM_OwnerYAxis")) && !ConnectGetInput(SYS_PARAM_ENGINE_Y_AXIS, FName(TEXT("VM_OwnerYAxis")))) return false;
+				if (BodyHlsl.Contains(TEXT("VM_OwnerZAxis")) && !ConnectGetInput(SYS_PARAM_ENGINE_Z_AXIS, FName(TEXT("VM_OwnerZAxis")))) return false;
+				if (BodyHlsl.Contains(TEXT("VM_OwnerScale")) && !ConnectGetInput(SYS_PARAM_ENGINE_SCALE, FName(TEXT("VM_OwnerScale")))) return false;
+
+				for (const FVmHlslUserInput& U : S.UserInputs)
+				{
+					const FNiagaraTypeDefinition UType = ResolveUserParamType(U.NiagaraType);
+					if (!UType.IsValid()) continue;
+					const FNiagaraVariable UserVar(UType, FName(*U.Name));
+					if (!ConnectGetInput(UserVar, FName(*U.PinName)))
+						return false;
+				}
 
 				for (const FString& Key : InOrder)
 				{
@@ -4891,6 +5859,11 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 			bool bAllEmittersReady = true;
 			for (const FNiagaraEmitterHandle& H : System->GetEmitterHandles())
 			{
+				const bool bIsEmptyPlaceholder = ImportedEmptyEmitters.ContainsByPredicate([&](const FImportedEmptyEmitter& E)
+				{
+					return !E.Name.IsEmpty() && H.GetName().ToString().Equals(E.Name, ESearchCase::IgnoreCase);
+				});
+				if (bIsEmptyPlaceholder) continue;
 				const FVersionedNiagaraEmitterData* ED = H.GetEmitterData();
 				if (!ED || !ED->IsValid() || !ED->IsReadyToRun())
 				{
@@ -4924,6 +5897,10 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 			*AssetName, ImportedSprites.Num(), ImportedMeshes.Num());
 	}
 
+	if (System != nullptr && GActiveNiagaraImportCache)
+	{
+		GActiveNiagaraImportCache->Add(NiagaraJsonPath);
+	}
 	return System != nullptr;
 }
 
@@ -5000,7 +5977,9 @@ bool FUExplorerAssetImporter::ImportWorldFromJson(const FString& WorldJsonPath)
 		UMaterialInterface* LfMat = FUExplorerAssetImporter::ImportMaterialFromJson(LfJson);
 		if (!LfMat)
 		{
-			UE_LOG(LogUExplorerImporter, Warning, TEXT("Light function material for '%s' could not be imported"), *LightComp->GetOwner()->GetActorLabel());
+			const AActor* OwnerActor = LightComp->GetOwner();
+			UE_LOG(LogUExplorerImporter, Warning, TEXT("Light function material for '%s' could not be imported"),
+				OwnerActor ? *OwnerActor->GetActorLabel() : TEXT("<no owner>"));
 			return;
 		}
 		if (UMaterial* Base = LfMat->GetMaterial(); Base && Base->MaterialDomain != MD_LightFunction)
@@ -5219,6 +6198,48 @@ bool FUExplorerAssetImporter::ImportWorldFromJson(const FString& WorldJsonPath)
 					else
 					{
 						SpawnMeshInstance(SpawnTransform, Name);
+					}
+				}
+			}
+		}
+		else if (Type == TEXT("SkeletalMesh"))
+		{
+			FString MeshJson;
+			if (AObj->TryGetStringField(TEXT("MeshJson"), MeshJson) && !MeshJson.IsEmpty())
+			{
+				if (USkeletalMesh* SkMesh = ImportSkeletalMeshFromJson(MeshJson))
+				{
+					TArray<UMaterialInterface*> ResolvedOverrides;
+					const TArray<TSharedPtr<FJsonValue>>* OverrideMats = nullptr;
+					if (AObj->TryGetArrayField(TEXT("Materials"), OverrideMats) && OverrideMats)
+					{
+						ResolvedOverrides.SetNumZeroed(OverrideMats->Num());
+						for (int32 MatIdx = 0; MatIdx < OverrideMats->Num(); ++MatIdx)
+						{
+							FString OverrideMatJson;
+							if ((*OverrideMats)[MatIdx].IsValid() && (*OverrideMats)[MatIdx]->TryGetString(OverrideMatJson) && !OverrideMatJson.IsEmpty())
+							{
+								ResolvedOverrides[MatIdx] = ImportMaterialFromJson(OverrideMatJson);
+							}
+						}
+					}
+
+					if (ASkeletalMeshActor* Actor = EditorWorld->SpawnActor<ASkeletalMeshActor>(ASkeletalMeshActor::StaticClass(), SpawnTransform, SpawnParams))
+					{
+						Actor->SetActorLabel(Name);
+						if (USkeletalMeshComponent* SkelComp = Actor->GetSkeletalMeshComponent())
+						{
+							SkelComp->SetMobility(EComponentMobility::Movable);
+							SkelComp->SetSkeletalMeshAsset(SkMesh);
+							for (int32 MatIdx = 0; MatIdx < ResolvedOverrides.Num(); ++MatIdx)
+							{
+								if (ResolvedOverrides[MatIdx])
+								{
+									SkelComp->SetMaterial(MatIdx, ResolvedOverrides[MatIdx]);
+								}
+							}
+						}
+						ApplyWorldPartitionMeta(Actor, AObj);
 					}
 				}
 			}
@@ -5580,8 +6601,9 @@ bool FUExplorerAssetImporter::ImportWorldFromJson(const FString& WorldJsonPath)
 			const int32 LayerCount = ReadI32();
 
 			const int64 SampleCount = static_cast<int64>(Width) * static_cast<int64>(Height);
-			if (Width <= 1 || Height <= 1 || NumSubsections <= 0 || SubsectionSizeQuads <= 0 ||
-				SampleCount <= 0 || Cursor + SampleCount * 2 > Raw.Num())
+			if (Width <= 1 || Height <= 1 || NumSubsections <= 0 || SubsectionSizeQuads <= 0 || LayerCount < 0 ||
+				SampleCount <= 0 || SampleCount > MAX_int32 ||
+				Cursor + SampleCount * 2 > Raw.Num())
 			{
 				UE_LOG(LogUExplorerImporter, Warning, TEXT("Invalid landscape dimensions %dx%d in '%s'"), Width, Height, *BinPath);
 				continue;
@@ -5606,13 +6628,15 @@ bool FUExplorerAssetImporter::ImportWorldFromJson(const FString& WorldJsonPath)
 			for (int32 li = 0; li < LayerCount; ++li)
 			{
 				const int32 NameLen = ReadI32();
-				if (NameLen < 0 || Cursor + NameLen + 16 + SampleCount > Raw.Num())
+				if (NameLen < 0 || static_cast<int64>(Cursor) + NameLen + 16 + SampleCount > Raw.Num())
 					break;
 				FUTF8ToTCHAR Conv(reinterpret_cast<const ANSICHAR*>(Ptr + Cursor), NameLen);
 				const FString LayerName(Conv.Length(), Conv.Get());
 				Cursor += NameLen;
 
 				const float DR = ReadF32(), DG = ReadF32(), DB = ReadF32(), DA = ReadF32();
+				if (Cursor + SampleCount > Raw.Num())
+					break;
 				const FString SafeLayerName = SanitizeAssetName(LayerName);
 				const FString LayerAssetPkg = FString::Printf(TEXT("%s/LI_%s_%s"), *LayerDestFolder, *LandName, *SafeLayerName);
 				const FString LayerObjName = FString::Printf(TEXT("LI_%s_%s"), *LandName, *SafeLayerName);
@@ -5811,10 +6835,20 @@ bool FUExplorerAssetImporter::ImportWorldFromJson(const FString& WorldJsonPath)
 void FUExplorerAssetImporter::FocusAssetInContentBrowser(const FString& PackageName, const FString& AssetName)
 {
 	if (PackageName.IsEmpty() || AssetName.IsEmpty()) return;
+	// Content Browser sync needs the AssetTools/ContentBrowser editors and a live
+	// Slate application. Commandlets and -nullrhi/-unattended runs have none, and
+	// the ticker fires after the caller returns (asserting in Slate/AssetTools, as
+	// reproduced on UE 5.7 headless world import).
+	if (IsRunningCommandlet() || !FSlateApplication::IsInitialized())
+	{
+		return;
+	}
 	const FString CleanPkg = PackageName.Contains(TEXT(".")) ? PackageName.Left(PackageName.Find(TEXT("."))) : PackageName;
 	const FString SoftPathStr = FString::Printf(TEXT("%s.%s"), *CleanPkg, *AssetName);
 	FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda([SoftPathStr](float)
 	{
+		if (IsRunningCommandlet() || !FSlateApplication::IsInitialized())
+			return false;
 		if (!FModuleManager::Get().IsModuleLoaded(TEXT("ContentBrowser")))
 			return false;
 		IAssetRegistry& Registry = FModuleManager::LoadModuleChecked<FAssetRegistryModule>(TEXT("AssetRegistry")).Get();
@@ -6032,6 +7066,7 @@ USoundWave* FUExplorerAssetImporter::ImportSoundFromJson(const FString& SoundJso
 	ImportData->DestinationPath = DestFolder;
 	ImportData->Filenames.Add(WavToImport);
 
+	FScopedDisableInterchangeBrowserSync ScopeDisableBrowserSync;
 	TArray<UObject*> Imported = AssetTools.ImportAssetsAutomated(ImportData);
 	for (UObject* Obj : Imported)
 	{

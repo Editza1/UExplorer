@@ -1,4 +1,4 @@
-using CUE4Parse_Conversion.Dto;
+﻿using CUE4Parse_Conversion.Dto;
 using CUE4Parse_Conversion.Options;
 using CUE4Parse_Conversion.Writers.Gltf;
 
@@ -34,6 +34,25 @@ public sealed class GltfMeshFormat(IExportSession? session = null) : IMeshExport
         }
 
         return results;
+    }
+
+    public static ExportFile BuildStaticMeshLod(string objectName, MeshLodDto<MeshVertex> lod)
+    {
+        if (lod.IsNanite)
+        {
+            Serilog.Log.Information(
+                "[Nanite GLB] Exporting {ObjectName}: vertices={VertexCount}; indices={IndexCount}; sections={SectionCount}; extraUVs={ExtraUvCount}",
+                objectName, lod.Vertices.Length, lod.Indices.Length, lod.Sections.Length, lod.ExtraUvs.Length);
+        }
+
+        var options = new ExportOptions(naniteMeshFormat: ENaniteMeshFormat.NaniteLast, exportMaterials: false);
+        var materials = new GltfMaterialExporter(options, new ExportSession(options));
+        var data = new Gltf(objectName, lod, options, materials).Model.WriteGLB().ToArray();
+
+        if (lod.IsNanite)
+            Serilog.Log.Information("[Nanite GLB] Finished {ObjectName}: bytes={ByteCount}", objectName, data.Length);
+
+        return new ExportFile("glb", data, lod._suffix);
     }
 
     public IReadOnlyList<ExportFile> BuildSkeleton(string objectName, string objectPath, ExportOptions options, SkeletonDto dto)

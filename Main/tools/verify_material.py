@@ -455,6 +455,21 @@ class DxbcVM:
                     return [0, 0, 0, 0]
                 if slot in (4, 5, 11) and self.mat_cb == "cb3" and "Niagara" in str(self.mat.get("PsVertexFactory", "")):
                     return _to_u32_vec([RawU32(0xFFFFFFFF)] * 4)
+                if self.view_cb == "cb1":
+                    # Pre-UE4.22 (<= 7.30): View=cb1, Primitive=cb2 (LocalToWorld=0..3, InvScale=4 or 14)
+                    if slot in (0, 1, 2):
+                        vec = [0.0, 0.0, 0.0, 0.0]
+                        vec[slot] = env["obj_scale"][slot]
+                        return _to_u32_vec(vec)
+                    if slot == 3:
+                        return _to_u32_vec(env["obj_pos"] + [1.0])
+                    if slot in (6, 7, 8):
+                        ax = slot - 6
+                        vec = [0.0, 0.0, 0.0, 0.0]
+                        vec[ax] = 1.0 / env["obj_scale"][ax]
+                        return _to_u32_vec(vec)
+                    if slot in (4, 14):
+                        return _to_u32_vec([1.0 / env["obj_scale"][i] for i in range(3)] + [1.0 if slot == 4 else 0.0])
                 return _to_u32_vec([1.0, 1.0, 1.0, 1.0])
             if base.startswith("cb3[") and self.mat_cb != "cb3":
                 slot = _eval_cb_slot(base[4:-1])
@@ -462,6 +477,21 @@ class DxbcVM:
                     return [0, 0, 0, 0]
                 if slot in (4, 5, 11) and "Niagara" in str(self.mat.get("PsVertexFactory", "")):
                     return _to_u32_vec([RawU32(0xFFFFFFFF)] * 4)
+                if self.view_cb == "cb2":
+                    # UE 4.20-4.21 (5.30-7.30) VS: View=cb2, Primitive=cb3 (LocalToWorld=0..3, InvScale=4 or 14)
+                    if slot in (0, 1, 2):
+                        vec = [0.0, 0.0, 0.0, 0.0]
+                        vec[slot] = env["obj_scale"][slot]
+                        return _to_u32_vec(vec)
+                    if slot == 3:
+                        return _to_u32_vec(env["obj_pos"] + [1.0])
+                    if slot in (6, 7, 8):
+                        ax = slot - 6
+                        vec = [0.0, 0.0, 0.0, 0.0]
+                        vec[ax] = 1.0 / env["obj_scale"][ax]
+                        return _to_u32_vec(vec)
+                    if slot in (4, 14):
+                        return _to_u32_vec([1.0 / env["obj_scale"][i] for i in range(3)] + [1.0 if slot == 4 else 0.0])
                 return _to_u32_vec([0.25, 0.25, 0.25, 0.25] if slot == 24 else [1.0, 1.0, 1.0, 1.0])
             if base.startswith("cb4[") and self.mat_cb != "cb4":
                 slot = _eval_cb_slot(base[4:-1])
@@ -489,7 +519,7 @@ class DxbcVM:
                     return _to_u32_vec([1920.0, 1080.0, 1.0 / 1920.0, 1.0 / 1080.0])
             if base.startswith("cb0[") and self.mat_cb != "cb0" and self.view_cb != "cb0" and "MD_UI" in str(self.mat.get("MaterialDomain", "")):
                 slot = _eval_cb_slot(base[4:-1])
-                if slot in (3, 5):
+                if slot in (3, 4, 5):
                     return _to_u32_vec([0.0, 0.0, 0.0, 0.0])
                 return _to_u32_vec([1.0, 1.0, 1.0, 1.0])
             if base.startswith("cb0[") and self.mat_cb != "cb0" and self.view_cb != "cb0" and "MD_DeferredDecal" in str(self.mat.get("MaterialDomain", "")):
@@ -1231,7 +1261,7 @@ def make_test_envs(mat: dict, input_sig: dict = None):
                 24: [1, 0, 0, 0],
                 25: [0, 1, 0, 0],
                 26: [0, 0, 1, 0],
-                31: [0, 0, 0, 1],
+                31: [0, 0, 1, 0],
                 44: [1, 0, 0, 0],
                 45: [0, 1, 0, 0],
                 46: [0, 0, 1, 0],
@@ -2231,6 +2261,9 @@ def eval_vs_wpo(mat: dict, env: dict) -> Optional[List[float]]:
     has_attr0 = any(sem == "ATTRIBUTE" and idx == 0 for sem, idx in vs_sig.values())
     if not has_attr0 or (vs_sig.get("v0", ("", -1))[0] == "SV_VertexID" and vs_sig.get("v1", ("", -1))[0] == "SV_InstanceID"):
         return None
+    # Skip GPUSkinVertexFactory VS lacking bone matrix palette buffer t0
+    if "dcl_resource_buffer" in vs_asm and any(sem == "ATTRIBUTE" and idx == 14 for sem, idx in vs_sig.values()):
+        return None
     vs_inputs = {}
     local_pos = [(env["wpos"][i] - env["obj_pos"][i]) / env["obj_scale"][i] for i in range(3)] + [1.0]
     has_ism_xform = all(any(sem == "ATTRIBUTE" and idx == k for sem, idx in vs_sig.values()) for k in (8, 9, 10))
@@ -2333,6 +2366,27 @@ def eval_vs_wpo(mat: dict, env: dict) -> Optional[List[float]]:
                 vs_vcb[128] = [0.0, 0.0, 0.0, 0.0]
     vs_env["view_cb"] = vs_vcb
     vs_vm = DxbcVM(mat, vs_sig, vs_insts, is_vs=True)
+    # Pre-UE 4.18 (GAME_UE4_17 / 1.10) PassCB carries TranslatedWorldToClip in cb0[k..k+3] and ClampToNearPlane in cb0[k+4]
+    if vs_vm.view_cb != "cb0" and vs_vm.mat_cb != "cb0":
+        m_tw2c = re.search(
+            r"mul r\d+\.xyzw, r\d+\.yyyy, cb0\[(\d+)\]\.xyzw\s+"
+            r"mad r\d+\.xyzw, r\d+\.xxxx, cb0\[(\d+)\]\.xyzw[^\n]*\s+"
+            r"mad r\d+\.xyzw, r\d+\.zzzz, cb0\[(\d+)\]\.xyzw[^\n]*\s+"
+            r"(?:mov [^\n]+\s+)?add r\d+\.xyzw, r\d+\.xyzw, cb0\[(\d+)\]\.xyzw",
+            vs_asm,
+        )
+        if m_tw2c:
+            k0 = int(m_tw2c.group(2))
+            if int(m_tw2c.group(1)) == k0 + 1 and int(m_tw2c.group(3)) == k0 + 2 and int(m_tw2c.group(4)) == k0 + 3:
+                ec = dict(vs_env.get("extra_cbs") or {})
+                cb0m = dict(ec.get("cb0") or {}) if isinstance(ec.get("cb0"), dict) else {}
+                cb0m[k0] = [1.0, 0.0, 0.0, 0.0]
+                cb0m[k0 + 1] = [0.0, 1.0, 0.0, 0.0]
+                cb0m[k0 + 2] = [0.0, 0.0, 1.0, 0.0]
+                cb0m[k0 + 3] = [0.0, 0.0, 0.0, 1.0]
+                cb0m[k0 + 4] = [0.0, 0.0, 0.0, 0.0]
+                ec["cb0"] = cb0m
+                vs_env["extra_cbs"] = ec
     for m_pg in re.finditer(r"ushr\b[^\n]*\b(cb\d+)\[(\d+)\]\.x", vs_asm):
         pg_cb, pg_idx = m_pg.group(1), int(m_pg.group(2))
         if re.search(rf"and\b[^\n]*\b{pg_cb}\[{pg_idx}\]\.y", vs_asm) and re.search(rf"imad\b[^\n]*\b{pg_cb}\[{pg_idx}\]\.z", vs_asm):

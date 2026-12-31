@@ -24,6 +24,31 @@ public class FSerializedShaderArchive : FRHIShaderLibrary
       * stored as ShaderIndicesOffset in the shadermap's descriptor (FShaderMapEntry). */
     public readonly uint[] ShaderIndices;
 
+    // Early Fortnite serializes raw LZ4 blocks without a frame magic; validate embedded DXBC too.
+    public static bool TryDecodeEarlyShader(byte[] source, int size, out byte[] decoded)
+    {
+        decoded = [];
+        if (size is < 32 or > 128 * 1024 * 1024 || source.Length == size || source.Length == 0)
+            return false;
+        var buffer = new byte[size];
+        if (K4os.Compression.LZ4.LZ4Codec.Decode(source, buffer) != size) return false;
+        var span = buffer.AsSpan();
+        var offset = span.IndexOf("DXBC"u8);
+        if (offset < 0 || offset > size - 32) return false;
+        var length = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(offset + 24));
+        var chunks = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(offset + 28));
+        if (length < 32 || length > size - offset || chunks == 0 || chunks > (length - 32) / 4) return false;
+        for (var i = 0; i < chunks; ++i)
+        {
+            var start = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(offset + 32 + 4 * i));
+            if (start < 32 + 4 * chunks || start > length - 8) return false;
+            var bytes = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(offset + (int)start + 4));
+            if (bytes > length - start - 8) return false;
+        }
+        decoded = buffer;
+        return true;
+    }
+
     public FSerializedShaderArchive(FArchive Ar)
     {
         ShaderMapHashes = Ar.Game >= GAME_UE5_8 ? Ar.ReadArray(() => new FSHAHash(Ar, 8)) : Ar.ReadArray(() => new FSHAHash(Ar));

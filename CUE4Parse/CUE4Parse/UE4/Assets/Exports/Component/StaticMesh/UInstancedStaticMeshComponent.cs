@@ -101,7 +101,29 @@ public class UInstancedStaticMeshComponent : UStaticMeshComponent
                     PerInstanceSMData = Ar.ReadArray(() => new FInstancedStaticMeshInstanceData(Ar));
                     break;
                 default:
-                    PerInstanceSMData = Ar.ReadBulkArray(() => new FInstancedStaticMeshInstanceData(Ar));
+                    if (Ar.Game is GAME_UE5_0 or GAME_UE5_1)
+                    {
+                        if (validPos - Ar.Position < 8)
+                            throw new ParserException(Ar, "Missing instance array header");
+                        var stride = Ar.Read<int>();
+                        if (stride == 1 && validPos - Ar.Position >= 8)
+                            stride = Ar.Read<int>();
+                        var count = Ar.Read<int>();
+                        if (stride == 128 && count > 0 && (long)count * 128 > validPos - Ar.Position &&
+                            FRenderingObjectVersion.Get(Ar) >= FRenderingObjectVersion.Type.PerInstanceCustomData &&
+                            HasFloatMatrices(Ar, validPos, count))
+                        {
+                            stride = 64;
+                        }
+                        if (stride is not (64 or 128) || count < 0 || (long)count * stride > validPos - Ar.Position)
+                            throw new ParserException(Ar, $"Invalid instance array stride={stride} count={count} remaining={validPos - Ar.Position}");
+                        PerInstanceSMData = Ar.ReadBulkArray(stride, count, () =>
+                            new FInstancedStaticMeshInstanceData(new FMatrix(Ar, stride == 128)));
+                    }
+                    else
+                    {
+                        PerInstanceSMData = Ar.ReadBulkArray(() => new FInstancedStaticMeshInstanceData(Ar));
+                    }
                     break;
             };
 
@@ -162,6 +184,40 @@ public class UInstancedStaticMeshComponent : UStaticMeshComponent
         }
 
         if (Ar.Game is GAME_Valorant) Ar.Position += 4;
+    }
+
+    private static bool HasFloatMatrices(FAssetArchive archive, long end, int count)
+    {
+        var start = archive.Position;
+        if (count <= 0 || end - start < (long)count * 64 + 8 || end > archive.Length) return false;
+        try
+        {
+            var data = archive.ReadBytes((int)(end - start));
+            var at = 0;
+            for (var instance = 0; instance < count; instance++, at += 64)
+            {
+                var m = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(data.AsSpan(at, 64));
+                for (var k = 0; k < 16; k++)
+                    if (!float.IsFinite(m[k])) return false;
+                if (m[3] != 0 || m[7] != 0 || m[11] != 0 || m[15] != 1) return false;
+            }
+            if (data.Length - at < 8) return false;
+            if (BitConverter.ToInt32(data, at) != sizeof(float)) return false;
+            var custom = BitConverter.ToInt32(data, at + 4);
+            at += 8;
+            if (custom < 0 || custom > (data.Length - at) / 4) return false;
+            at += custom * 4;
+            return at == data.Length ||
+                   (data.Length - at >= 8 && BitConverter.ToUInt64(data, at) == (ulong)(data.Length - at - 8));
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            archive.Position = start;
+        }
     }
 
     public FInstancedStaticMeshInstanceData[] GetInstances() // PerInstanceSMData

@@ -1,4 +1,4 @@
-<Project Sdk="Microsoft.NET.Sdk">
+﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <RootNamespace>CUE4Parse_Conversion</RootNamespace>
@@ -30,6 +30,8 @@
     <None Remove="Resources\tegra_swizzle_x64.dll" />
     <EmbeddedResource Include="Resources\tegra_swizzle_x64.dll" />
     <None Remove="Resources\crunch.dll" />
+    <None Remove="Resources\Detex.dll" />
+    <EmbeddedResource Include="Resources\Detex.dll" />
     <EmbeddedResource Include="Resources\crunch.dll" />
   </ItemGroup>
 

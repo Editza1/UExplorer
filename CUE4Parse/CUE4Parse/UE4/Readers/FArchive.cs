@@ -598,7 +598,22 @@ namespace CUE4Parse.UE4.Readers
             return Encoding.Latin1.GetString(ReadSpan(length));
         }
 
-        public float ReadFReal() => Ver >= EUnrealEngineObjectUE5Version.LARGE_WORLD_COORDINATES ? (float)Read<double>() : Read<float>();
+        [ThreadStatic] private static bool _forceFloatReal;
+
+        private sealed class ForceFloatRealScope : IDisposable
+        {
+            private readonly bool _prev;
+            internal ForceFloatRealScope()
+            {
+                _prev = _forceFloatReal;
+                _forceFloatReal = true;
+            }
+            public void Dispose() => _forceFloatReal = _prev;
+        }
+
+        public static IDisposable BeginForceFloatReal() => new ForceFloatRealScope();
+
+        public float ReadFReal() => !_forceFloatReal && Ver >= EUnrealEngineObjectUE5Version.LARGE_WORLD_COORDINATES ? (float)Read<double>() : Read<float>();
 
         public virtual FName ReadFName() => new(ReadFString());
 

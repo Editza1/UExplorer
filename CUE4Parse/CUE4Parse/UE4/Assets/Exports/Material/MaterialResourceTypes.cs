@@ -30,6 +30,11 @@ public class FMaterial
         if (bValid)
         {
             LoadedShaderMap = new FMaterialShaderMap();
+            if (FLegacyMaterialShaderMap.TryRead(Ar, Ar.Position - 2 * sizeof(int)) is { } legacy)
+            {
+                LoadedShaderMap.UseLegacy(legacy);
+                return;
+            }
             LoadedShaderMap.Deserialize(Ar);
 
             if (Ar.Game == GAME_Stalker2)
@@ -68,6 +73,10 @@ public abstract class FShaderMapBase
     public FPointerTableBase PointerTable;
     public FSHAHash? ResourceHash;
     public FShaderMapResourceCode? Code;
+    [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+    public FResolvedSharedShaderMapCode? ResolvedSharedCode;
+    [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+    public string? SharedCodeResolutionError;
     public EShaderPlatform ShaderPlatform;
     public FMemoryImageResult FrozenArchive;
     /// <summary>Set when the frozen content could not be parsed (Content is then partially filled).</summary>
@@ -1972,9 +1981,23 @@ public class FMaterialShaderMap : TShaderMap<FMaterialShaderMapContent, FShaderM
 {
     public FMaterialShaderMapId ShaderMapId;
 
+    /// <summary>Set for a shader map from before memory images, which has no frozen content.</summary>
+    [JsonIgnore] public FLegacyMaterialShaderMap? Legacy;
+
     public FMaterialShaderMap()
     {
         ShaderMapId = new FMaterialShaderMapId();
+    }
+
+    internal void UseLegacy(FLegacyMaterialShaderMap legacy)
+    {
+        Legacy = legacy;
+        ShaderMapId.QualityLevel = legacy.QualityLevel;
+        ShaderMapId.FeatureLevel = legacy.FeatureLevel;
+        ShaderMapId.CookedShaderMapIdHash = legacy.Id;
+        ShaderPlatform = legacy.Platform;
+        FrozenArchive = new FMemoryImageResult();
+        ContentError = "Shader map from before UE memory images. Read by the material worker.";
     }
 
     public new void Deserialize(FMaterialResourceProxyReader Ar)

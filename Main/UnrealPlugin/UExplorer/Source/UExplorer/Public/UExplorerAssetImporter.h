@@ -34,6 +34,8 @@ public:
 	static UCurveBase* ImportCurveFromJson(const FString& CurveJsonPath);
 	static UCurveLinearColorAtlas* ImportCurveAtlasFromJson(const FString& AtlasJsonPath);
 	static bool ImportNiagaraFromJson(const FString& NiagaraJsonPath);
+	static UObject* ImportNiagaraParameterCollectionFromJson(const FString& NpcJsonPath);
+	static UObject* ImportNiagaraParameterCollectionInstanceFromJson(const FString& NpciJsonPath);
 	static bool ImportWorldFromJson(const FString& WorldJsonPath);
 	/** Standalone Blueprint import: rebuilds the SimpleConstructionScript component tree (meshes only)
 	 *  from a "blueprint.json" (BlueprintName/BlueprintPackagePath/Components). Deliberately does NOT

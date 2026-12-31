@@ -36,6 +36,7 @@ public class UExplorer : ModuleRules
 			"SkeletalMeshDescription",
 			"ImageWrapper",
 			"Landscape",
+			"PhysicsCore",
 			"RHI",
 			"RenderCore",
 			"MovieScene",

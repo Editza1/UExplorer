@@ -1,0 +1,23 @@
+{
+  "Name": "Fixture_Bc5Normal",
+  "BlendMode": "BLEND_Opaque",
+  "ShadingModel": "MSM_DefaultLit",
+  "MaterialDomain": "MD_Surface",
+  "TwoSided": false,
+  "TangentSpaceNormal": true,
+  "PsMaterialCbSlot": 1,
+  "PsViewCbSlot": 0,
+  "EvaluatedCbSlots": [
+    [0.5, 0.6, 0.7, 1.0]
+  ],
+  "CbVectorCount": 1,
+  "PsTextureSlots": { "t0": "CustomBumpMapNoSuffix" },
+  "PsTextureParamNames": { "t0": "DetailNorm" },
+  "Textures": {
+    "CustomBumpMapNoSuffix": {
+      "Path": "Game/Textures/CustomBumpMapNoSuffix.uasset",
+      "CompressionSettings": "TC_Normalmap",
+      "SRGB": false
+    }
+  }
+}

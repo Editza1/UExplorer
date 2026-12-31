@@ -116,6 +116,7 @@ public sealed class Ue52MainEditor : IDisposable
     private volatile bool _loadingWorld;
     private string _loadingWorldName = string.Empty;
     private WorldScene? _pendingScene;
+    private int _loadWorldSerial;
     private bool _focusViewportNextFrame;
     private SceneLevel? _activeSpawnLevel;
 
@@ -408,7 +409,9 @@ public sealed class Ue52MainEditor : IDisposable
     {
         Interlocked.Increment(ref _mountGeneration);
         Interlocked.Increment(ref _worldGeneration);
+        Interlocked.Increment(ref _loadWorldSerial);
         Interlocked.Exchange(ref _pendingScene, null);
+        _loadingWorld = false;
         _commandHistory.Clear();
         _clipboard.Clear();
         _activeSpawnLevel = null;
@@ -654,6 +657,9 @@ public sealed class Ue52MainEditor : IDisposable
             if (ImGui.MenuItem("Unload Current World"))
             {
                 Interlocked.Increment(ref _worldGeneration);
+                Interlocked.Increment(ref _loadWorldSerial);
+                Interlocked.Exchange(ref _pendingScene, null);
+                _loadingWorld = false;
                 _scene.Clear();
                 _commandHistory.Clear();
                 _activeSpawnLevel = null;
@@ -2907,6 +2913,7 @@ public sealed class Ue52MainEditor : IDisposable
         _loadingWorldName = world.Name;
         _focusViewportNextFrame = true;
         Interlocked.Increment(ref _worldGeneration);
+        var loadSerial = Interlocked.Increment(ref _loadWorldSerial);
         var mountGen = Volatile.Read(ref _mountGeneration);
         _ = Task.Run(() =>
         {
@@ -2914,16 +2921,21 @@ public sealed class Ue52MainEditor : IDisposable
             {
                 var staged = new WorldScene();
                 WorldLoader.LoadWorld(world, staged, prov, AddLog);
-                if (Volatile.Read(ref _mountGeneration) == mountGen && !_disposed)
+                // Only publish if this load is still the active one (no newer load, unload or remount).
+                if (Volatile.Read(ref _mountGeneration) == mountGen &&
+                    Volatile.Read(ref _loadWorldSerial) == loadSerial && !_disposed)
+                {
                     Interlocked.Exchange(ref _pendingScene, staged);
+                }
             }
             catch (Exception ex)
             {
-                AddLog($"Failed to load world {world.Name}: {ex.Message}");
+                AddLog($"Failed to load world {world.Name}: {ex}");
             }
             finally
             {
-                _loadingWorld = false;
+                if (Volatile.Read(ref _loadWorldSerial) == loadSerial)
+                    _loadingWorld = false;
             }
         });
     }

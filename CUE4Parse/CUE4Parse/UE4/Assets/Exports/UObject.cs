@@ -6,6 +6,7 @@ using CUE4Parse.UE4.Assets.Objects;
 using CUE4Parse.UE4.Assets.Objects.Properties;
 using CUE4Parse.UE4.Assets.Objects.Unversioned;
 using CUE4Parse.UE4.Assets.Readers;
+using CUE4Parse.UE4.Assets.Exports.Niagara;
 using CUE4Parse.UE4.Exceptions;
 using CUE4Parse.UE4.Objects.Core.Misc;
 using CUE4Parse.UE4.Objects.UObject;
@@ -352,7 +353,15 @@ public class UObject : AbstractPropertyHolder
         var type = struc.Name;
 
         Struct? propMappings = null;
-        if (struc is UScriptClass)
+        // Optional Niagara editor-data packages contain reflected /Script/NiagaraEditor classes
+        // and editor-only tails which retail/mobile mappings intentionally omit. Resolve the
+        // archive-scoped supplement first; the provider's active runtime mappings are never
+        // mutated and remain authoritative for ordinary packages.
+        var usingNiagaraSupplement = NiagaraOptionalEditorTypeMappings.TryResolve(Ar, type, out var niagaraEditorMappings);
+        var isNiagaraAuthoringType = NiagaraOptionalEditorTypeMappings.IsNiagaraAuthoringType(type);
+        if (usingNiagaraSupplement)
+            propMappings = niagaraEditorMappings;
+        else if (struc is UScriptClass)
             Ar.Owner!.Mappings?.Types.TryGetValue(type, out propMappings);
         else
             propMappings = new SerializedStruct(Ar.Owner!.Mappings, struc);
@@ -363,6 +372,7 @@ public class UObject : AbstractPropertyHolder
         }
 
         using var it = new FIterator(header);
+        string? previousProperty = null;
         do
         {
             var (val, isNonZero) = it.Current;
@@ -373,15 +383,24 @@ public class UObject : AbstractPropertyHolder
                 {
                     var tag = new FPropertyTag(Ar, propertyInfo, ReadType.NORMAL);
                     if (tag.Tag != null)
+                    {
                         properties.Add(tag);
+                        previousProperty = propertyInfo.Name;
+                    }
                     else
                     {
-                        throw new ParserException(Ar, $"{type}: Failed to serialize property {propertyInfo.MappingType.Type} {propertyInfo.Name}. Can't proceed with serialization (Serialized {properties.Count} properties until now)");
+                        var supplement = isNiagaraAuthoringType
+                            ? $", niagaraSchema={(usingNiagaraSupplement ? NiagaraOptionalEditorTypeMappings.LegacyUe53ProfileName : "provider/serialized-struct")}, localSlots={propMappings.PropertyCount}, totalSlots={propMappings.CountProperties(true)}, previous={previousProperty ?? "<none>"}, archivePos={Ar.Position}"
+                            : string.Empty;
+                        throw new ParserException(Ar, $"{type}: Failed to serialize property slot={val} {propertyInfo.MappingType.Type} {propertyInfo.Name}. Can't proceed with serialization (Serialized {properties.Count} properties until now{supplement})");
                     }
                 }
                 else
                 {
-                    throw new ParserException(Ar, $"{type}: Unknown property with value {val}. Can't proceed with serialization (Serialized {properties.Count} properties until now)");
+                    var supplement = isNiagaraAuthoringType
+                        ? $", niagaraSchema={(usingNiagaraSupplement ? NiagaraOptionalEditorTypeMappings.LegacyUe53ProfileName : "provider/serialized-struct")}, localSlots={propMappings.PropertyCount}, totalSlots={propMappings.CountProperties(true)}, previous={previousProperty ?? "<none>"}, archivePos={Ar.Position}"
+                        : string.Empty;
+                    throw new ParserException(Ar, $"{type}: Unknown property slot={val}. Can't proceed with serialization (Serialized {properties.Count} properties until now{supplement})");
                 }
             }
             // The value is serialized as zero meaning we don't have to read any bytes here
@@ -390,6 +409,7 @@ public class UObject : AbstractPropertyHolder
                 if (propMappings.TryGetValue(val, out var propertyInfo))
                 {
                     properties.Add(new FPropertyTag(Ar, propertyInfo, ReadType.ZERO));
+                    previousProperty = propertyInfo.Name;
                 }
                 else
                 {
@@ -426,7 +446,13 @@ public class UObject : AbstractPropertyHolder
     {
         var type = struc.Name;
         Struct? propMappings = null;
-        if (struc is UScriptClass)
+        // Optional Niagara editor-data packages contain reflected /Script/NiagaraEditor classes
+        // and editor-only tails which retail/mobile mappings intentionally omit. Resolve the
+        // archive-scoped supplement first; the provider's active runtime mappings are never
+        // mutated and remain authoritative for ordinary packages.
+        if (NiagaraOptionalEditorTypeMappings.TryResolve(Ar, type, out var niagaraEditorMappings))
+            propMappings = niagaraEditorMappings;
+        else if (struc is UScriptClass)
             Ar.Owner!.Mappings?.Types.TryGetValue(type, out propMappings);
         else
             propMappings = new SerializedStruct(Ar.Owner!.Mappings, struc);

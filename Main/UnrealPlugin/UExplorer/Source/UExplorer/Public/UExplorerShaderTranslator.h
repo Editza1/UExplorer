@@ -17,11 +17,43 @@ class UEXPLORER_API FUExplorerShaderTranslator
 {
 public:
 	/**
+	 * Descriptor for one cooked static-switch permutation merged into a shared parent UMaterial.
+	 */
+	struct FSwitchVariantInput
+	{
+		FString PermKey;
+		FString Name;
+		FString PixelShaderAsm;
+		TSharedPtr<FJsonObject> MatObj;
+		TMap<FString, bool> Switches;
+	};
+
+	/**
+	 * Translates a list of cooked static-switch variants (<= 16) into a single native UMaterial using
+	 * a minimal binary decision tree of UMaterialExpressionStaticSwitchParameter nodes (zero Custom, zero Substrate).
+	 */
+	static bool TranslateMaterialShaderWithSwitchVariants(
+		UMaterial* TargetMaterial,
+		const TArray<FSwitchVariantInput>& Variants,
+		const TMap<FString, UTexture2D*>& ImportedTextures,
+		const TMap<FString, UTexture*>* ImportedAnyTextures = nullptr);
+
+	/**
 	 * Translates a cooked DXBC PixelShaderAsm string (plus parameter metadata and imported textures)
 	 * directly into connected UE5 UMaterialExpression nodes on TargetMaterial.
 	 * Returns true if at least one live output pin was reconstructed and connected.
 	 */
 	static bool TranslateMaterialShader(
+		UMaterial* TargetMaterial,
+		const FString& PixelShaderAsm,
+		const TSharedPtr<FJsonObject>& MatObj,
+		const TMap<FString, UTexture2D*>& ImportedTextures,
+		const TMap<FString, UTexture*>* ImportedAnyTextures = nullptr);
+
+	/**
+	 * Legacy heuristic DXBC translator preserved side-by-side for regression comparison and rollback.
+	 */
+	static bool TranslateMaterialShaderLegacy(
 		UMaterial* TargetMaterial,
 		const FString& PixelShaderAsm,
 		const TSharedPtr<FJsonObject>& MatObj,

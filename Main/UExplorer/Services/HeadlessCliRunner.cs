@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using CUE4Parse.FileProvider;
+using CUE4Parse.FileProvider.Objects;
 using CUE4Parse.UE4.Assets.Exports;
 using CUE4Parse.UE4.Assets.Exports.Material;
 using UExplorer.Config;
@@ -326,6 +327,11 @@ public static class HeadlessCliRunner
         var mat = new MaterialAsset(matObj);
         Console.WriteLine($"=== Material: {mat.Name} ({matObj.ExportType}) ===");
         Console.WriteLine($"Parent={mat.Parent?.Name ?? "<none>"} BlendMode={mat.BlendMode} ShadingModel={mat.ShadingModel} Domain={mat.MaterialDomain} TwoSided={mat.TwoSided} IsUnlit={mat.IsUnlit} Clip={mat.OpacityMaskClipValue:F3}");
+        var exports = pkg.GetExports().ToArray();
+        Console.WriteLine($"Exports={exports.Length}: {string.Join(", ", exports.Take(12).Select(e => $"{e.Name}:{e.ExportType}"))}");
+        var exprCount = exports.Count(e => (e.ExportType ?? string.Empty).StartsWith("MaterialExpression", StringComparison.OrdinalIgnoreCase));
+        var editorData = exports.FirstOrDefault(e => (e.ExportType ?? string.Empty).Contains("MaterialEditorOnlyData", StringComparison.OrdinalIgnoreCase));
+        Console.WriteLine($"ExpressionExports={exprCount}; EditorOnlyData={(editorData is null ? "<none>" : editorData.ExportType)}");
         return true;
     }
 }

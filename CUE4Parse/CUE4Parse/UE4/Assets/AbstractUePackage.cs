@@ -4,6 +4,7 @@ using System.Text;
 using CUE4Parse.FileProvider;
 using CUE4Parse.MappingsProvider;
 using CUE4Parse.UE4.Assets.Exports;
+using CUE4Parse.UE4.Assets.Exports.Niagara;
 using CUE4Parse.UE4.Assets.Readers;
 using CUE4Parse.UE4.Exceptions;
 using CUE4Parse.UE4.Objects.UObject;
@@ -87,6 +88,11 @@ public abstract class AbstractUePackage : UObject, IPackage
         try
         {
             if (serialSize == 0) return; // Empty Export
+            if (NiagaraOptionalEditorTypeMappings.ShouldSkipOptionalRuntimeBody(Ar, obj))
+            {
+                Ar.Position = validPos;
+                return;
+            }
             obj.Deserialize(Ar, validPos);
 #if DEBUG
             var remaining = validPos - Ar.Position;
@@ -106,6 +112,7 @@ public abstract class AbstractUePackage : UObject, IPackage
         }
         catch (Exception e)
         {
+            NiagaraOptionalEditorTypeMappings.RecordDecodeFailure(Ar, obj, e, serialOffset, validPos);
             if (Globals.FatalObjectSerializationErrors)
             {
                 throw new ParserException($"Could not read {obj.ExportType} named {obj.Name} correctly", e);

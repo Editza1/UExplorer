@@ -62,6 +62,7 @@ def verify_niagara_file(niagara_json_path: str, verbose: bool = True) -> Tuple[b
 
     data = json.load(open(niagara_json_path, "r", encoding="utf-8"))
     errors: List[str] = []
+    material_errors: List[str] = []
     name = data.get("Name", "<unnamed>")
 
     for req in ("Name", "ClassName", "PackagePath"):
@@ -71,23 +72,53 @@ def verify_niagara_file(niagara_json_path: str, verbose: bool = True) -> Tuple[b
     sprites = data.get("SpriteEmitters") or []
     meshes = data.get("MeshEmitters") or []
     lights = data.get("LightEmitters") or []
-    if len(sprites) + len(meshes) + len(lights) == 0:
+    empty_emitters = data.get("EmptyEmitters") or []
+    unsupported_renderers = data.get("UnsupportedRenderers") or []
+    if len(sprites) + len(meshes) + len(lights) + len(empty_emitters) == 0:
         errors.append("System has 0 emitters")
+
+    # Explicit correctness gates: unsupported renderer types and GPU emitters cannot be imported
+    # losslessly by the descriptor importer, so they are reported as Niagara-domain failures.
+    if isinstance(unsupported_renderers, list) and len(unsupported_renderers) > 0:
+        for ur in unsupported_renderers:
+            errors.append(f"UnsupportedRenderer: {ur}")
+    elif unsupported_renderers:
+        errors.append("UnsupportedRenderers is not a list")
+    if not isinstance(empty_emitters, list):
+        errors.append("EmptyEmitters is not a list")
+        empty_emitters = []
+    for idx, ee in enumerate(empty_emitters):
+        if not isinstance(ee, dict) or not ee.get("EmitterName"):
+            errors.append(f"EmptyEmitters[{idx}]: missing EmitterName")
+        elif not isinstance(ee.get("Enabled", False), bool):
+            errors.append(f"EmptyEmitters[{idx}]: Enabled is not bool")
+
+    completeness = data.get("ImportCompleteness")
+    if isinstance(completeness, dict):
+        if completeness.get("HasGpuEmitters") is True:
+            errors.append("HasGpuEmitters=true (descriptor import would be lossy)")
+        if isinstance(completeness.get("UnsupportedRendererCount"), int):
+            if completeness["UnsupportedRendererCount"] > 0 and len(unsupported_renderers) == 0:
+                errors.append("ImportCompleteness.UnsupportedRendererCount > 0 but UnsupportedRenderers missing")
+            if completeness["UnsupportedRendererCount"] != len(unsupported_renderers):
+                errors.append("ImportCompleteness.UnsupportedRendererCount mismatch")
+    elif completeness is not None:
+        errors.append("ImportCompleteness is not an object")
 
     checked_mats: Dict[str, float] = {}
 
     def check_material(mat_json: Optional[str], emitter_label: str):
         if not mat_json or not os.path.exists(mat_json):
-            errors.append(f"{emitter_label}: missing MaterialJson '{mat_json}'")
+            material_errors.append(f"{emitter_label}: missing MaterialJson '{mat_json}'")
             return
         mat_dir = os.path.dirname(mat_json)
         if mat_dir not in checked_mats:
             checked_mats[mat_dir] = vm.verify_cpp_dir(mat_dir, verbose=False)
         err = checked_mats[mat_dir]
         if err < 0:
-            errors.append(f"{emitter_label}: material '{os.path.basename(mat_dir)}' missing shader asm")
+            material_errors.append(f"{emitter_label}: material '{os.path.basename(mat_dir)}' missing shader asm")
         elif err > 1e-3:
-            errors.append(f"{emitter_label}: material '{os.path.basename(mat_dir)}' shader diff={err:.4f}")
+            material_errors.append(f"{emitter_label}: material '{os.path.basename(mat_dir)}' shader diff={err:.4f}")
 
     for idx, se in enumerate(sprites):
         en = se.get("EmitterName", f"Sprite[{idx}]")
@@ -164,13 +195,17 @@ def verify_niagara_file(niagara_json_path: str, verbose: bool = True) -> Tuple[b
             if not isinstance(val, (int, float)) or not math.isfinite(val) or val < 0:
                 errors.append(f"Light '{en}': invalid {fld}={val}")
 
-    ok = len(errors) == 0
+    # Material-domain issues are tracked separately from Niagara-domain issues so material regressions
+    # are attributed accurately (the contract for material 1:1 lives in verify_material.py).
     if verbose:
-        status = "PASS" if ok else f"FAIL ({len(errors)} issues)"
-        print(f"[{status}] {name} ({len(sprites)} sprites, {len(meshes)} meshes, {len(lights)} lights, {len(checked_mats)} materials)")
+        status = "PASS" if len(errors) == 0 else f"FAIL ({len(errors)} issues)"
+        mat_note = f", material issues {len(material_errors)}" if material_errors else ""
+        print(f"[{status}] {name} ({len(sprites)} sprites, {len(meshes)} meshes, {len(lights)} lights, {len(empty_emitters)} empty, {len(checked_mats)} materials{mat_note})")
         for e in errors:
             print(f"  - {e}")
-    return ok, errors
+        for e in material_errors:
+            print(f"  - [material] {e}")
+    return len(errors) == 0, errors + material_errors
 
 
 def find_all_niagara_jsons(root: str) -> List[str]:
@@ -190,14 +225,17 @@ if __name__ == "__main__":
         paths = find_all_niagara_jsons(root)
         pass_cnt = 0
         fail_cnt = 0
+        mat_only_cnt = 0
         for p in paths:
-            ok, _ = verify_niagara_file(p, verbose=True)
+            ok, errs = verify_niagara_file(p, verbose=True)
             if ok:
                 pass_cnt += 1
+            elif errs and all(e.startswith("[material] ") for e in errs):
+                mat_only_cnt += 1
             else:
                 fail_cnt += 1
-        print(f"\nVerified {len(paths)} Niagara systems: {pass_cnt} PASS, {fail_cnt} FAIL")
-        sys.exit(1 if fail_cnt > 0 else 0)
+        print(f"\nVerified {len(paths)} Niagara systems: {pass_cnt} PASS, {fail_cnt} FAIL, {mat_only_cnt} MATERIAL-ONLY FAIL")
+        sys.exit(1 if (fail_cnt + mat_only_cnt) > 0 else 0)
     else:
         ok, _ = verify_niagara_file(sys.argv[1], verbose=True)
         sys.exit(0 if ok else 1)

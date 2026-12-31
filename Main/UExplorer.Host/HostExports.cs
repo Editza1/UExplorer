@@ -461,7 +461,17 @@ public static class HostExports
             {
                 foreach (var (p, v) in kindsObj)
                 {
-                    if (v?.GetValue<string>() is { Length: > 0 } k) KindCache[p] = k;
+                    if (v?.GetValue<string>() is { Length: > 0 } k)
+                    {
+                        var fileName = Path.GetFileNameWithoutExtension(p);
+                        if (k == "Niagara" &&
+                            (fileName.StartsWith("NPC_", StringComparison.OrdinalIgnoreCase) ||
+                             fileName.StartsWith("NPCI_", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            continue; // Self-heal stale pre-NPC KindCache entries
+                        }
+                        KindCache[p] = k;
+                    }
                 }
             }
         }
@@ -689,7 +699,7 @@ public static class HostExports
         string[][] prefixes =
         [
             ["MI_", "MaterialInstance"], ["M_", "Material"], ["MF_", "MaterialFunction"], ["MPC_", "MaterialParameterCollection"],
-            ["T_", "Texture"], ["TC_", "TextureCube"], ["NS_", "Niagara"], ["NE_", "Niagara"], ["P_", "ParticleSystem"],
+            ["T_", "Texture"], ["TC_", "TextureCube"], ["NPCI_", "NiagaraParameterCollectionInstance"], ["NPC_", "NiagaraParameterCollection"], ["NS_", "Niagara"], ["NE_", "Niagara"], ["P_", "ParticleSystem"],
             ["CLA_", "CurveLinearColorAtlas"], ["CLC_", "CurveLinearColor"], ["CL_", "CurveLinearColor"],
             ["CV_", "CurveVector"], ["CF_", "CurveFloat"],
             ["WBP_", "WidgetBlueprint"], ["LS_", "LevelSequence"], ["BP_", "Blueprint"], ["B_", "Blueprint"],
@@ -766,6 +776,8 @@ public static class HostExports
                 if (mainClass == "TextureCube") return "TextureCube";
                 if (mainClass == "VolumeTexture") return "VolumeTexture";
                 if (mainClass.StartsWith("Texture", StringComparison.Ordinal)) return "Texture";
+                if (mainClass == "NiagaraParameterCollection") return "NiagaraParameterCollection";
+                if (mainClass == "NiagaraParameterCollectionInstance") return "NiagaraParameterCollectionInstance";
                 if (mainClass.StartsWith("Niagara", StringComparison.Ordinal)) return "Niagara";
                 if (mainClass.StartsWith("Anim", StringComparison.Ordinal)) return "Animation";
                 if (mainClass.StartsWith("Sound", StringComparison.Ordinal)) return "Sound";
@@ -810,6 +822,8 @@ public static class HostExports
                 "TextureCube" => "TextureCube",
                 "VolumeTexture" => "VolumeTexture",
                 _ when c.StartsWith("Texture", StringComparison.Ordinal) => "Texture",
+                "NiagaraParameterCollection" => "NiagaraParameterCollection",
+                "NiagaraParameterCollectionInstance" => "NiagaraParameterCollectionInstance",
                 _ when c.StartsWith("Niagara", StringComparison.Ordinal) => "Niagara",
                 _ when c.StartsWith("Anim", StringComparison.Ordinal) => "Animation",
                 _ when c.StartsWith("Sound", StringComparison.Ordinal) => "Sound",

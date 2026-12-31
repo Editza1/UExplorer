@@ -304,6 +304,15 @@ namespace FMath {
     inline int32 RoundToInt(float v) { return (int32)std::llround(v); }
     inline int32 CeilToInt(float v) { return (int32)std::ceil(v); }
     inline int32 FloorToInt(float v) { return (int32)std::floor(v); }
+    inline float FloorToFloat(float v) { return std::floor(v); }
+    inline float CeilToFloat(float v) { return std::ceil(v); }
+    inline float RoundHalfToEven(float v) { return std::rint(v); }
+    inline float Log2(float v) { return std::log2(v); }
+    inline float Exp2(float v) { return std::exp2(v); }
+    inline float Sin(float v) { return std::sin(v); }
+    inline float Cos(float v) { return std::cos(v); }
+    inline float Fmod(float a, float b) { return std::fmod(a, b); }
+    inline float Pow(float a, float b) { return std::pow(a, b); }
     inline bool IsFinite(float v) { return std::isfinite(v); }
 }
 
@@ -318,6 +327,7 @@ namespace FMemory {
 
 namespace FCString {
     inline int32 Atoi(const wchar_t* S) { return S ? std::wcstol(S, nullptr, 10) : 0; }
+    inline int64 Atoi64(const wchar_t* S) { return S ? std::wcstoll(S, nullptr, 10) : 0; }
     inline float Atof(const wchar_t* S) { return S ? std::wcstof(S, nullptr) : 0.0f; }
     inline uint32 Strtoui64(const wchar_t* S, wchar_t** End, int Base) { return S ? (uint32)std::wcstoull(S, End, Base) : 0; }
 }

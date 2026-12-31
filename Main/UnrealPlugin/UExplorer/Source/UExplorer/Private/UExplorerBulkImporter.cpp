@@ -15,6 +15,7 @@
 #include "IContentBrowserSingleton.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
+#include "Misc/ScopeLock.h"
 #include "UObject/UObjectGlobals.h"
 #include "Widgets/Notifications/SNotificationList.h"
 
@@ -26,23 +27,69 @@ FUExplorerBulkImporter& FUExplorerBulkImporter::Get()
 	return Instance;
 }
 
+bool FUExplorerBulkImporter::IsImportableKind(const FString& Kind)
+{
+	// Browse/classification kind -> exporter manifest AssetKind with an importer branch wired
+	// end-to-end in UExplorerAssetImporter::ImportManifestJson.
+	//   WidgetBlueprint/Widget -> manifest "Widget"              (ImportWidgetFromJson)
+	//   ParticleSystem          -> manifest "Niagara" (Cascade)  (ImportNiagaraFromJson)
+	//   MaterialFunction        -> manifest "MaterialFunction"   (ImportMaterialFunctionFromJson)
+	// Generic "Asset", Animation, DataTable, MaterialParameterCollection and game DataAssets
+	// have no converter and must not be queued silently.
+	return Kind.Equals(TEXT("StaticMesh"), ESearchCase::IgnoreCase) ||
+		Kind.Equals(TEXT("SkeletalMesh"), ESearchCase::IgnoreCase) ||
+		Kind.Equals(TEXT("Material"), ESearchCase::IgnoreCase) ||
+		Kind.Equals(TEXT("MaterialInstance"), ESearchCase::IgnoreCase) ||
+		Kind.Equals(TEXT("MaterialFunction"), ESearchCase::IgnoreCase) ||
+		Kind.Equals(TEXT("Texture"), ESearchCase::IgnoreCase) ||
+		Kind.Equals(TEXT("TextureCube"), ESearchCase::IgnoreCase) ||
+		Kind.Equals(TEXT("VolumeTexture"), ESearchCase::IgnoreCase) ||
+		Kind.Equals(TEXT("CurveLinearColorAtlas"), ESearchCase::IgnoreCase) ||
+		Kind.Equals(TEXT("CurveLinearColor"), ESearchCase::IgnoreCase) ||
+		Kind.Equals(TEXT("CurveFloat"), ESearchCase::IgnoreCase) ||
+		Kind.Equals(TEXT("CurveVector"), ESearchCase::IgnoreCase) ||
+		Kind.Equals(TEXT("Niagara"), ESearchCase::IgnoreCase) ||
+		Kind.Equals(TEXT("ParticleSystem"), ESearchCase::IgnoreCase) ||
+		Kind.Equals(TEXT("World"), ESearchCase::IgnoreCase) ||
+		Kind.Equals(TEXT("LevelSequence"), ESearchCase::IgnoreCase) ||
+		Kind.Equals(TEXT("Blueprint"), ESearchCase::IgnoreCase) ||
+		Kind.Equals(TEXT("WidgetBlueprint"), ESearchCase::IgnoreCase) ||
+		Kind.Equals(TEXT("Widget"), ESearchCase::IgnoreCase) ||
+		Kind.Equals(TEXT("Font"), ESearchCase::IgnoreCase) ||
+		Kind.Equals(TEXT("FontFace"), ESearchCase::IgnoreCase) ||
+		Kind.Equals(TEXT("Sound"), ESearchCase::IgnoreCase);
+}
+
 bool FUExplorerBulkImporter::IsKindEnabled(const FString& Kind) const
 {
+	if (!IsImportableKind(Kind)) return false;
 	const UUExplorerSettings& S = UUExplorerSettings::Get();
-	if (Kind == TEXT("StaticMesh")) return S.bImportStaticMeshes;
-	if (Kind == TEXT("Material") || Kind == TEXT("MaterialInstance")) return S.bImportMaterials;
-	if (Kind == TEXT("Texture")) return S.bImportTextures;
-	if (Kind == TEXT("Niagara")) return S.bImportNiagara;
-	if (Kind == TEXT("WidgetBlueprint")) return S.bImportWidgets;
-	if (Kind == TEXT("LevelSequence")) return S.bImportLevelSequences;
-	if (Kind == TEXT("World")) return S.bImportWorlds;
-	return false; // skeletal meshes, animations, blueprints, sounds, data assets: no converter yet
+	if (Kind.Equals(TEXT("StaticMesh"), ESearchCase::IgnoreCase) || Kind.Equals(TEXT("SkeletalMesh"), ESearchCase::IgnoreCase))
+		return S.bImportStaticMeshes;
+	if (Kind.Equals(TEXT("Material"), ESearchCase::IgnoreCase) || Kind.Equals(TEXT("MaterialInstance"), ESearchCase::IgnoreCase) ||
+		Kind.Equals(TEXT("MaterialFunction"), ESearchCase::IgnoreCase) ||
+		Kind.Equals(TEXT("CurveLinearColorAtlas"), ESearchCase::IgnoreCase) ||
+		Kind.Equals(TEXT("CurveLinearColor"), ESearchCase::IgnoreCase) ||
+		Kind.Equals(TEXT("CurveFloat"), ESearchCase::IgnoreCase) ||
+		Kind.Equals(TEXT("CurveVector"), ESearchCase::IgnoreCase))
+		return S.bImportMaterials;
+	if (Kind.Equals(TEXT("Texture"), ESearchCase::IgnoreCase) || Kind.Equals(TEXT("TextureCube"), ESearchCase::IgnoreCase) ||
+		Kind.Equals(TEXT("VolumeTexture"), ESearchCase::IgnoreCase))
+		return S.bImportTextures;
+	if (Kind.Equals(TEXT("Niagara"), ESearchCase::IgnoreCase) || Kind.Equals(TEXT("ParticleSystem"), ESearchCase::IgnoreCase))
+		return S.bImportNiagara;
+	if (Kind.Equals(TEXT("WidgetBlueprint"), ESearchCase::IgnoreCase) || Kind.Equals(TEXT("Widget"), ESearchCase::IgnoreCase))
+		return S.bImportWidgets;
+	if (Kind.Equals(TEXT("LevelSequence"), ESearchCase::IgnoreCase))
+		return S.bImportLevelSequences;
+	if (Kind.Equals(TEXT("World"), ESearchCase::IgnoreCase))
+		return S.bImportWorlds;
+	// Blueprints, sounds, fonts have no dedicated setting toggle: importable kinds stay enabled.
+	return true;
 }
 
 void FUExplorerBulkImporter::Start()
 {
-	OverridePrefixes.Reset();
-	bIgnoreJournal = false;
 	StartFolders({}, false);
 }
 
@@ -61,29 +108,60 @@ void FUExplorerBulkImporter::StartFolders(const TArray<FString>& PakFolderPrefix
 	if (bRunning) return;
 	if (!FUExplorerPakSession::IsMounted())
 	{
-		FUExplorerPakSession::MountAsync([this, PakFolderPrefixes, bForceReimport](TSharedPtr<FJsonObject> Res)
+		const int32 RequestSerial = ++StartRequestSerial;
+		FUExplorerPakSession::MountAsync([this, PakFolderPrefixes, bForceReimport, RequestSerial](TSharedPtr<FJsonObject> Res)
 		{
-			if (Res.IsValid() && Res->GetBoolField(TEXT("ok"))) StartFolders(PakFolderPrefixes, bForceReimport);
+			if (RequestSerial != StartRequestSerial || bRunning) return;
+			if (Res.IsValid() && Res->GetBoolField(TEXT("ok")))
+			{
+				StartFoldersNow(PakFolderPrefixes, bForceReimport);
+			}
+			else
+			{
+				FString MountError;
+				if (Res.IsValid()) Res->TryGetStringField(TEXT("error"), MountError);
+				if (MountError.IsEmpty()) MountError = Res.IsValid() ? TEXT("mount failed") : TEXT("no response");
+				UE_LOG(LogUExplorerBulk, Warning, TEXT("Bulk import not started: mount failed (%s)"), *MountError);
+			}
 		});
 		return;
 	}
+	++StartRequestSerial;
+	StartFoldersNow(PakFolderPrefixes, bForceReimport);
+}
+
+void FUExplorerBulkImporter::StartFoldersNow(const TArray<FString>& PakFolderPrefixes, bool bForceReimport)
+{
+	if (bRunning) return;
 	if (FUExplorerAssetImporter::OutputPluginName.IsEmpty())
 	{
 		UE_LOG(LogUExplorerBulk, Error, TEXT("No output plugin set (mount failed?)"));
 		return;
 	}
 
+	{
+		FScopeLock Lock(&ResultLock);
+		++Generation;
+		PendingResult.Reset();
+		PendingResultGeneration = 0;
+		PendingResultRequestId = 0;
+		ActiveExportGeneration = 0;
+		ActiveExportRequestId = 0;
+	}
+	CurrentRequestId = 0;
+
 	OverridePrefixes = PakFolderPrefixes;
 	bExplicitItemsMode = false;
 	ImportedWorldPackages.Reset();
 	LastImportedPackagePath.Reset();
 	bIgnoreJournal = bForceReimport;
-
-	bRunning = true;
 	bPaused = false;
-	bExportInFlight = bPageInFlight = false;
+	bExportInFlight = false;
+	bPageInFlight = false;
+	bHasFetchedPage = false;
 	Total = NextOffset = Done = Imported = Skipped = Failed = SinceSave = 0;
 	Queue.Reset();
+	Current = FItem();
 	StartTime = FPlatformTime::Seconds();
 	JournalPath = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("UExplorer"), FString::Printf(TEXT("ImportJournal_%s.txt"), *FUExplorerAssetImporter::OutputPluginName));
 	if (!bIgnoreJournal)
@@ -94,6 +172,8 @@ void FUExplorerBulkImporter::StartFolders(const TArray<FString>& PakFolderPrefix
 	{
 		Journal.Reset();
 	}
+
+	bRunning = true;
 
 	const FString Title = PakFolderPrefixes.Num() == 0
 		? TEXT("UExplorer: importing paks...")
@@ -117,12 +197,31 @@ void FUExplorerBulkImporter::StartItems(const TArray<FUExplorerBulkItem>& Items,
 	if (bRunning || Items.Num() == 0) return;
 	if (!FUExplorerPakSession::IsMounted())
 	{
-		FUExplorerPakSession::MountAsync([this, Items, bForceReimport](TSharedPtr<FJsonObject> Res)
+		const int32 RequestSerial = ++StartRequestSerial;
+		FUExplorerPakSession::MountAsync([this, Items, bForceReimport, RequestSerial](TSharedPtr<FJsonObject> Res)
 		{
-			if (Res.IsValid() && Res->GetBoolField(TEXT("ok"))) StartItems(Items, bForceReimport);
+			if (RequestSerial != StartRequestSerial || bRunning) return;
+			if (Res.IsValid() && Res->GetBoolField(TEXT("ok")))
+			{
+				StartItemsNow(Items, bForceReimport);
+			}
+			else
+			{
+				FString MountError;
+				if (Res.IsValid()) Res->TryGetStringField(TEXT("error"), MountError);
+				if (MountError.IsEmpty()) MountError = Res.IsValid() ? TEXT("mount failed") : TEXT("no response");
+				UE_LOG(LogUExplorerBulk, Warning, TEXT("Bulk import selected not started: mount failed (%s)"), *MountError);
+			}
 		});
 		return;
 	}
+	++StartRequestSerial;
+	StartItemsNow(Items, bForceReimport);
+}
+
+void FUExplorerBulkImporter::StartItemsNow(const TArray<FUExplorerBulkItem>& Items, bool bForceReimport)
+{
+	if (bRunning || Items.Num() == 0) return;
 	if (FUExplorerAssetImporter::OutputPluginName.IsEmpty())
 	{
 		UE_LOG(LogUExplorerBulk, Error, TEXT("No output plugin set (mount failed?)"));
@@ -134,12 +233,13 @@ void FUExplorerBulkImporter::StartItems(const TArray<FUExplorerBulkItem>& Items,
 	ImportedWorldPackages.Reset();
 	LastImportedPackagePath.Reset();
 	bIgnoreJournal = bForceReimport;
-
-	bRunning = true;
 	bPaused = false;
-	bExportInFlight = bPageInFlight = false;
-	NextOffset = Done = Imported = Skipped = Failed = SinceSave = 0;
+	bExportInFlight = false;
+	bPageInFlight = false;
+	bHasFetchedPage = false;
+	Total = NextOffset = Done = Imported = Skipped = Failed = SinceSave = 0;
 	Queue.Reset();
+	Current = FItem();
 	StartTime = FPlatformTime::Seconds();
 	JournalPath = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("UExplorer"), FString::Printf(TEXT("ImportJournal_%s.txt"), *FUExplorerAssetImporter::OutputPluginName));
 	if (!bIgnoreJournal)
@@ -156,17 +256,38 @@ void FUExplorerBulkImporter::StartItems(const TArray<FUExplorerBulkItem>& Items,
 	{
 		if (It.Path.IsEmpty() || SeenPaths.Contains(It.Path)) continue;
 		SeenPaths.Add(It.Path);
+		if (!IsImportableKind(It.Kind))
+		{
+			UE_LOG(LogUExplorerBulk, Verbose, TEXT("Skipping unsupported selected asset %s (%s)"), *It.Path, *It.Kind);
+			continue;
+		}
 		if (!bIgnoreJournal && Journal.Contains(It.Path)) { ++Done; ++Skipped; continue; }
 		Queue.Add(It);
 	}
 	Total = Done + Queue.Num();
 	if (Queue.Num() == 0)
 	{
-		Stop(TEXT("nothing to import"));
+		FNotificationInfo Info(FText::FromString(TEXT("UExplorer: nothing to import (unsupported or already imported)")));
+		Info.ExpireDuration = 3.0f;
+		FSlateNotificationManager::Get().AddNotification(Info);
+		UE_LOG(LogUExplorerBulk, Display, TEXT("Bulk import selected: nothing to import (%d selected, %d skipped)"), Items.Num(), Skipped);
 		return;
 	}
 
-	const FString Title = FString::Printf(TEXT("UExplorer: bulk importing %d selected assets..."), Total);
+	{
+		FScopeLock Lock(&ResultLock);
+		++Generation;
+		PendingResult.Reset();
+		PendingResultGeneration = 0;
+		PendingResultRequestId = 0;
+		ActiveExportGeneration = 0;
+		ActiveExportRequestId = 0;
+	}
+	CurrentRequestId = 0;
+
+	bRunning = true;
+
+	const FString Title = FString::Printf(TEXT("UExplorer: bulk importing %d selected assets..."), Queue.Num());
 	FNotificationInfo Info(FText::FromString(Title));
 	Info.bFireAndForget = false;
 	Info.bUseThrobber = true;
@@ -175,8 +296,8 @@ void FUExplorerBulkImporter::StartItems(const TArray<FUExplorerBulkItem>& Items,
 	if (Notification.IsValid()) Notification->SetCompletionState(SNotificationItem::CS_Pending);
 
 	TickHandle = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateRaw(this, &FUExplorerBulkImporter::Tick), 0.0f);
-	UE_LOG(LogUExplorerBulk, Display, TEXT("Bulk import selected into /%s/ started (%d items, force=%d)"),
-		*FUExplorerAssetImporter::OutputPluginName, Queue.Num(), bForceReimport ? 1 : 0);
+	UE_LOG(LogUExplorerBulk, Display, TEXT("Bulk import selected into /%s/ started (%d items, %d skipped, force=%d)"),
+		*FUExplorerAssetImporter::OutputPluginName, Queue.Num(), Skipped, bForceReimport ? 1 : 0);
 }
 
 void FUExplorerBulkImporter::TogglePause()
@@ -194,6 +315,7 @@ void FUExplorerBulkImporter::Cancel()
 void FUExplorerBulkImporter::ResetJournal()
 {
 	if (bRunning) return;
+	if (FUExplorerAssetImporter::OutputPluginName.IsEmpty()) return;
 	const FString Path = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("UExplorer"), FString::Printf(TEXT("ImportJournal_%s.txt"), *FUExplorerAssetImporter::OutputPluginName));
 	IFileManager::Get().Delete(*Path, false, true, true);
 	Journal.Reset();
@@ -222,12 +344,12 @@ void FUExplorerBulkImporter::AppendJournal(const FString& Status, const FString&
 	Journal.Add(Path);
 }
 
-void FUExplorerBulkImporter::FetchPage()
+void FUExplorerBulkImporter::FetchPage(int32 RunGeneration)
 {
 	bPageInFlight = true;
 	TArray<FString> Prefixes = OverridePrefixes.Num() > 0 ? OverridePrefixes : UUExplorerSettings::Get().ImportFolders;
 	const int32 Offset = NextOffset;
-	Async(EAsyncExecution::Thread, [this, Prefixes, Offset]()
+	Async(EAsyncExecution::Thread, [this, Prefixes, Offset, RunGeneration]()
 	{
 		TSharedRef<FJsonObject> Req = MakeShared<FJsonObject>();
 		Req->SetStringField(TEXT("cmd"), TEXT("enumerate"));
@@ -237,15 +359,16 @@ void FUExplorerBulkImporter::FetchPage()
 		for (const FString& S : Prefixes) P.Add(MakeShared<FJsonValueString>(S));
 		Req->SetArrayField(TEXT("prefixes"), P);
 		const TSharedPtr<FJsonObject> Res = FUExplorerDotNetHost::Get().Call(Req);
-		AsyncTask(ENamedThreads::GameThread, [this, Res]()
+		AsyncTask(ENamedThreads::GameThread, [this, Res, RunGeneration]()
 		{
+			if (!bRunning || RunGeneration != Generation) return;
 			bPageInFlight = false;
-			if (!bRunning) return;
 			if (!Res.IsValid() || !Res->GetBoolField(TEXT("ok")))
 			{
 				Stop(TEXT("enumerate failed: ") + (Res.IsValid() ? Res->GetStringField(TEXT("error")) : FString()));
 				return;
 			}
+			bHasFetchedPage = true;
 			Total = static_cast<int32>(Res->GetNumberField(TEXT("total")));
 			const TArray<TSharedPtr<FJsonValue>>* Assets = nullptr;
 			int32 Got = 0;
@@ -257,18 +380,22 @@ void FUExplorerBulkImporter::FetchPage()
 					if (!O.IsValid()) continue;
 					++Got;
 					FItem It{ O->GetStringField(TEXT("name")), O->GetStringField(TEXT("path")), O->GetStringField(TEXT("kind")) };
+					if (It.Path.IsEmpty()) { ++Done; ++Skipped; continue; }
 					if (Journal.Contains(It.Path)) { ++Done; ++Skipped; continue; }
 					if (!IsKindEnabled(It.Kind)) { ++Done; ++Skipped; continue; }
 					Queue.Add(MoveTemp(It));
 				}
 			}
 			NextOffset += Got;
-			if (Got == 0 && Queue.Num() == 0 && !bExportInFlight) Stop(TEXT("finished"));
+			if (Got == 0 && Queue.Num() == 0 && !bExportInFlight)
+			{
+				Stop(TEXT("finished"));
+			}
 		});
 	});
 }
 
-void FUExplorerBulkImporter::BeginNext()
+void FUExplorerBulkImporter::BeginNext(int32 RunGeneration)
 {
 	Current = Queue[0];
 	Queue.RemoveAt(0);
@@ -276,15 +403,37 @@ void FUExplorerBulkImporter::BeginNext()
 	AppendJournal(TEXT("inprogress"), Current.Path, Current.Kind); // a crash during this asset won't loop on restart
 	const FString Path = Current.Path;
 	const FString Name = Current.Name;
-	Async(EAsyncExecution::Thread, [this, Path, Name]()
+	const int32 RequestId = ++CurrentRequestId;
+	{
+		FScopeLock Lock(&ResultLock);
+		ActiveExportGeneration = RunGeneration;
+		ActiveExportRequestId = RequestId;
+		PendingResult.Reset();
+		PendingResultGeneration = 0;
+		PendingResultRequestId = 0;
+	}
+	Async(EAsyncExecution::Thread, [this, Path, Name, RunGeneration, RequestId]()
 	{
 		TSharedRef<FJsonObject> Req = MakeShared<FJsonObject>();
 		Req->SetStringField(TEXT("cmd"), TEXT("export"));
 		Req->SetStringField(TEXT("path"), Path);
 		Req->SetStringField(TEXT("name"), Name);
 		TSharedPtr<FJsonObject> Res = FUExplorerDotNetHost::Get().Call(Req);
+		if (!Res.IsValid())
+		{
+			Res = MakeShared<FJsonObject>();
+			Res->SetBoolField(TEXT("ok"), false);
+			Res->SetStringField(TEXT("error"), TEXT("no response from UExplorer.Host"));
+		}
 		FScopeLock Lock(&ResultLock);
-		PendingResult = Res.IsValid() ? Res : MakeShared<FJsonObject>();
+		// Ignore a stale worker from a cancelled/finished run or an older request: it must never
+		// overwrite the result of the asset currently being exported.
+		if (ActiveExportGeneration == RunGeneration && ActiveExportRequestId == RequestId)
+		{
+			PendingResult = Res;
+			PendingResultGeneration = RunGeneration;
+			PendingResultRequestId = RequestId;
+		}
 	});
 }
 
@@ -292,11 +441,12 @@ void FUExplorerBulkImporter::FinishCurrent(const TSharedPtr<FJsonObject>& Res)
 {
 	bExportInFlight = false;
 	++Done;
-	if (!Res->GetBoolField(TEXT("ok")))
+	if (!Res.IsValid() || !Res->GetBoolField(TEXT("ok")))
 	{
 		++Failed;
-		FString Msg = Res->GetStringField(TEXT("message"));
-		if (Msg.IsEmpty()) Msg = Res->GetStringField(TEXT("error"));
+		FString Msg = Res.IsValid() ? Res->GetStringField(TEXT("message")) : FString();
+		if (Msg.IsEmpty() && Res.IsValid()) Msg = Res->GetStringField(TEXT("error"));
+		if (Msg.IsEmpty()) Msg = TEXT("export failed");
 		AppendJournal(TEXT("failed"), Current.Path, TEXT("export: ") + Msg);
 		UE_LOG(LogUExplorerBulk, Warning, TEXT("Export failed %s: %s"), *Current.Path, *Msg);
 		return;
@@ -330,23 +480,35 @@ void FUExplorerBulkImporter::FinishCurrent(const TSharedPtr<FJsonObject>& Res)
 
 bool FUExplorerBulkImporter::Tick(float)
 {
-	if (!bRunning) return false;
+	if (!bRunning)
+	{
+		TickHandle.Reset();
+		return false;
+	}
 	TSharedPtr<FJsonObject> Res;
 	{
 		FScopeLock Lock(&ResultLock);
-		Res = PendingResult;
-		PendingResult.Reset();
+		if (PendingResult.IsValid() && PendingResultGeneration == Generation && PendingResultRequestId == CurrentRequestId)
+		{
+			Res = PendingResult;
+			PendingResult.Reset();
+			PendingResultGeneration = 0;
+			PendingResultRequestId = 0;
+		}
 	}
-	if (Res.IsValid()) FinishCurrent(Res);
+	if (Res.IsValid() && bExportInFlight)
+	{
+		FinishCurrent(Res);
+	}
 
 	if (!bPaused && !bExportInFlight)
 	{
-		if (Queue.Num() > 0) BeginNext();
+		if (Queue.Num() > 0) BeginNext(Generation);
 		else if (bExplicitItemsMode) { Stop(TEXT("finished")); return false; }
 		else if (!bPageInFlight)
 		{
-			if (Total > 0 && NextOffset >= Total) { Stop(TEXT("finished")); return false; }
-			FetchPage();
+			if (bHasFetchedPage && NextOffset >= Total) { Stop(TEXT("finished")); return false; }
+			FetchPage(Generation);
 		}
 	}
 	UpdateNotification();
@@ -364,11 +526,31 @@ void FUExplorerBulkImporter::UpdateNotification()
 
 void FUExplorerBulkImporter::Stop(const FString& Reason)
 {
+	{
+		FScopeLock Lock(&ResultLock);
+		++Generation;
+		PendingResult.Reset();
+		PendingResultGeneration = 0;
+		PendingResultRequestId = 0;
+		ActiveExportGeneration = 0;
+		ActiveExportRequestId = 0;
+	}
 	bRunning = false;
-	UEditorLoadingAndSavingUtils::SaveDirtyPackages(true, true);
+	bPaused = false;
+	bExportInFlight = false;
+	bPageInFlight = false;
+	bHasFetchedPage = false;
+	Queue.Reset();
+	Current = FItem();
 	if (TickHandle.IsValid()) { FTSTicker::GetCoreTicker().RemoveTicker(TickHandle); TickHandle.Reset(); }
+
+	// Only persist when this run actually produced imports and was not cancelled.
+	if (Imported > 0 && Reason != TEXT("cancelled") && Reason != TEXT("nothing to import"))
+	{
+		UEditorLoadingAndSavingUtils::SaveDirtyPackages(true, true);
+	}
 	UE_LOG(LogUExplorerBulk, Display, TEXT("Bulk import %s: %d imported, %d skipped, %d failed of %d"), *Reason, Imported, Skipped, Failed, Total);
-	if (Imported > 0 && Reason != TEXT("cancelled"))
+	if (Imported > 0 && Reason != TEXT("cancelled") && Reason != TEXT("nothing to import"))
 	{
 		const FString FocusTarget = ImportedWorldPackages.Num() > 0 ? ImportedWorldPackages.Last() : LastImportedPackagePath;
 		if (!FocusTarget.IsEmpty())

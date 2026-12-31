@@ -2,6 +2,7 @@ using System.Numerics;
 using CUE4Parse_Conversion.Options;
 using CUE4Parse.UE4.Assets.Exports;
 using CUE4Parse.UE4.Assets.Exports.Component;
+using CUE4Parse.UE4.Assets.Exports.SkeletalMesh;
 using CUE4Parse.UE4.Assets.Exports.StaticMesh;
 using CUE4Parse.UE4.Assets.Objects;
 using CUE4Parse.UE4.Objects.Core.Math;
@@ -141,6 +142,13 @@ public sealed class SceneMesh : SceneObject
     public required UStaticMesh Mesh { get; set; }
     public MaterialAsset?[] Materials { get; set; } = [];
     public List<Matrix4x4>? InstanceLocalMatrices { get; set; }
+    public bool IsHlod { get; set; }
+}
+
+public sealed class SceneSkeletalMesh : SceneObject
+{
+    public required USkeletalMesh Mesh { get; set; }
+    public MaterialAsset?[] Materials { get; set; } = [];
     public bool IsHlod { get; set; }
 }
 
@@ -348,6 +356,7 @@ public static class SceneObjectExtensions
         SceneObject clone = src switch
         {
             SceneMesh sm => CloneMesh(sm),
+            SceneSkeletalMesh sk => CloneSkeletalMesh(sk),
             SceneNiagara sn => new SceneNiagara { Asset = sn.Asset },
             ScenePointLight pl => CopyLocalLight(pl, new ScenePointLight()),
             SceneSpotLight sl => CopySpotLight(sl),
@@ -410,6 +419,32 @@ public static class SceneObjectExtensions
             Materials = mats,
             InstanceLocalMatrices = sm.InstanceLocalMatrices is { Count: > 0 } inst ? [.. inst] : null,
             IsHlod = sm.IsHlod
+        };
+    }
+
+    private static SceneSkeletalMesh CloneSkeletalMesh(SceneSkeletalMesh sk)
+    {
+        var mats = new MaterialAsset?[sk.Materials.Length];
+        for (var i = 0; i < sk.Materials.Length; i++)
+        {
+            var m = sk.Materials[i];
+            if (m is null) continue;
+            if (m.CookedMaterial is { } cooked)
+            {
+                var copy = new MaterialAsset(cooked);
+                copy.CopyOverridesFrom(m);
+                mats[i] = copy;
+            }
+            else
+            {
+                mats[i] = m;
+            }
+        }
+        return new SceneSkeletalMesh
+        {
+            Mesh = sk.Mesh,
+            Materials = mats,
+            IsHlod = sk.IsHlod
         };
     }
 
@@ -540,6 +575,7 @@ public sealed class SceneLevel
 
     public List<SceneObject> RootObjects { get; } = [];
     public List<SceneMesh> Meshes { get; } = [];
+    public List<SceneSkeletalMesh> SkeletalMeshes { get; } = [];
     public List<SceneLight> Lights { get; } = [];
     public List<SceneNiagara> Niagaras { get; } = [];
     public List<SceneLandscape> Landscapes { get; } = [];
@@ -551,6 +587,7 @@ public sealed class SceneLevel
         LevelRoot = null;
         RootObjects.Clear();
         Meshes.Clear();
+        SkeletalMeshes.Clear();
         Lights.Clear();
         Niagaras.Clear();
         Landscapes.Clear();
@@ -573,6 +610,7 @@ public sealed class WorldScene
 
     public List<SceneObject> RootObjects { get; } = [];
     public List<SceneMesh> Meshes { get; } = [];
+    public List<SceneSkeletalMesh> SkeletalMeshes { get; } = [];
     public List<SceneLight> Lights { get; } = [];
     public List<SceneNiagara> Niagaras { get; } = [];
     public List<SceneLandscape> Landscapes { get; } = [];
@@ -663,6 +701,9 @@ public sealed class WorldScene
                 case SceneMesh sm:
                     level.Meshes.Remove(sm);
                     break;
+                case SceneSkeletalMesh ssm:
+                    level.SkeletalMeshes.Remove(ssm);
+                    break;
                 case SceneLight sl:
                     level.Lights.Remove(sl);
                     break;
@@ -735,6 +776,9 @@ public sealed class WorldScene
                 case SceneMesh sm when !level.Meshes.Contains(sm):
                     level.Meshes.Add(sm);
                     break;
+                case SceneSkeletalMesh ssm when !level.SkeletalMeshes.Contains(ssm):
+                    level.SkeletalMeshes.Add(ssm);
+                    break;
                 case SceneLight sl when !level.Lights.Contains(sl):
                     level.Lights.Add(sl);
                     break;
@@ -760,6 +804,7 @@ public sealed class WorldScene
         MarkDirty();
         RootObjects.Clear();
         Meshes.Clear();
+        SkeletalMeshes.Clear();
         Lights.Clear();
         Niagaras.Clear();
         Landscapes.Clear();
@@ -772,6 +817,7 @@ public sealed class WorldScene
                 continue;
             RootObjects.AddRange(level.RootObjects);
             Meshes.AddRange(level.Meshes);
+            SkeletalMeshes.AddRange(level.SkeletalMeshes);
             Lights.AddRange(level.Lights);
             Niagaras.AddRange(level.Niagaras);
             Landscapes.AddRange(level.Landscapes);
@@ -823,6 +869,7 @@ public sealed class WorldScene
         WorldSettings.Reset();
         RootObjects.Clear();
         Meshes.Clear();
+        SkeletalMeshes.Clear();
         Lights.Clear();
         Niagaras.Clear();
         Landscapes.Clear();

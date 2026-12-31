@@ -26,6 +26,11 @@
 #include "Engine/Font.h"
 #include "Engine/FontFace.h"
 #include "Engine/StaticMesh.h"
+#include "Engine/SkeletalMesh.h"
+#include "GameFramework/Actor.h"
+#include "Animation/SkeletalMeshActor.h"
+#include "Components/SkeletalMeshComponent.h"
+#include "PhysicsEngine/BodySetup.h"
 #include "Misc/FileHelper.h"
 #include "NiagaraSystem.h"
 #include "NiagaraEmitter.h"
@@ -242,6 +247,89 @@ int32 UUExplorerAuditCommandlet::Main(const FString& Params)
 					UE_LOG(LogUExplorerAudit, Display, TEXT("  [SLOT %d] SlotName=%s Imported=%s Mat=%s"),
 						i, *Mats[i].MaterialSlotName.ToString(), *Mats[i].ImportedMaterialSlotName.ToString(),
 						Mats[i].MaterialInterface ? *Mats[i].MaterialInterface->GetName() : TEXT("None"));
+				}
+				if (const UBodySetup* BS = SM->GetBodySetup())
+				{
+					UE_LOG(LogUExplorerAudit, Display, TEXT("  [COLLISION] TraceFlag=%d DoubleSided=%d Profile=%s Enabled=%d ObjectType=%d SimPhysics=%d Boxes=%d Spheres=%d Sphyls=%d Convex=%d Tapered=%d"),
+						static_cast<int32>(BS->GetCollisionTraceFlag()),
+						BS->bDoubleSidedGeometry ? 1 : 0,
+						*BS->DefaultInstance.GetCollisionProfileName().ToString(),
+						static_cast<int32>(BS->DefaultInstance.GetCollisionEnabled()),
+						static_cast<int32>(BS->DefaultInstance.GetObjectType()),
+						BS->DefaultInstance.bSimulatePhysics ? 1 : 0,
+						BS->AggGeom.BoxElems.Num(), BS->AggGeom.SphereElems.Num(), BS->AggGeom.SphylElems.Num(),
+						BS->AggGeom.ConvexElems.Num(), BS->AggGeom.TaperedCapsuleElems.Num());
+					for (int32 i = 0; i < BS->AggGeom.BoxElems.Num(); ++i)
+					{
+						const FKBoxElem& E = BS->AggGeom.BoxElems[i];
+						UE_LOG(LogUExplorerAudit, Display, TEXT("    [BOX %d] Center=(%.2f,%.2f,%.2f) Size=(%.2f,%.2f,%.2f) Rot=(P=%.2f,Y=%.2f,R=%.2f) CollisionEnabled=%d RestOffset=%.2f"),
+							i, E.Center.X, E.Center.Y, E.Center.Z, E.X, E.Y, E.Z,
+							E.Rotation.Pitch, E.Rotation.Yaw, E.Rotation.Roll,
+							static_cast<int32>(E.GetCollisionEnabled()), E.RestOffset);
+					}
+					for (int32 i = 0; i < BS->AggGeom.SphereElems.Num(); ++i)
+					{
+						const FKSphereElem& E = BS->AggGeom.SphereElems[i];
+						UE_LOG(LogUExplorerAudit, Display, TEXT("    [SPHERE %d] Center=(%.2f,%.2f,%.2f) Radius=%.2f"), i, E.Center.X, E.Center.Y, E.Center.Z, E.Radius);
+					}
+					for (int32 i = 0; i < BS->AggGeom.SphylElems.Num(); ++i)
+					{
+						const FKSphylElem& E = BS->AggGeom.SphylElems[i];
+						UE_LOG(LogUExplorerAudit, Display, TEXT("    [SPHYL %d] Center=(%.2f,%.2f,%.2f) Radius=%.2f Length=%.2f"), i, E.Center.X, E.Center.Y, E.Center.Z, E.Radius, E.Length);
+					}
+					for (int32 i = 0; i < BS->AggGeom.ConvexElems.Num(); ++i)
+					{
+						const FKConvexElem& E = BS->AggGeom.ConvexElems[i];
+						UE_LOG(LogUExplorerAudit, Display, TEXT("    [CONVEX %d] Verts=%d Indices=%d ElemBox=(Min=%.2f,%.2f,%.2f Max=%.2f,%.2f,%.2f)"),
+							i, E.VertexData.Num(), E.IndexData.Num(),
+							E.ElemBox.Min.X, E.ElemBox.Min.Y, E.ElemBox.Min.Z, E.ElemBox.Max.X, E.ElemBox.Max.Y, E.ElemBox.Max.Z);
+					}
+				}
+				else
+				{
+					UE_LOG(LogUExplorerAudit, Display, TEXT("  [COLLISION] No BodySetup"));
+				}
+			}
+		}
+		if (FParse::Param(*Params, TEXT("DumpSkeletal")))
+		{
+			for (TObjectIterator<USkeletalMesh> It; It; ++It)
+			{
+				USkeletalMesh* SK = *It;
+				if (!SK || !SK->GetPathName().StartsWith(TEXT("/UExplorerVerify/"))) continue;
+				UE_LOG(LogUExplorerAudit, Display, TEXT("[SKM] %s (Bones=%d LODs=%d Bounds=(O=%.1f,%.1f,%.1f E=%.1f,%.1f,%.1f) Mats=%d)"),
+					*SK->GetPathName(), SK->GetRefSkeleton().GetNum(), SK->GetLODNum(),
+					SK->GetImportedBounds().Origin.X, SK->GetImportedBounds().Origin.Y, SK->GetImportedBounds().Origin.Z,
+					SK->GetImportedBounds().BoxExtent.X, SK->GetImportedBounds().BoxExtent.Y, SK->GetImportedBounds().BoxExtent.Z,
+					SK->GetMaterials().Num());
+				const TArray<FSkeletalMaterial>& SKMats = SK->GetMaterials();
+				for (int32 i = 0; i < SKMats.Num(); ++i)
+				{
+					UE_LOG(LogUExplorerAudit, Display, TEXT("  [SKSLOT %d] SlotName=%s Mat=%s"),
+						i, *SKMats[i].MaterialSlotName.ToString(),
+						SKMats[i].MaterialInterface ? *SKMats[i].MaterialInterface->GetName() : TEXT("None"));
+				}
+			}
+			UWorld* EditorWorld = GEditor ? GEditor->GetEditorWorldContext().World() : nullptr;
+			for (TObjectIterator<ASkeletalMeshActor> It; It; ++It)
+			{
+				ASkeletalMeshActor* SMA = *It;
+				if (!SMA || (EditorWorld && SMA->GetWorld() != EditorWorld)) continue;
+				USkeletalMeshComponent* SMC = SMA->GetSkeletalMeshComponent();
+				const USkeletalMesh* SkAsset = SMC ? SMC->GetSkeletalMeshAsset() : nullptr;
+				UE_LOG(LogUExplorerAudit, Display, TEXT("[SKACTOR] Label=%s Mesh=%s Loc=(%.2f,%.2f,%.2f) Rot=(P=%.2f,Y=%.2f,R=%.2f) Scale=(%.2f,%.2f,%.2f) OverrideMats=%d"),
+					*SMA->GetActorLabel(), SkAsset ? *SkAsset->GetPathName() : TEXT("None"),
+					SMA->GetActorLocation().X, SMA->GetActorLocation().Y, SMA->GetActorLocation().Z,
+					SMA->GetActorRotation().Pitch, SMA->GetActorRotation().Yaw, SMA->GetActorRotation().Roll,
+					SMA->GetActorScale3D().X, SMA->GetActorScale3D().Y, SMA->GetActorScale3D().Z,
+					SMC ? SMC->GetNumMaterials() : 0);
+				if (SMC)
+				{
+					for (int32 i = 0; i < SMC->GetNumMaterials(); ++i)
+					{
+						UMaterialInterface* M = SMC->GetMaterial(i);
+						UE_LOG(LogUExplorerAudit, Display, TEXT("  [SKAMAT %d] %s"), i, M ? *M->GetPathName() : TEXT("None"));
+					}
 				}
 			}
 		}

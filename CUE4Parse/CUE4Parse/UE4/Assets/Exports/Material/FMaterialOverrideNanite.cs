@@ -12,12 +12,14 @@ public readonly struct FMaterialOverrideNanite : IUStruct
     public readonly FSoftObjectPath OverrideMaterialRef;
     public readonly bool bEnableOverride;
     public readonly FPackageIndex? OverrideMaterial;
+    public readonly FPackageIndex? OverrideMaterialEditor;
 
     public FMaterialOverrideNanite(FStructFallback fallback)
     {
         OverrideMaterialRef = fallback.GetOrDefault(nameof(OverrideMaterialRef), default(FSoftObjectPath));
         bEnableOverride = fallback.GetOrDefault(nameof(bEnableOverride), true);
         OverrideMaterial = fallback.GetOrDefault(nameof(OverrideMaterial), new FPackageIndex());
+        OverrideMaterialEditor = fallback.GetOrDefault(nameof(OverrideMaterialEditor), new FPackageIndex());
     }
 
     public FMaterialOverrideNanite(FAssetArchive Ar)
@@ -27,10 +29,12 @@ public readonly struct FMaterialOverrideNanite : IUStruct
             OverrideMaterialRef = new FSoftObjectPath(Ar);
             bEnableOverride = Ar.ReadBoolean();
             OverrideMaterial = new FPackageIndex(Ar);
+            OverrideMaterialEditor = null;
             return;
         }
 
         var bSerializeAsCookedData = Ar.ReadBoolean();
+        OverrideMaterial = null;
 
         if (bSerializeAsCookedData)
         {
@@ -41,5 +45,6 @@ public readonly struct FMaterialOverrideNanite : IUStruct
         var fallback = new FMaterialOverrideNanite(new FStructFallback(Ar, "MaterialOverrideNanite"));
         OverrideMaterialRef = fallback.OverrideMaterialRef;
         bEnableOverride = fallback.bEnableOverride;
+        OverrideMaterialEditor = fallback.OverrideMaterialEditor;
     }
 }

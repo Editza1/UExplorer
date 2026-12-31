@@ -1,0 +1,20 @@
+{
+  "Name": "Fixture_IfClothSM",
+  "BlendMode": "BLEND_Opaque",
+  "ShadingModel": "MSM_FromMaterialExpression",
+  "MaterialDomain": "MD_Surface",
+  "TwoSided": false,
+  "PsMaterialCbSlot": 3,
+  "PsViewCbSlot": 0,
+  "ScalarParameters": { "UseCloth": 1.0, "ClothStrength": 0.75 },
+  "VectorParameters": { "ClothColor": [0.8, 0.2, 0.3, 1.0], "BaseTint": [0.25, 0.5, 0.75, 1.0] },
+  "EvaluatedCbSlots": [
+    [0.25, 0.5, 0.75, 1.0],
+    [0.8, 0.2, 0.3, 1.0],
+    [1.0, 0.75, 0.0, 0.0]
+  ],
+  "CbVectorCount": 3,
+  "PsTextureSlots": {},
+  "PsTextureParamNames": {},
+  "Textures": {}
+}

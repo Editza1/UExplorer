@@ -14,6 +14,9 @@ public class FMaterialResourceProxyReader : FArchive
     public bool bUseNewFormat;
     private readonly FNameEntrySerialized[]? _nameMap;
     private readonly bool _readNameMap;
+    private readonly FMaterialResourceLocOnDisk[] _locs = [];
+    private readonly long _resourcesStart = -1;
+    private readonly long _resourcesEnd = -1;
 
     public FMaterialResourceProxyReader(FArchive Ar, bool bReadNameMap = true) : base(Ar.Versions)
     {
@@ -32,12 +35,32 @@ public class FMaterialResourceProxyReader : FArchive
         {
             _nameMap = InnerArchive.ReadArray(() => new FNameEntrySerialized(Ar));
             var num = Ar.Read<int>();
-            Ar.Position += num * Unsafe.SizeOf<FMaterialResourceLocOnDisk>(); // Locs
+            if (num is > 0 and <= 256) _locs = Ar.ReadArray<FMaterialResourceLocOnDisk>(num);
+            else Ar.Position += num * Unsafe.SizeOf<FMaterialResourceLocOnDisk>(); // Locs
             if (Ar.Game is GAME_ArenaBreakoutInfinite or GAME_ArenaBreakoutMobile or GAME_MonsterHunterOutlanders) Ar.Position += num;
             if (Ar.Game is GAME_RocoKingdomWorld) Ar.Position += num * 5;
-            Ar.Position += 4; // NumBytes
+            var numBytes = Ar.Read<uint>(); // NumBytes
+            _resourcesStart = Ar.Position;
+            if (numBytes <= Ar.Length - Ar.Position) _resourcesEnd = Ar.Position + numBytes;
         }
     }
+
+    /// <summary>End of the resource that starts at this position, from the table on disk, or -1 when it is not in the table.</summary>
+    internal long ResourceEnd(long start)
+    {
+        if (_resourcesEnd < 0) return -1;
+        var known = false;
+        var end = _resourcesEnd;
+        foreach (var loc in _locs)
+        {
+            var at = _resourcesStart + loc.Offset;
+            known |= at == start;
+            if (at > start && at < end) end = at;
+        }
+        return known ? end : -1;
+    }
+
+    internal string[] NameTable => _nameMap?.Select(x => x.Name ?? string.Empty).ToArray() ?? [];
 
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
     public readonly struct FMaterialResourceLocOnDisk
@@ -62,7 +85,7 @@ public class FMaterialResourceProxyReader : FArchive
         return new FName(_nameMap[nameIndex], nameIndex, number);
     }
 
-    public string ReadFString(bool bReadNameMap) => bReadNameMap ? ReadFName().Text : base.ReadFString();
+    public string ReadFString(bool bReadNameMap) => bReadNameMap ? ReadFName().PlainText : base.ReadFString();
     public override string ReadFString() => ReadFString(_readNameMap);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

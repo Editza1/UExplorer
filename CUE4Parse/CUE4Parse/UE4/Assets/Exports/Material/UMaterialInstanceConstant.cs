@@ -14,10 +14,19 @@ public class UMaterialInstanceConstant : UMaterialInstance
 
     public override void Deserialize(FAssetArchive Ar, long validPos)
     {
-        base.Deserialize(Ar, validPos);
-        ScalarParameterValues = GetOrDefault(nameof(ScalarParameterValues), Array.Empty<FScalarParameterValue>());
-        TextureParameterValues = GetOrDefault(nameof(TextureParameterValues), Array.Empty<FTextureParameterValue>());
-        VectorParameterValues = GetOrDefault(nameof(VectorParameterValues), Array.Empty<FVectorParameterValue>());
+        try
+        {
+            base.Deserialize(Ar, validPos);
+        }
+        finally
+        {
+            // The parameters are tagged properties, read before the native tail (cached data,
+            // static permutation, shader maps). A tail this build lays out differently must not
+            // cost the instance its textures: on 19.30 every instance ported with no overrides.
+            ScalarParameterValues = GetOrDefault(nameof(ScalarParameterValues), Array.Empty<FScalarParameterValue>());
+            TextureParameterValues = GetOrDefault(nameof(TextureParameterValues), Array.Empty<FTextureParameterValue>());
+            VectorParameterValues = GetOrDefault(nameof(VectorParameterValues), Array.Empty<FVectorParameterValue>());
+        }
     }
 
     public override void GetParams(CMaterialParams parameters)

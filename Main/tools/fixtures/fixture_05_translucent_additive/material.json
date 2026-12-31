@@ -1,0 +1,16 @@
+{
+  "Name": "Fixture_AdditiveRcpRound",
+  "BlendMode": "BLEND_Additive",
+  "ShadingModel": "MSM_Unlit",
+  "MaterialDomain": "MD_Surface",
+  "TwoSided": true,
+  "PsMaterialCbSlot": 1,
+  "PsViewCbSlot": 0,
+  "EvaluatedCbSlots": [
+    [2.0, 0.5, 0.25, 0.8]
+  ],
+  "CbVectorCount": 1,
+  "PsTextureSlots": {},
+  "PsTextureParamNames": {},
+  "Textures": {}
+}

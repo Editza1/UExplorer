@@ -22,6 +22,9 @@ public:
 		FString Kind;
 	};
 
+	/** True for pak browse kinds that map to an exported manifest AssetKind with an importer wired end-to-end. */
+	static bool IsImportableKind(const FString& Kind);
+
 	void Start();          // mounts first if needed
 	void StartFolder(const FString& PakFolderPrefix, bool bForceReimport = true);
 	void StartFolders(const TArray<FString>& PakFolderPrefixes, bool bForceReimport = true);
@@ -34,12 +37,16 @@ public:
 
 private:
 	bool Tick(float Dt);
-	void FetchPage();
-	void BeginNext();
+	void FetchPage(int32 RunGeneration);
+	void BeginNext(int32 RunGeneration);
 	void FinishCurrent(const TSharedPtr<class FJsonObject>& ExportResult);
 	void LoadJournal();
 	void AppendJournal(const FString& Status, const FString& Path, const FString& Detail);
 	void UpdateNotification();
+	void StartFoldersNow(const TArray<FString>& PakFolderPrefixes, bool bForceReimport);
+	void StartItemsNow(const TArray<FUExplorerBulkItem>& Items, bool bForceReimport);
+	void ClearNotification();
+	void ClearTicker();
 	void Stop(const FString& Reason);
 	bool IsKindEnabled(const FString& Kind) const;
 
@@ -49,6 +56,7 @@ private:
 	bool bPaused = false;
 	bool bExportInFlight = false;
 	bool bPageInFlight = false;
+	bool bHasFetchedPage = false;
 	bool bIgnoreJournal = false;
 	bool bExplicitItemsMode = false;
 	TArray<FString> OverridePrefixes;
@@ -62,8 +70,18 @@ private:
 	TSet<FString> Journal;
 	FString JournalPath;
 	double StartTime = 0;
+	/** Monotonic run token. Incremented on every start/stop; async callbacks capture it and are ignored when stale. */
+	int32 Generation = 0;
+	/** Monotonic token for queued mount+start requests so the latest click wins. */
+	int32 StartRequestSerial = 0;
 	FTSTicker::FDelegateHandle TickHandle;
 	TSharedPtr<SNotificationItem> Notification;
 	TSharedPtr<class FJsonObject> PendingResult;
+	int32 PendingResultGeneration = 0;
+	int32 PendingResultRequestId = 0;
+	int32 CurrentRequestId = 0;
+	/** Identity of the export worker allowed to publish a result (protected by ResultLock). */
+	int32 ActiveExportGeneration = 0;
+	int32 ActiveExportRequestId = 0;
 	FCriticalSection ResultLock;
 };

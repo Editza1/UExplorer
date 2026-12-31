@@ -1,0 +1,19 @@
+{
+  "Name": "Fixture_PreshaderOverride",
+  "BlendMode": "BLEND_Opaque",
+  "ShadingModel": "MSM_DefaultLit",
+  "MaterialDomain": "MD_Surface",
+  "TwoSided": false,
+  "PsMaterialCbSlot": 1,
+  "PsViewCbSlot": 0,
+  "ScalarParameters": { "MetallicBoost": 0.35, "RoughnessVal": 0.6 },
+  "VectorParameters": { "PrimaryTint": [0.8, 0.3, 0.2, 1.0] },
+  "EvaluatedCbSlots": [
+    [0.8, 0.3, 0.2, 1.0],
+    [0.35, 0.6, 0.0, 0.0]
+  ],
+  "CbVectorCount": 2,
+  "PsTextureSlots": {},
+  "PsTextureParamNames": {},
+  "Textures": {}
+}

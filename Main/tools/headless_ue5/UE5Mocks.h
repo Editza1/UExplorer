@@ -501,6 +501,10 @@ DECL_UNARY_EXPR(UMaterialExpressionFrac, )
 DECL_UNARY_EXPR(UMaterialExpressionFloor, )
 DECL_UNARY_EXPR(UMaterialExpressionCeil, )
 DECL_UNARY_EXPR(UMaterialExpressionRound, )
+DECL_UNARY_EXPR(UMaterialExpressionTruncate, )
+DECL_UNARY_EXPR(UMaterialExpressionTruncateLWC, )
+DECL_BIN_EXPR(UMaterialExpressionFmod, )
+DECL_EXPR(UMaterialExpressionStep, RegInput(TEXT("Y"), &Y); RegInput(TEXT("X"), &X);, FExpressionInput Y; FExpressionInput X; float ConstY = 0.0f; float ConstX = 1.0f;)
 DECL_EXPR(UMaterialExpressionLinearInterpolate, RegInput(TEXT("A"), &A); RegInput(TEXT("B"), &B); RegInput(TEXT("Alpha"), &Alpha);, FExpressionInput A; FExpressionInput B; FExpressionInput Alpha; float ConstA = 0.0f; float ConstB = 1.0f; float ConstAlpha = 0.5f;)
 DECL_UNARY_EXPR(UMaterialExpressionSine, float Period = 1.0f;)
 DECL_UNARY_EXPR(UMaterialExpressionCosine, float Period = 1.0f;)
@@ -510,8 +514,8 @@ DECL_EXPR(UMaterialExpressionConstant, , float R = 0.0f;)
 DECL_EXPR(UMaterialExpressionConstant2Vector, , float R = 0.0f; float G = 0.0f;)
 DECL_EXPR(UMaterialExpressionConstant3Vector, , FLinearColor Constant;)
 DECL_EXPR(UMaterialExpressionConstant4Vector, , FLinearColor Constant;)
-DECL_EXPR(UMaterialExpressionScalarParameter, , FName ParameterName; float DefaultValue = 0.0f; bool bUseCustomPrimitiveData = false; uint8 PrimitiveDataIndex = 0;)
-DECL_EXPR(UMaterialExpressionVectorParameter, , FName ParameterName; FLinearColor DefaultValue;)
+DECL_EXPR(UMaterialExpressionScalarParameter, , FName ParameterName; float DefaultValue = 0.0f; bool bUseCustomPrimitiveData = false; uint8 PrimitiveDataIndex = 0; int32 SortPriority = 32; FName Group;)
+DECL_EXPR(UMaterialExpressionVectorParameter, , FName ParameterName; FLinearColor DefaultValue; int32 SortPriority = 32; FName Group;)
 DECL_EXPR(UMaterialExpressionCollectionParameter, , UMaterialParameterCollection* Collection = nullptr; FName ParameterName; FGuid ParameterId;)
 
 class UMaterialExpressionTextureBase : public UMaterialExpression {
@@ -527,10 +531,20 @@ public:
     FExpressionInput MipValue;
     ETextureMipValueMode MipValueMode = TMVM_None;
     int32 ConstMipValue = 0;
+    FString FallbackTexName;
+    bool bIsVolume = false;
+    bool bIsCube = false;
     UMaterialExpressionTextureSample() {
         RegInput(TEXT("UVs"), &Coordinates);
         RegInput(TEXT("Coordinates"), &Coordinates, false);
         RegInput(TEXT("MipValue"), &MipValue);
+    }
+    void AutoSetSampleType() {
+        if (!Texture) return;
+        if (Texture->CompressionSettings == TC_Normalmap) SamplerType = SAMPLERTYPE_Normal;
+        else if (Texture->CompressionSettings == TC_Masks) SamplerType = SAMPLERTYPE_Masks;
+        else if (!Texture->SRGB) SamplerType = SAMPLERTYPE_LinearColor;
+        else SamplerType = SAMPLERTYPE_Color;
     }
     static UObject* StaticClass() { static UMaterialExpressionTextureSample P; return &P; }
     const wchar_t* GetClassName() const override { return L"UMaterialExpressionTextureSample"; }
@@ -540,17 +554,9 @@ public:
     FName ParameterName;
     static UObject* StaticClass() { static UMaterialExpressionTextureSampleParameter2D P; return &P; }
     const wchar_t* GetClassName() const override { return L"UMaterialExpressionTextureSampleParameter2D"; }
-    void AutoSetSampleType() {
-        if (!Texture) return;
-        if (Texture->CompressionSettings == TC_Normalmap) SamplerType = SAMPLERTYPE_Normal;
-        else if (Texture->CompressionSettings == TC_Masks) SamplerType = SAMPLERTYPE_Masks;
-        else if (!Texture->SRGB) SamplerType = SAMPLERTYPE_LinearColor;
-        else SamplerType = SAMPLERTYPE_Color;
-    }
 };
 class UMaterialExpressionTextureSampleParameterVolume : public UMaterialExpressionTextureSampleParameter2D {
 public:
-    FString FallbackTexName;
     static UObject* StaticClass() { static UMaterialExpressionTextureSampleParameterVolume P; return &P; }
     const wchar_t* GetClassName() const override { return L"UMaterialExpressionTextureSampleParameterVolume"; }
 };
@@ -950,6 +956,10 @@ struct UMaterialEditingLibrary {
         else if (Cls == UMaterialExpressionFloor::StaticClass()) E = new UMaterialExpressionFloor();
         else if (Cls == UMaterialExpressionCeil::StaticClass()) E = new UMaterialExpressionCeil();
         else if (Cls == UMaterialExpressionRound::StaticClass()) E = new UMaterialExpressionRound();
+        else if (Cls == UMaterialExpressionTruncate::StaticClass()) E = new UMaterialExpressionTruncate();
+        else if (Cls == UMaterialExpressionTruncateLWC::StaticClass()) E = new UMaterialExpressionTruncateLWC();
+        else if (Cls == UMaterialExpressionFmod::StaticClass()) E = new UMaterialExpressionFmod();
+        else if (Cls == UMaterialExpressionStep::StaticClass()) E = new UMaterialExpressionStep();
         else if (Cls == UMaterialExpressionLinearInterpolate::StaticClass()) E = new UMaterialExpressionLinearInterpolate();
         else if (Cls == UMaterialExpressionSine::StaticClass()) E = new UMaterialExpressionSine();
         else if (Cls == UMaterialExpressionCosine::StaticClass()) E = new UMaterialExpressionCosine();

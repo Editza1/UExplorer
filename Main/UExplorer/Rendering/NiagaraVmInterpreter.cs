@@ -508,6 +508,13 @@ public sealed class NiagaraDataInterfaceRuntime
     public string ExposedName { get; }
     public float[] ShaderLut { get; }
     public float[] FloatArray { get; }
+    public int[] IntArray { get; }
+    public int ArrayStride { get; }
+    public bool IsIntArray { get; }
+    public bool IsArrayDi { get; }
+    public int ArrayElementCount => ArrayStride > 0
+        ? (IsIntArray ? IntArray.Length / ArrayStride : FloatArray.Length / ArrayStride)
+        : 0;
     public float LutMinTime { get; }
     public float LutMaxTime { get; }
     public int LutNumSamples { get; }
@@ -521,6 +528,10 @@ public sealed class NiagaraDataInterfaceRuntime
         string exposedName,
         float[] shaderLut,
         float[] floatArray,
+        int[] intArray,
+        int arrayStride,
+        bool isIntArray,
+        bool isArrayDi,
         float lutMinTime,
         float lutMaxTime,
         int lutNumSamples,
@@ -533,6 +544,10 @@ public sealed class NiagaraDataInterfaceRuntime
         ExposedName = exposedName;
         ShaderLut = shaderLut;
         FloatArray = floatArray;
+        IntArray = intArray;
+        ArrayStride = arrayStride;
+        IsIntArray = isIntArray;
+        IsArrayDi = isArrayDi;
         LutMinTime = lutMinTime;
         LutMaxTime = lutMaxTime;
         LutNumSamples = lutNumSamples;
@@ -540,6 +555,101 @@ public sealed class NiagaraDataInterfaceRuntime
         Curves = curves;
         Seed = seed;
         Frequency = frequency;
+    }
+
+    private static (float[] Floats, int[] Ints, int Stride, bool IsInt, bool IsArray) ExtractArrayData(UObject obj, string cls)
+    {
+        if (!cls.StartsWith("NiagaraDataInterfaceArray", StringComparison.OrdinalIgnoreCase))
+            return ([], [], 0, false, false);
+
+        static bool TryReadVecArray(UObject o, string[] propNames, int stride, bool isColor, out float[] flat)
+        {
+            flat = [];
+            foreach (var pn in propNames)
+            {
+                var prop = o.Properties.FirstOrDefault(p => p.Name.Text.Equals(pn, StringComparison.OrdinalIgnoreCase));
+                if (prop?.Tag?.GenericValue is not CUE4Parse.UE4.Assets.Objects.UScriptArray arr || arr.Properties.Count == 0)
+                    continue;
+                var list = new List<float>(arr.Properties.Count * stride);
+                foreach (var elem in arr.Properties)
+                {
+                    var gv = elem?.GenericValue;
+                    if (gv is CUE4Parse.UE4.Assets.Objects.FScriptStruct ss) gv = ss.StructType;
+                    if (gv is CUE4Parse.UE4.Objects.Core.Math.FVector2D v2)
+                    {
+                        list.Add(v2.X); if (stride >= 2) list.Add(v2.Y);
+                    }
+                    else if (gv is CUE4Parse.UE4.Objects.Core.Math.FVector v3)
+                    {
+                        list.Add(v3.X); if (stride >= 2) list.Add(v3.Y); if (stride >= 3) list.Add(v3.Z);
+                    }
+                    else if (gv is CUE4Parse.UE4.Objects.Core.Math.FVector4 v4)
+                    {
+                        list.Add(v4.X); if (stride >= 2) list.Add(v4.Y); if (stride >= 3) list.Add(v4.Z); if (stride >= 4) list.Add(v4.W);
+                    }
+                    else if (gv is CUE4Parse.UE4.Objects.Core.Math.FLinearColor lc)
+                    {
+                        list.Add(lc.R); if (stride >= 2) list.Add(lc.G); if (stride >= 3) list.Add(lc.B); if (stride >= 4) list.Add(lc.A);
+                    }
+                    else if (gv is CUE4Parse.UE4.Objects.Core.Math.FQuat q)
+                    {
+                        list.Add(q.X); if (stride >= 2) list.Add(q.Y); if (stride >= 3) list.Add(q.Z); if (stride >= 4) list.Add(q.W);
+                    }
+                    else if (gv is FStructFallback fb)
+                    {
+                        if (isColor)
+                        {
+                            list.Add(fb.GetOrDefault("R", 0f));
+                            if (stride >= 2) list.Add(fb.GetOrDefault("G", 0f));
+                            if (stride >= 3) list.Add(fb.GetOrDefault("B", 0f));
+                            if (stride >= 4) list.Add(fb.GetOrDefault("A", 1f));
+                        }
+                        else
+                        {
+                            list.Add(fb.GetOrDefault("X", 0f));
+                            if (stride >= 2) list.Add(fb.GetOrDefault("Y", 0f));
+                            if (stride >= 3) list.Add(fb.GetOrDefault("Z", 0f));
+                            if (stride >= 4) list.Add(fb.GetOrDefault("W", 0f));
+                        }
+                    }
+                    else if (stride == 1 && gv is float fv)
+                    {
+                        list.Add(fv);
+                    }
+                    else
+                    {
+                        for (int c = 0; c < stride; c++) list.Add(0f);
+                    }
+                }
+                flat = list.ToArray();
+                return true;
+            }
+            return false;
+        }
+
+        if (cls.Equals("NiagaraDataInterfaceArrayFloat", StringComparison.OrdinalIgnoreCase))
+            return (obj.GetOrDefault<float[]>("FloatData", []) ?? [], [], 1, false, true);
+        if (cls.Contains("Float2", StringComparison.OrdinalIgnoreCase) || cls.Contains("Vector2", StringComparison.OrdinalIgnoreCase))
+            return (TryReadVecArray(obj, ["InternalFloatData", "FloatData"], 2, false, out var f2) ? f2 : [], [], 2, false, true);
+        if (cls.Contains("Position", StringComparison.OrdinalIgnoreCase))
+            return (TryReadVecArray(obj, ["PositionData", "InternalFloatData", "FloatData"], 3, false, out var fp) ? fp : [], [], 3, false, true);
+        if (cls.Contains("Float3", StringComparison.OrdinalIgnoreCase) ||
+            (cls.Contains("Vector", StringComparison.OrdinalIgnoreCase) && !cls.Contains("Vector4", StringComparison.OrdinalIgnoreCase)))
+            return (TryReadVecArray(obj, ["InternalFloatData", "FloatData"], 3, false, out var f3) ? f3 : [], [], 3, false, true);
+        if (cls.Contains("Float4", StringComparison.OrdinalIgnoreCase) || cls.Contains("Vector4", StringComparison.OrdinalIgnoreCase))
+            return (TryReadVecArray(obj, ["InternalFloatData", "FloatData"], 4, false, out var f4) ? f4 : [], [], 4, false, true);
+        if (cls.Contains("Color", StringComparison.OrdinalIgnoreCase))
+            return (TryReadVecArray(obj, ["ColorData", "InternalFloatData", "FloatData"], 4, true, out var fc) ? fc : [], [], 4, false, true);
+        if (cls.Contains("Quat", StringComparison.OrdinalIgnoreCase))
+            return (TryReadVecArray(obj, ["InternalQuatData", "QuatData"], 4, false, out var fq) ? fq : [], [], 4, false, true);
+        if (cls.Contains("Int32", StringComparison.OrdinalIgnoreCase) || cls.Equals("NiagaraDataInterfaceArrayInt", StringComparison.OrdinalIgnoreCase))
+            return ([], obj.GetOrDefault<int[]>("IntData", []) ?? [], 1, true, true);
+        if (cls.Contains("Bool", StringComparison.OrdinalIgnoreCase))
+        {
+            var bs = obj.GetOrDefault<bool[]>("BoolData", []) ?? [];
+            return ([], bs.Select(b => b ? -1 : 0).ToArray(), 1, true, true);
+        }
+        return ([], [], 0, false, false);
     }
 
     public static NiagaraDataInterfaceRuntime? FromObject(UObject? obj)
@@ -550,9 +660,7 @@ public sealed class NiagaraDataInterfaceRuntime
         var cls = obj.ExportType;
         var exposed = NiagaraParameterStoreData.SafeFName(obj, "ExposedName");
         var lut = obj.GetOrDefault<float[]>("ShaderLUT", []);
-        var floatArray = cls.Equals("NiagaraDataInterfaceArrayFloat", StringComparison.OrdinalIgnoreCase)
-            ? (obj.GetOrDefault<float[]>("FloatData", []) ?? [])
-            : [];
+        var (floatArray, intArray, arrayStride, isIntArray, isArrayDi) = ExtractArrayData(obj, cls);
         var lutMin = obj.GetOrDefault("LUTMinTime", 0f);
         var lutMax = obj.GetOrDefault("LUTMaxTime", 1f);
         var lutSamples = obj.GetOrDefault("LUTNumSamples", 0);
@@ -604,7 +712,7 @@ public sealed class NiagaraDataInterfaceRuntime
 
         var seed = obj.GetOrDefault("Seed", 0);
         var freq = obj.GetOrDefault("Frequency", 1f);
-        return new NiagaraDataInterfaceRuntime(cls, exposed, lut, floatArray, lutMin, lutMax, lutSamples, useLut, curves, seed, freq);
+        return new NiagaraDataInterfaceRuntime(cls, exposed, lut, floatArray, intArray, arrayStride, isIntArray, isArrayDi, lutMin, lutMax, lutSamples, useLut, curves, seed, freq);
     }
 
     public float SampleCurve1(float t)
@@ -672,9 +780,37 @@ public sealed class NiagaraDataInterfaceRuntime
         return new Vector3(n1 - n2, n2 - n3, n3 - n1) / (2f * eps);
     }
 
+    private static float Hash3(Vector3 p)
+    {
+        var px = p.X * 0.1031f; px -= MathF.Floor(px);
+        var py = p.Y * 0.1030f; py -= MathF.Floor(py);
+        var pz = p.Z * 0.0973f; pz -= MathF.Floor(pz);
+        var d = px * (py + 33.33f) + py * (pz + 33.33f) + pz * (px + 33.33f);
+        px += d; py += d; pz += d;
+        var v = (px + py) * pz;
+        return v - MathF.Floor(v);
+    }
+
     private static float Noise3(Vector3 p)
     {
-        return MathF.Sin(p.X * 1.13f + MathF.Cos(p.Y * 1.37f)) * MathF.Cos(p.Z * 1.71f + MathF.Sin(p.X * 0.89f));
+        var i = new Vector3(MathF.Floor(p.X), MathF.Floor(p.Y), MathF.Floor(p.Z));
+        var f = p - i;
+        f = new Vector3(f.X * f.X * (3f - 2f * f.X), f.Y * f.Y * (3f - 2f * f.Y), f.Z * f.Z * (3f - 2f * f.Z));
+        var n000 = Hash3(i);
+        var n100 = Hash3(i + new Vector3(1, 0, 0));
+        var n010 = Hash3(i + new Vector3(0, 1, 0));
+        var n110 = Hash3(i + new Vector3(1, 1, 0));
+        var n001 = Hash3(i + new Vector3(0, 0, 1));
+        var n101 = Hash3(i + new Vector3(1, 0, 1));
+        var n011 = Hash3(i + new Vector3(0, 1, 1));
+        var n111 = Hash3(i + new Vector3(1, 1, 1));
+        var nx00 = n000 + (n100 - n000) * f.X;
+        var nx10 = n010 + (n110 - n010) * f.X;
+        var nx01 = n001 + (n101 - n001) * f.X;
+        var nx11 = n011 + (n111 - n011) * f.X;
+        var nxy0 = nx00 + (nx10 - nx00) * f.Y;
+        var nxy1 = nx01 + (nx11 - nx01) * f.Y;
+        return (nxy0 + (nxy1 - nxy0) * f.Z) * 2f - 1f;
     }
 }
 

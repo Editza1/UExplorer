@@ -246,6 +246,7 @@ public static class Ue52Widgets
         SceneHeightFog => Ue52IconKind.HeightFog,
         SceneNiagara => Ue52IconKind.Niagara,
         SceneMesh => Ue52IconKind.StaticMesh,
+        SceneSkeletalMesh => Ue52IconKind.SkeletalMesh,
         SceneLandscape => Ue52IconKind.World,
         _ when string.Equals(obj.ClassName, "LevelStreaming", StringComparison.Ordinal) => Ue52IconKind.Levels,
         _ => Ue52IconKind.GenericAsset

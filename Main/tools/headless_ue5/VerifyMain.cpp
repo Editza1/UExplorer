@@ -363,6 +363,23 @@ static FVec4 EvalExpr(const UMaterialExpression* E, const FString& OutPin, const
     } else if (dynamic_cast<const UMaterialExpressionRound*>(E)) {
         FVec4 A = EvalInput(E, TEXT(""), 0.0f, Env, Memo, BaseCh);
         for (int i = 0; i < 4; ++i) Res[i] = std::round(A[i]);
+    } else if (dynamic_cast<const UMaterialExpressionTruncate*>(E)) {
+        FVec4 A = EvalInput(E, TEXT(""), 0.0f, Env, Memo, BaseCh);
+        for (int i = 0; i < 4; ++i) Res[i] = std::trunc(A[i]);
+    } else if (dynamic_cast<const UMaterialExpressionTruncateLWC*>(E)) {
+        Res = EvalInput(E, TEXT(""), 0.0f, Env, Memo, BaseCh);
+    } else if (dynamic_cast<const UMaterialExpressionFmod*>(E)) {
+        int ca = 1, cb = 1;
+        FVec4 A = EvalInput(E, TEXT("A"), 0.0f, Env, Memo, ca);
+        FVec4 B = EvalInput(E, TEXT("B"), 1.0f, Env, Memo, cb);
+        BaseCh = std::max(ca, cb);
+        for (int i = 0; i < 4; ++i) Res[i] = (std::fabs(B[i]) > 1e-12f) ? std::fmod(A[i], B[i]) : 0.0f;
+    } else if (auto* StepE = dynamic_cast<const UMaterialExpressionStep*>(E)) {
+        int cy = 1, cx = 1;
+        FVec4 Y = EvalInput(E, TEXT("Y"), StepE->ConstY, Env, Memo, cy);
+        FVec4 X = EvalInput(E, TEXT("X"), StepE->ConstX, Env, Memo, cx);
+        BaseCh = std::max(cy, cx);
+        for (int i = 0; i < 4; ++i) Res[i] = (X[i] >= Y[i]) ? 1.0f : 0.0f;
     } else if (dynamic_cast<const UMaterialExpressionSquareRoot*>(E)) {
         FVec4 A = EvalInput(E, TEXT(""), 0.0f, Env, Memo, BaseCh);
         for (int i = 0; i < 4; ++i) Res[i] = std::sqrt(std::max(0.0f, A[i]));
@@ -534,7 +551,8 @@ static void DumpGraphJson(const UMaterial& Mat, const wchar_t* OutPath) {
         else if (auto* VP = dynamic_cast<const UMaterialExpressionVectorParameter*>(E)) ss << L", \"name\": \"" << JsonEscape(VP->ParameterName.ToString()).Data << L"\", \"rgba\": [" << VP->DefaultValue.R << L"," << VP->DefaultValue.G << L"," << VP->DefaultValue.B << L"," << VP->DefaultValue.A << L"]";
         else if (auto* VolP = dynamic_cast<const UMaterialExpressionTextureSampleParameterVolume*>(E)) ss << L", \"tex\": \"" << JsonEscape(VolP->Texture ? VolP->Texture->Name : (!VolP->FallbackTexName.IsEmpty() ? VolP->FallbackTexName : VolP->ParameterName.ToString())).Data << L"\", \"param\": \"" << JsonEscape(VolP->ParameterName.ToString()).Data << L"\", \"stype\": " << (int)VolP->SamplerType << L", \"mip\": " << (int)VolP->MipValueMode;
         else if (auto* TexP = dynamic_cast<const UMaterialExpressionTextureSampleParameter2D*>(E)) ss << L", \"tex\": \"" << JsonEscape(TexP->Texture ? TexP->Texture->Name : TexP->ParameterName.ToString()).Data << L"\", \"param\": \"" << JsonEscape(TexP->ParameterName.ToString()).Data << L"\", \"stype\": " << (int)TexP->SamplerType << L", \"mip\": " << (int)TexP->MipValueMode;
-        else if (auto* TexS = dynamic_cast<const UMaterialExpressionTextureSample*>(E)) ss << L", \"tex\": \"" << JsonEscape(TexS->Texture ? TexS->Texture->Name : TEXT("Tex")).Data << L"\", \"stype\": " << (int)TexS->SamplerType << L", \"mip\": " << (int)TexS->MipValueMode;
+        else if (auto* TexS = dynamic_cast<const UMaterialExpressionTextureSample*>(E)) ss << L", \"tex\": \"" << JsonEscape(TexS->Texture ? TexS->Texture->Name : (!TexS->FallbackTexName.IsEmpty() ? TexS->FallbackTexName : TEXT("Tex"))).Data << L"\", \"stype\": " << (int)TexS->SamplerType << L", \"mip\": " << (int)TexS->MipValueMode << (TexS->bIsVolume ? L", \"vol\": true" : L"") << (TexS->bIsCube ? L", \"cube\": true" : L"");
+        else if (auto* StepE = dynamic_cast<const UMaterialExpressionStep*>(E)) ss << L", \"cy\": " << StepE->ConstY << L", \"cx\": " << StepE->ConstX;
         else if (auto* RvtP = dynamic_cast<const UMaterialExpressionRuntimeVirtualTextureSampleParameter*>(E)) ss << L", \"param\": \"" << JsonEscape(RvtP->ParameterName.ToString()).Data << L"\", \"mt\": " << (int)RvtP->MaterialType;
         else if (auto* RvtS = dynamic_cast<const UMaterialExpressionRuntimeVirtualTextureSample*>(E)) ss << L", \"mt\": " << (int)RvtS->MaterialType;
         else if (auto* TC = dynamic_cast<const UMaterialExpressionTextureCoordinate*>(E)) ss << L", \"uv\": " << TC->CoordinateIndex;
@@ -694,7 +712,13 @@ int wmain(int argc, wchar_t** argv) {
         else if (TlmStr.Contains(TEXT("Surface"))) Mat.TranslucencyLightingMode = TLM_Surface;
     }
     UMaterialEditingLibrary::ActiveMaterial = &Mat;
-    bool bOk = FUExplorerShaderTranslator::TranslateMaterialShader(&Mat, AsmStr, MatObj, ImportedTextures);
+    bool bUseLegacy = false;
+    for (int a = 2; a < argc; ++a) {
+        if (std::wcscmp(argv[a], L"--legacy") == 0) bUseLegacy = true;
+    }
+    bool bOk = bUseLegacy
+        ? FUExplorerShaderTranslator::TranslateMaterialShaderLegacy(&Mat, AsmStr, MatObj, ImportedTextures)
+        : FUExplorerShaderTranslator::TranslateMaterialShader(&Mat, AsmStr, MatObj, ImportedTextures);
     if (argc >= 4 && std::wcscmp(argv[2], L"--dump-json") == 0) {
         DumpGraphJson(Mat, argv[3]);
         for (auto* T : OwnedTex) delete T;

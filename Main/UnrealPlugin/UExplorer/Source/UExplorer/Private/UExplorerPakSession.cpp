@@ -5,6 +5,7 @@
 
 #include "Async/Async.h"
 #include "Framework/Notifications/NotificationManager.h"
+#include "Misc/ScopeLock.h"
 #include "Widgets/Notifications/SNotificationList.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogUExplorerSession, Log, All);
@@ -17,6 +18,10 @@ FSimpleMulticastDelegate FUExplorerPakSession::OnMounted;
 
 namespace
 {
+	/** Callbacks waiting for the mount currently in progress (including the originating caller). */
+	FCriticalSection GPendingMountLock;
+	TArray<TFunction<void(TSharedPtr<FJsonObject>)>> GPendingMountCallbacks;
+
 	void Notify(const FString& Text, bool bSuccess)
 	{
 		FNotificationInfo Info(FText::FromString(Text));
@@ -29,7 +34,17 @@ namespace
 
 void FUExplorerPakSession::MountAsync(TFunction<void(TSharedPtr<FJsonObject>)> OnDone)
 {
-	if (bMounting) return;
+	{
+		FScopeLock Lock(&GPendingMountLock);
+		if (bMounting)
+		{
+			// A mount is already running: never drop this caller. Queue it so it receives the
+			// same result when the in-flight mount completes.
+			if (OnDone) GPendingMountCallbacks.Add(MoveTemp(OnDone));
+			return;
+		}
+	}
+
 	FString Error;
 	if (!FUExplorerDotNetHost::Get().EnsureLoaded(Error))
 	{
@@ -39,19 +54,30 @@ void FUExplorerPakSession::MountAsync(TFunction<void(TSharedPtr<FJsonObject>)> O
 		if (OnDone) OnDone(Err);
 		return;
 	}
-	bMounting = true;
+
+	{
+		FScopeLock Lock(&GPendingMountLock);
+		if (bMounting)
+		{
+			if (OnDone) GPendingMountCallbacks.Add(MoveTemp(OnDone));
+			return;
+		}
+		bMounting = true;
+		if (OnDone) GPendingMountCallbacks.Add(MoveTemp(OnDone));
+	}
+
 	const TSharedRef<FJsonObject> Req = UUExplorerSettings::Get().MakeMountRequest();
 	const FString OutputOverride = UUExplorerSettings::Get().OutputPluginName;
-	Async(EAsyncExecution::Thread, [Req, OutputOverride, OnDone]()
+	Async(EAsyncExecution::Thread, [Req, OutputOverride]()
 	{
 		TSharedPtr<FJsonObject> Res = FUExplorerDotNetHost::Get().Call(Req);
 		TSharedPtr<FJsonObject> Roots;
 		if (Res.IsValid() && Res->GetBoolField(TEXT("ok")))
 			Roots = FUExplorerDotNetHost::Get().Call(TEXT("pluginroots"));
-		AsyncTask(ENamedThreads::GameThread, [Res, Roots, OutputOverride, OnDone]()
+		AsyncTask(ENamedThreads::GameThread, [Res, Roots, OutputOverride]()
 		{
-			bMounting = false;
-			if (Res.IsValid() && Res->GetBoolField(TEXT("ok")))
+			const bool bOk = Res.IsValid() && Res->GetBoolField(TEXT("ok"));
+			if (bOk)
 			{
 				bMounted = true;
 				Summary = FString::Printf(TEXT("%s (%d files)"),
@@ -83,15 +109,29 @@ void FUExplorerPakSession::MountAsync(TFunction<void(TSharedPtr<FJsonObject>)> O
 
 				Notify(FString::Printf(TEXT("UExplorer mounted %s -> imports go to plugin /%s/"),
 					*Summary, *FUExplorerAssetImporter::OutputPluginName), true);
-
-				OnMounted.Broadcast();
 			}
 			else
 			{
-				Notify(TEXT("UExplorer mount failed: ") +
-					(Res.IsValid() ? Res->GetStringField(TEXT("error")).Left(300) : FString(TEXT("no response"))), false);
+				bMounted = false;
+				FString MountError;
+				if (Res.IsValid()) Res->TryGetStringField(TEXT("error"), MountError);
+				if (MountError.IsEmpty()) MountError = Res.IsValid() ? TEXT("mount failed") : TEXT("no response");
+				Notify(TEXT("UExplorer mount failed: ") + MountError.Left(300), false);
 			}
-			if (OnDone) OnDone(Res);
+
+			TArray<TFunction<void(TSharedPtr<FJsonObject>)>> Callbacks;
+			{
+				FScopeLock Lock(&GPendingMountLock);
+				bMounting = false;
+				Callbacks = MoveTemp(GPendingMountCallbacks);
+				GPendingMountCallbacks.Reset();
+			}
+
+			if (bOk) OnMounted.Broadcast();
+			for (TFunction<void(TSharedPtr<FJsonObject>)>& Callback : Callbacks)
+			{
+				if (Callback) Callback(Res);
+			}
 		});
 	});
 }

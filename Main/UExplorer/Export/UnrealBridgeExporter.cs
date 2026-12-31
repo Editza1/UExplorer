@@ -14,9 +14,13 @@ using CUE4Parse.UE4.Assets.Exports.SkeletalMesh;
 using CUE4Parse.UE4.Assets.Exports.Sound;
 using CUE4Parse.UE4.Assets.Exports.Sound.Node;
 using CUE4Parse.UE4.Assets.Exports.StaticMesh;
+using CUE4Parse.UE4.Assets.Objects;
+using CUE4Parse.UE4.Assets.Objects.Properties;
 using CUE4Parse.UE4.Assets.Exports.Texture;
 using CUE4Parse.UE4.Objects.Engine;
 using CUE4Parse.UE4.Objects.Engine.Curves;
+using CUE4Parse.UE4.Objects.PhysicsEngine;
+using CUE4Parse.UE4.Objects.UObject;
 using CUE4Parse_Conversion.Dto;
 using CUE4Parse_Conversion.Sounds;
 using CUE4Parse_Conversion.Textures;
@@ -82,6 +86,7 @@ public static partial class UnrealBridgeExporter
             primary ??= exports.FirstOrDefault(e => e is UWorld)
                         ?? exports.FirstOrDefault(e => e is UCurveLinearColorAtlas or UCurveBase)
                         ?? exports.FirstOrDefault(e => e is UStaticMesh or USkeletalMesh or UUnrealMaterial or UTexture or USoundWave or USoundCue or UFont or UFontFace)
+                        ?? exports.FirstOrDefault(e => e.ExportType is "BuildingTextureData")
                         ?? exports.FirstOrDefault(e => e.ExportType is "NiagaraSystem")
                         ?? exports.FirstOrDefault(e => e.ExportType is "NiagaraEmitter")
                         ?? exports.FirstOrDefault(e => e.ExportType is "ParticleSystem")
@@ -137,10 +142,7 @@ public static partial class UnrealBridgeExporter
         {
             var key = matAsset.CookedMaterial?.GetPathName() ?? matAsset.Name;
             if (exportedMaterials.TryGetValue(key, out var existing)) return existing;
-            var mSafe = GetUniqueMaterialExportName(matAsset);
-            var mDir = Path.Combine(matsDir, mSafe);
-            Directory.CreateDirectory(mDir);
-            var (mJson, _) = WriteMaterialFiles(matAsset, mDir);
+            var (mJson, _) = GetOrExportMaterialFiles(matAsset, matsDir);
             exportedMaterials[key] = mJson;
             return mJson;
         }
@@ -613,10 +615,14 @@ public static partial class UnrealBridgeExporter
                 UTexture tex => ExportTextureAsset(tex, log),
                 UFont font => ExportFontAsset(font, provider, log),
                 UFontFace face => ExportFontFaceAsset(face, provider, log),
+                CUE4Parse.GameTypes.FN.Assets.Exports.DataAssets.UBuildingTextureData btd => ExportBuildingTextureData(btd, log),
+                _ when obj.ExportType.Equals("BuildingTextureData", StringComparison.OrdinalIgnoreCase) => ExportBuildingTextureData(obj, log),
                 UUnrealMaterial mat => ExportMaterial(new MaterialAsset(mat), log),
                 UWorld world when provider is not null => ExportWorld(world, provider, log),
                 USoundWave or USoundCue => ExportSound(obj, provider, log),
                 _ when obj.ExportType.Contains("MaterialFunction", StringComparison.OrdinalIgnoreCase) && provider is not null => ExportMaterialFunction(obj, provider, log),
+                _ when obj.ExportType is "NiagaraParameterCollection" => ExportNiagaraParameterCollection(obj, provider, log),
+                _ when obj.ExportType is "NiagaraParameterCollectionInstance" => ExportNiagaraParameterCollectionInstance(obj, provider, log),
                 _ when obj.ExportType is "NiagaraSystem" or "NiagaraEmitter" => ExportNiagara(obj, log),
                 _ when obj.ExportType is "ParticleSystem" => ExportCascade(obj, log),
                 _ when obj.ExportType is "LevelSequence" or "TemplateSequence" => ExportLevelSequence(obj, provider, log),
@@ -693,11 +699,13 @@ public static partial class UnrealBridgeExporter
         var outDir = PrepareExportDir("World", safeName);
         var worldJsonPath = Path.Combine(outDir, "world.json");
         var meshesDir = Path.Combine(outDir, "Meshes");
+        var skeletalMeshesDir = Path.Combine(outDir, "SkeletalMeshes");
         var matsDir = Path.Combine(outDir, "Materials");
         var niagaraDir = Path.Combine(outDir, "Niagara");
         var landscapesDir = Path.Combine(outDir, "Landscapes");
         var sharedTexDir = Path.Combine(outDir, "Textures");
         Directory.CreateDirectory(meshesDir);
+        Directory.CreateDirectory(skeletalMeshesDir);
         Directory.CreateDirectory(matsDir);
         Directory.CreateDirectory(niagaraDir);
         Directory.CreateDirectory(landscapesDir);
@@ -706,6 +714,7 @@ public static partial class UnrealBridgeExporter
         var sharedTexCache = _sharedTexCache.Value;
 
         var exportedMeshes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var exportedSkeletalMeshes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var exportedMaterials = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var exportedNiagaras = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var landscapeComponents = new List<(SceneLandscape Node, Matrix4x4 WorldMat, Vector3 LocCm, Vector3 RotDeg, Vector3 Scl)>();
@@ -723,15 +732,29 @@ public static partial class UnrealBridgeExporter
             return mJson;
         }
 
+        string EnsureSkeletalMeshExported(USkeletalMesh skm)
+        {
+            var key = skm.GetPathName();
+            if (exportedSkeletalMeshes.TryGetValue(key, out var existing))
+                return existing;
+            var sSafe = SanitizeName(skm.Name);
+            var sDir = Path.Combine(skeletalMeshesDir, sSafe);
+            Directory.CreateDirectory(sDir);
+            var (meshJson, _, _, _, _, _) = WriteSkeletalMeshFiles(skm, sDir, matAsset =>
+            {
+                var j = EnsureMaterialExported(matAsset);
+                return (j, "");
+            });
+            exportedSkeletalMeshes[key] = meshJson;
+            return meshJson;
+        }
+
         string EnsureMaterialExported(MaterialAsset matAsset)
         {
             var key = matAsset.CookedMaterial?.GetPathName() ?? matAsset.Name;
             if (exportedMaterials.TryGetValue(key, out var existing))
                 return existing;
-            var mSafe = GetUniqueMaterialExportName(matAsset);
-            var mDir = Path.Combine(matsDir, mSafe);
-            Directory.CreateDirectory(mDir);
-            var (mJson, _) = WriteMaterialFiles(matAsset, mDir);
+            var (mJson, _) = GetOrExportMaterialFiles(matAsset, matsDir);
             exportedMaterials[key] = mJson;
             return mJson;
         }
@@ -800,7 +823,7 @@ public static partial class UnrealBridgeExporter
 
             // If this node is a Blueprint actor (ClassName ends with "_C") that owns SceneMesh components,
             // export it as a single Blueprint actor with relative mesh components instead of loose StaticMeshActors.
-            if (node is not SceneMesh && node is not SceneNiagara && node is not LocalLightComponent &&
+            if (node is not SceneMesh && node is not SceneSkeletalMesh && node is not SceneNiagara && node is not LocalLightComponent &&
                 node.ClassName.EndsWith("_C", StringComparison.OrdinalIgnoreCase) &&
                 node.Children.Count > 0)
             {
@@ -891,14 +914,49 @@ public static partial class UnrealBridgeExporter
 
             // Use the owning Actor's name instead of generic component names like "StaticMeshComponent0"
             var actorDisplayName = node.Name;
-            if ((actorDisplayName.StartsWith("StaticMeshComponent", StringComparison.OrdinalIgnoreCase) ||
-                 actorDisplayName.StartsWith("InstancedStaticMeshComponent", StringComparison.OrdinalIgnoreCase) ||
-                 actorDisplayName.StartsWith("HierarchicalInstancedStaticMeshComponent", StringComparison.OrdinalIgnoreCase) ||
-                 actorDisplayName.Equals("Mesh", StringComparison.OrdinalIgnoreCase)) &&
-                node.Parent is { Name.Length: > 0 } parentObj &&
-                !parentObj.ClassName.Equals("LevelStreaming", StringComparison.OrdinalIgnoreCase))
+            static bool IsGenericComponentName(string name) =>
+                name.StartsWith("StaticMeshComponent", StringComparison.OrdinalIgnoreCase) ||
+                name.StartsWith("InstancedStaticMeshComponent", StringComparison.OrdinalIgnoreCase) ||
+                name.StartsWith("HierarchicalInstancedStaticMeshComponent", StringComparison.OrdinalIgnoreCase) ||
+                name.StartsWith("SkeletalMeshComponent", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("Mesh", StringComparison.OrdinalIgnoreCase);
+
+            static string? ActorNameFromPath(string path, string componentName)
             {
-                actorDisplayName = parentObj.Name;
+                if (string.IsNullOrEmpty(path)) return null;
+                var colon = path.LastIndexOf(':');
+                var tail = colon >= 0 ? path[(colon + 1)..] : path;
+                var parts = tail.Split('.');
+                if (parts.Length >= 2 && parts[^1].Equals(componentName, StringComparison.OrdinalIgnoreCase) &&
+                    !parts[^2].Equals("PersistentLevel", StringComparison.OrdinalIgnoreCase))
+                    return parts[^2];
+                return null;
+            }
+
+            if (IsGenericComponentName(actorDisplayName))
+            {
+                if (node.Parent is { Name.Length: > 0 } parentObj &&
+                    !parentObj.ClassName.Equals("LevelStreaming", StringComparison.OrdinalIgnoreCase))
+                {
+                    actorDisplayName = IsGenericComponentName(parentObj.Name)
+                        ? ActorNameFromPath(node.Path, node.Name) ?? parentObj.Name
+                        : parentObj.Name;
+                }
+                else
+                {
+                    actorDisplayName = ActorNameFromPath(node.Path, node.Name) ?? actorDisplayName;
+                }
+            }
+            else if (node is SceneSkeletalMesh && node.Parent is SceneSkeletalMesh parentSk)
+            {
+                // Character parts (Head, Backpack, ...) hang off the actor's body skeletal component; give each
+                // imported actor a unique label made from the owning character actor and part name.
+                var ownerLabel = IsGenericComponentName(parentSk.Name) ? parentSk.Parent?.Name : parentSk.Name;
+                if (!string.IsNullOrWhiteSpace(ownerLabel) && !ownerLabel.Equals("LevelStreaming", StringComparison.OrdinalIgnoreCase))
+                {
+                    var derived = IsGenericComponentName(parentSk.Name) ? ActorNameFromPath(parentSk.Path, parentSk.Name) : null;
+                    actorDisplayName = $"{derived ?? ownerLabel}_{node.Name}";
+                }
             }
 
             var entry = new Dictionary<string, object?>
@@ -983,6 +1041,18 @@ public static partial class UnrealBridgeExporter
                         entry["Instances"] = instList;
                     }
                     break;
+                case SceneSkeletalMesh ssm:
+                {
+                    var skmPathStr = ssm.Mesh.GetPathName();
+                    entry["Type"] = "SkeletalMesh";
+                    entry["MeshPath"] = skmPathStr;
+                    entry["MeshName"] = ssm.Mesh.Name;
+                    entry["IsHlod"] = ssm.IsHlod;
+                    entry["MeshJson"] = EnsureSkeletalMeshExported(ssm.Mesh);
+                    entry["Materials"] = ssm.Materials.Select(m => m is not null ? EnsureMaterialExported(m) : null).ToArray();
+                    entry["InstanceCount"] = 0;
+                    break;
+                }
                 case SceneNiagara sn:
                     entry["Type"] = "Niagara";
                     entry["NiagaraName"] = sn.Name;
@@ -1662,9 +1732,7 @@ public static partial class UnrealBridgeExporter
             var key = uMat.GetPathName();
             if (!exportedMaterials.TryGetValue(key, out var matJson))
             {
-                var matSubDir = Path.Combine(matsDir, GetUniqueMaterialExportName(matAsset));
-                Directory.CreateDirectory(matSubDir);
-                (matJson, _) = WriteMaterialFiles(matAsset, matSubDir);
+                (matJson, _) = GetOrExportMaterialFiles(matAsset, matsDir);
                 exportedMaterials[key] = matJson;
             }
             slotMaterials.Add(new
@@ -1678,6 +1746,12 @@ public static partial class UnrealBridgeExporter
             });
         }
 
+        var hasNanite = mesh.RenderData?.NaniteResources is not null;
+        if (hasNanite && vCount == 0)
+        {
+            Console.Error.WriteLine($"[WriteStaticMeshFiles] Nanite mesh '{mesh.Name}' has empty fallback LOD0; exporting metadata only.");
+        }
+        var collision = BuildStaticMeshCollision(mesh);
         var meshPayload = new
         {
             Name = mesh.Name,
@@ -1686,16 +1760,259 @@ public static partial class UnrealBridgeExporter
             AttribsFile = attribsPath,
             VertexCount = vCount,
             IndexCount = iCount,
-            Materials = slotMaterials
+            HasNanite = hasNanite,
+            Materials = slotMaterials,
+            Collision = collision
         };
         File.WriteAllText(meshJsonPath, JsonSerializer.Serialize(meshPayload, _jsonOpts));
         return meshJsonPath;
+    }
+
+    /// <summary>
+    /// Serializes the cooked BodySetup simple collision (AggGeom) and collision settings so the UE importer can rebuild
+    /// the exact same UCX/USP/Sphere/Box/Capsule shapes instead of falling back to auto-generated box collision.
+    /// Returns null when the mesh has no BodySetup or no simple collision and no custom settings worth carrying over.
+    /// </summary>
+    private static object? BuildStaticMeshCollision(UStaticMesh mesh)
+    {
+        try
+        {
+            if (mesh.BodySetup is not { IsNull: false } || !mesh.BodySetup.TryLoad(out var bodyObj) || bodyObj is null)
+                return null;
+
+            var props = bodyObj.Properties;
+            var aggGeom = bodyObj.GetOrDefault<FKAggregateGeom?>("AggGeom");
+
+            var boxes = new List<object>();
+            var spheres = new List<object>();
+            var capsules = new List<object>();
+            var convex = new List<object>();
+            var tapered = new List<object>();
+
+            void AddShapeCommon(Dictionary<string, object?> d, FKShapeElem shape)
+            {
+                d["Name"] = shape.Name.IsNone ? null : shape.Name.Text;
+                d["RestOffset"] = shape.RestOffset;
+                d["bContributeToMass"] = shape.bContributeToMass;
+                d["CollisionEnabled"] = (int)shape.CollisionEnabled;
+            }
+
+            if (aggGeom?.BoxElems is { } boxElems)
+            {
+                foreach (var e in boxElems)
+                {
+                    var d = new Dictionary<string, object?>();
+                    AddShapeCommon(d, e);
+                    d["Center"] = new[] { e.Center.X, e.Center.Y, e.Center.Z };
+                    d["Rotation"] = new[] { e.Rotation.Pitch, e.Rotation.Yaw, e.Rotation.Roll };
+                    d["X"] = e.X;
+                    d["Y"] = e.Y;
+                    d["Z"] = e.Z;
+                    boxes.Add(d);
+                }
+            }
+            if (aggGeom?.SphereElems is { } sphereElems)
+            {
+                foreach (var e in sphereElems)
+                {
+                    var d = new Dictionary<string, object?>();
+                    AddShapeCommon(d, e);
+                    d["Center"] = new[] { e.Center.X, e.Center.Y, e.Center.Z };
+                    d["Radius"] = e.Radius;
+                    spheres.Add(d);
+                }
+            }
+            if (aggGeom?.SphylElems is { } sphylElems)
+            {
+                foreach (var e in sphylElems)
+                {
+                    var d = new Dictionary<string, object?>();
+                    AddShapeCommon(d, e);
+                    d["Center"] = new[] { e.Center.X, e.Center.Y, e.Center.Z };
+                    d["Rotation"] = new[] { e.Rotation.Pitch, e.Rotation.Yaw, e.Rotation.Roll };
+                    d["Radius"] = e.Radius;
+                    d["Length"] = e.Length;
+                    capsules.Add(d);
+                }
+            }
+            if (aggGeom?.TaperedCapsuleElems is { } taperedElems)
+            {
+                foreach (var e in taperedElems)
+                {
+                    var d = new Dictionary<string, object?>();
+                    AddShapeCommon(d, e);
+                    d["Center"] = new[] { e.Center.X, e.Center.Y, e.Center.Z };
+                    d["Rotation"] = new[] { e.Rotation.Pitch, e.Rotation.Yaw, e.Rotation.Roll };
+                    d["Radius0"] = e.Radius0;
+                    d["Radius1"] = e.Radius1;
+                    d["Length"] = e.Length;
+                    tapered.Add(d);
+                }
+            }
+            if (aggGeom?.ConvexElems is { } convexElems)
+            {
+                foreach (var e in convexElems)
+                {
+                    var d = new Dictionary<string, object?>();
+                    AddShapeCommon(d, e);
+                    var verts = new List<float>(e.VertexData.Length * 3);
+                    foreach (var v in e.VertexData)
+                    {
+                        verts.Add(v.X);
+                        verts.Add(v.Y);
+                        verts.Add(v.Z);
+                    }
+                    d["VertexData"] = verts;
+                    d["IndexData"] = e.IndexData;
+                    d["ElemBox"] = new[]
+                    {
+                        e.ElemBox.Min.X, e.ElemBox.Min.Y, e.ElemBox.Min.Z,
+                        e.ElemBox.Max.X, e.ElemBox.Max.Y, e.ElemBox.Max.Z
+                    };
+                    d["Transform"] = new
+                    {
+                        Location = new[] { e.Transform.Translation.X, e.Transform.Translation.Y, e.Transform.Translation.Z },
+                        Rotation = new[] { e.Transform.Rotation.X, e.Transform.Rotation.Y, e.Transform.Rotation.Z, e.Transform.Rotation.W },
+                        Scale3D = new[] { e.Transform.Scale3D.X, e.Transform.Scale3D.Y, e.Transform.Scale3D.Z }
+                    };
+                    convex.Add(d);
+                }
+            }
+
+            // Collision trace flag / response / flags live on UBodySetupCore / UBodySetup. Reading them generically
+            // from the tag keeps enum-name or byte storage both working across UE versions.
+            static int? ReadTagInt(IPropertyHolder holder, string name)
+            {
+                foreach (var p in holder.Properties)
+                {
+                    if (!string.Equals(p.Name.Text, name, StringComparison.OrdinalIgnoreCase)) continue;
+                    var gv = p.Tag?.GenericValue;
+                    if (gv is int iv) return iv;
+                    if (gv is byte bv) return bv;
+                    if (gv is long lv) return (int)lv;
+                    if (gv is short sv) return sv;
+                    if (gv is FName fn) return ParseEnumInt(fn.Text);
+                    if (gv is EnumProperty ep) return ParseEnumInt(ep.Value.Text);
+                }
+                return null;
+            }
+
+            static int? ParseEnumInt(string? s)
+            {
+                if (string.IsNullOrWhiteSpace(s)) return null;
+                var tail = s.Contains("::") ? s[(s.LastIndexOf("::", StringComparison.Ordinal) + 2)..] : s;
+                if (int.TryParse(tail, out var iv)) return iv;
+                // Named ECollisionTraceFlag fallback
+                return tail switch
+                {
+                    "CTF_UseDefault" => 0,
+                    "CTF_UseSimpleAndComplex" => 1,
+                    "CTF_UseSimpleAsComplex" => 2,
+                    "CTF_UseComplexAsSimple" => 3,
+                    _ => null
+                };
+            }
+
+            static bool? ReadTagBool(IPropertyHolder holder, string name)
+            {
+                foreach (var p in holder.Properties)
+                {
+                    if (!string.Equals(p.Name.Text, name, StringComparison.OrdinalIgnoreCase)) continue;
+                    var gv = p.Tag?.GenericValue;
+                    if (gv is bool b) return b;
+                    if (gv is byte by) return by != 0;
+                    if (gv is int ip) return ip != 0;
+                }
+                return null;
+            }
+
+            // DefaultInstance (FBodyInstance) carries the collision profile/collision enabled/object type.
+            string? collisionProfile = null;
+            int? collisionEnabled = null;
+            int? objectType = null;
+            bool? simulatePhysics = null;
+            bool? doubleSided = null;
+            try
+            {
+                var defInst = bodyObj.GetOrDefault<FBodyInstance?>("DefaultInstance");
+                if (defInst is { } di)
+                {
+                    collisionEnabled = (int)di.CollisionEnabled;
+                    objectType = (int)di.ObjectType;
+                    simulatePhysics = di.bSimulatePhysics;
+                }
+                // Collision profile is stored as an FName inside the FBodyInstance struct; read it from the raw property.
+                foreach (var p in props)
+                {
+                    if (!string.Equals(p.Name.Text, "DefaultInstance", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (p.Tag?.GenericValue is FScriptStruct { StructType: FStructFallback fb })
+                    {
+                        foreach (var ip in fb.Properties)
+                        {
+                            if (string.Equals(ip.Name.Text, "CollisionProfileName", StringComparison.OrdinalIgnoreCase))
+                            {
+                                var gv = ip.Tag?.GenericValue;
+                                if (gv is FName fn) collisionProfile = fn.Text;
+                                else if (gv is string str) collisionProfile = str;
+                            }
+                        }
+                    }
+                }
+            }
+            catch { /* DefaultInstance is optional */ }
+
+            doubleSided = ReadTagBool(bodyObj, "bDoubleSidedGeometry");
+
+            var traceFlag = ReadTagInt(bodyObj, "CollisionTraceFlag");
+            if (traceFlag == 0) traceFlag = null; // CTF_UseDefault is the engine default
+
+            var hasAny = boxes.Count + spheres.Count + capsules.Count + convex.Count + tapered.Count > 0;
+            if (!hasAny && traceFlag is null && doubleSided is not true && collisionEnabled is null)
+                return null;
+
+            return new
+            {
+                CollisionTraceFlag = traceFlag,
+                CollisionProfileName = string.IsNullOrWhiteSpace(collisionProfile) || collisionProfile == "None" ? null : collisionProfile,
+                CollisionEnabled = collisionEnabled,
+                ObjectType = objectType,
+                SimulatePhysics = simulatePhysics,
+                DoubleSidedGeometry = doubleSided,
+                Boxes = boxes,
+                Spheres = spheres,
+                Capsules = capsules,
+                Convex = convex,
+                TaperedCapsules = tapered
+            };
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[WriteStaticMeshFiles] Failed to export collision for '{mesh.Name}': {ex.Message}");
+            return null;
+        }
     }
 
     private static ExportOutcome ExportSkeletalMesh(USkeletalMesh mesh, Action<string>? log)
     {
         var safeName = SanitizeName(mesh.Name);
         var outDir = PrepareExportDir("SkeletalMesh", safeName);
+        var (meshJsonPath, wroteBin, boneCount, vertexCount, indexCount, materialCount) = WriteSkeletalMeshFiles(mesh, outDir);
+        var binPath = Path.Combine(outDir, "skelmesh.bin");
+
+        var manifestPath = WriteManifestAndQueue("SkeletalMesh", mesh.Name, GetPakPackagePath(mesh), outDir, new Dictionary<string, string>
+        {
+            ["MeshJson"] = meshJsonPath,
+            ["SkelMeshBin"] = wroteBin ? binPath : ""
+        });
+        log?.Invoke($"[Export to Unreal] Exported SkeletalMesh '{mesh.Name}' (bones={boneCount}, verts={vertexCount}, tris={indexCount / 3}, mats={materialCount}) -> {outDir}");
+        return new ExportOutcome(true, "SkeletalMesh", mesh.Name, outDir, manifestPath, $"Exported SkeletalMesh '{mesh.Name}'");
+    }
+
+    private static (string MeshJsonPath, bool WroteBin, int BoneCount, int VertexCount, int IndexCount, int MaterialCount) WriteSkeletalMeshFiles(
+        USkeletalMesh mesh,
+        string outDir,
+        Func<MaterialAsset, (string MatJsonPath, string MatT3dPath)>? ensureMaterialExported = null)
+    {
         var meshJsonPath = Path.Combine(outDir, "mesh.json");
         var binPath = Path.Combine(outDir, "skelmesh.bin");
 
@@ -1735,13 +2052,28 @@ public static partial class UnrealBridgeExporter
                     }
                 }
 
+                var orderedSections = lod.Sections.OrderBy(s => s.MaterialIndex).ToArray();
+                var reorderedIndices = new List<uint>(iCount);
+                var sectionRecords = new (int MatIdx, int FirstIdx, int NumFaces, bool CastShadow)[orderedSections.Length];
+                for (var si = 0; si < orderedSections.Length; si++)
+                {
+                    var sec = orderedSections[si];
+                    var first = sec.FirstIndex;
+                    var count = Math.Min(sec.NumFaces * 3, Math.Max(0, lod.Indices.Length - first));
+                    var segLen = count - (count % 3);
+                    var newFirst = reorderedIndices.Count;
+                    for (var k = 0; k < segLen; k++)
+                        reorderedIndices.Add(lod.Indices[first + k]);
+                    sectionRecords[si] = (sec.MaterialIndex, newFirst, segLen / 3, sec.CastShadow);
+                }
+
                 using (var bw = new BinaryWriter(File.Create(binPath)))
                 {
                     bw.Write(0x314D4B53u); // 'SKM1'
                     bw.Write(bCount);
                     bw.Write(vCount);
-                    bw.Write(iCount);
-                    bw.Write(secCount);
+                    bw.Write(reorderedIndices.Count);
+                    bw.Write(sectionRecords.Length);
                     bw.Write(extraUvCount);
                     bw.Write(hasColors ? 1 : 0);
 
@@ -1804,21 +2136,13 @@ public static partial class UnrealBridgeExporter
                     if (vColors is not null)
                         bw.Write(vColors);
 
-                    foreach (var idx in lod.Sections.OrderBy(s => s.MaterialIndex)
-                        .SelectMany(sec =>
-                        {
-                            var first = sec.FirstIndex;
-                            var count = Math.Min(sec.NumFaces * 3, Math.Max(0, lod.Indices.Length - first));
-                            var seg = new uint[count - (count % 3)];
-                            if (seg.Length > 0) Array.Copy(lod.Indices, first, seg, 0, seg.Length);
-                            return seg;
-                        }))
+                    foreach (var idx in reorderedIndices)
                         bw.Write(idx);
 
-                    foreach (var sec in lod.Sections)
+                    foreach (var sec in sectionRecords)
                     {
-                        bw.Write(sec.MaterialIndex);
-                        bw.Write(sec.FirstIndex);
+                        bw.Write(sec.MatIdx);
+                        bw.Write(sec.FirstIdx);
                         bw.Write(sec.NumFaces);
                         bw.Write((byte)(sec.CastShadow ? 1 : 0));
                     }
@@ -1833,7 +2157,8 @@ public static partial class UnrealBridgeExporter
 
         var exportedMaterials = new List<object>();
         var matsDir = Path.Combine(outDir, "Materials");
-        Directory.CreateDirectory(matsDir);
+        if (ensureMaterialExported is null)
+            Directory.CreateDirectory(matsDir);
 
         for (var i = 0; i < (mesh.Materials?.Length ?? 0); i++)
         {
@@ -1841,9 +2166,15 @@ public static partial class UnrealBridgeExporter
             if (mIdx is not { IsNull: false } || !mIdx.TryLoad<UUnrealMaterial>(out var uMat) || uMat is null)
                 continue;
             var matAsset = new MaterialAsset(uMat);
-            var matSubDir = Path.Combine(matsDir, $"{i}_{SanitizeName(matAsset.Name)}");
-            Directory.CreateDirectory(matSubDir);
-            var (matJson, matT3d) = WriteMaterialFiles(matAsset, matSubDir);
+            string matJson, matT3d;
+            if (ensureMaterialExported is not null)
+            {
+                (matJson, matT3d) = ensureMaterialExported(matAsset);
+            }
+            else
+            {
+                (matJson, matT3d) = GetOrExportMaterialFiles(matAsset, matsDir);
+            }
             var slotName = (mesh.SkeletalMaterials is not null && i < mesh.SkeletalMaterials.Length)
                 ? mesh.SkeletalMaterials[i].MaterialSlotName?.Text ?? $"Material_{i}"
                 : $"Material_{i}";
@@ -1873,14 +2204,7 @@ public static partial class UnrealBridgeExporter
             Materials = exportedMaterials
         };
         File.WriteAllText(meshJsonPath, JsonSerializer.Serialize(payload, _jsonOpts));
-
-        var manifestPath = WriteManifestAndQueue("SkeletalMesh", mesh.Name, GetPakPackagePath(mesh), outDir, new Dictionary<string, string>
-        {
-            ["MeshJson"] = meshJsonPath,
-            ["SkelMeshBin"] = wroteBin ? binPath : ""
-        });
-        log?.Invoke($"[Export to Unreal] Exported SkeletalMesh '{mesh.Name}' (bones={bCount}, verts={vCount}, tris={iCount / 3}, mats={exportedMaterials.Count}) -> {outDir}");
-        return new ExportOutcome(true, "SkeletalMesh", mesh.Name, outDir, manifestPath, $"Exported SkeletalMesh '{mesh.Name}'");
+        return (meshJsonPath, wroteBin, bCount, vCount, iCount, exportedMaterials.Count);
     }
 
     private static ExportOutcome ExportMaterial(MaterialAsset matAsset, Action<string>? log)
@@ -1889,6 +2213,11 @@ public static partial class UnrealBridgeExporter
         var safeName = GetUniqueMaterialExportName(matAsset);
         var outDir = PrepareExportDir(kind, safeName);
         var (matJson, matT3d) = WriteMaterialFiles(matAsset, outDir);
+        var cacheKey = BuildGlobalMaterialCacheKey(matAsset, out _);
+        lock (GlobalMatCacheLock)
+        {
+            _globalExportedMaterialCache[cacheKey] = (matJson, matT3d);
+        }
 
         var manifestPath = WriteManifestAndQueue(kind, matAsset.Name, GetPakPackagePath(matAsset.CookedMaterial, matAsset.Name), outDir, new Dictionary<string, string>
         {
@@ -1897,6 +2226,182 @@ public static partial class UnrealBridgeExporter
         });
         log?.Invoke($"[Export to Unreal] Exported {kind} '{matAsset.Name}' -> {outDir}");
         return new ExportOutcome(true, kind, matAsset.Name, outDir, manifestPath, $"Exported {kind} '{matAsset.Name}'");
+    }
+
+    private static List<object> ExtractNiagaraStoreParams(CUE4Parse.UE4.Assets.Objects.FStructFallback storeFb)
+    {
+        var result = new List<object>();
+        var store = NiagaraParameterStoreData.FromStruct(storeFb);
+        var buf = store.ParameterData;
+        var diList = store.DataInterfaces;
+        var diIdx = 0;
+        foreach (var (_, entry) in store.Entries.OrderBy(kv => kv.Value.Offset))
+        {
+            var pType = entry.TypeName ?? string.Empty;
+            var off = entry.Offset;
+            object? val = null;
+            string? diClass = null;
+            if (pType.Contains("DataInterface", StringComparison.OrdinalIgnoreCase))
+            {
+                if (diIdx < diList.Count && diList[diIdx] is { } diObj)
+                    diClass = diObj.ExportType;
+                diIdx++;
+            }
+            else if (off >= 0 && buf.Length > 0)
+            {
+                if (pType.Contains("Float", StringComparison.OrdinalIgnoreCase) && off + 4 <= buf.Length)
+                    val = BitConverter.ToSingle(buf, off);
+                else if (pType.Contains("Bool", StringComparison.OrdinalIgnoreCase) && off + 4 <= buf.Length)
+                    val = BitConverter.ToInt32(buf, off) != 0;
+                else if (pType.Contains("Int", StringComparison.OrdinalIgnoreCase) && off + 4 <= buf.Length)
+                    val = BitConverter.ToInt32(buf, off);
+                else if (pType.Contains("Vector2", StringComparison.OrdinalIgnoreCase) && off + 8 <= buf.Length)
+                    val = new[] { BitConverter.ToSingle(buf, off), BitConverter.ToSingle(buf, off + 4) };
+                else if ((pType.Contains("LinearColor", StringComparison.OrdinalIgnoreCase) ||
+                          pType.Contains("Vector4", StringComparison.OrdinalIgnoreCase) ||
+                          pType.Contains("Quat", StringComparison.OrdinalIgnoreCase)) && off + 16 <= buf.Length)
+                    val = new[]
+                    {
+                        BitConverter.ToSingle(buf, off), BitConverter.ToSingle(buf, off + 4),
+                        BitConverter.ToSingle(buf, off + 8), BitConverter.ToSingle(buf, off + 12)
+                    };
+                else if ((pType.Contains("Vector3", StringComparison.OrdinalIgnoreCase) ||
+                          pType.EndsWith("Vector", StringComparison.OrdinalIgnoreCase) ||
+                          pType.EndsWith("Position", StringComparison.OrdinalIgnoreCase)) && off + 12 <= buf.Length)
+                    val = new[]
+                    {
+                        BitConverter.ToSingle(buf, off), BitConverter.ToSingle(buf, off + 4),
+                        BitConverter.ToSingle(buf, off + 8)
+                    };
+            }
+            result.Add(new { entry.Name, Type = pType, Value = val, DataInterfaceClass = diClass });
+        }
+        return result;
+    }
+
+    private static string ExtractNiagaraVarTypeString(CUE4Parse.UE4.Assets.Objects.FStructFallback varFb)
+    {
+        if (varFb.TryGetValue(out CUE4Parse.UE4.Assets.Objects.FStructFallback typeDefFb, "TypeDefHandle") && typeDefFb is not null &&
+            typeDefFb.TryGetValue(out CUE4Parse.UE4.Objects.UObject.FPackageIndex? clsIdx, "ClassStructOrEnum") && clsIdx is not null &&
+            clsIdx.TryLoad(out var clsObj) && clsObj is not null)
+        {
+            return clsObj.Name;
+        }
+        if (varFb.TryGetValue(out CUE4Parse.UE4.Assets.Objects.FStructFallback typeDefFb2, "TypeDef") && typeDefFb2 is not null &&
+            typeDefFb2.TryGetValue(out CUE4Parse.UE4.Objects.UObject.FPackageIndex? clsIdx2, "ClassStructOrEnum") && clsIdx2 is not null &&
+            clsIdx2.TryLoad(out var clsObj2) && clsObj2 is not null)
+        {
+            return clsObj2.Name;
+        }
+        return "Float";
+    }
+
+    private static List<object> ExtractNpcParameters(UObject npcObj)
+    {
+        var list = new List<object>();
+        if (npcObj.TryGetValue(out CUE4Parse.UE4.Objects.UObject.FPackageIndex? defIdx, "DefaultInstance") &&
+            defIdx is not null && defIdx.TryLoad(out var defObj) && defObj is not null &&
+            defObj.TryGetValue(out CUE4Parse.UE4.Assets.Objects.FStructFallback storeFb, "ParameterStorage") && storeFb is not null)
+        {
+            list = ExtractNiagaraStoreParams(storeFb);
+        }
+
+        // Also capture any Parameters declared on the collection that weren't in DefaultInstance.ParameterStorage
+        var existingNames = new HashSet<string>(
+            list.Select(x => x.GetType().GetProperty("Name")?.GetValue(x)?.ToString() ?? ""),
+            StringComparer.OrdinalIgnoreCase);
+
+        if (npcObj.TryGetValue(out CUE4Parse.UE4.Assets.Objects.FStructFallback[] paramArr, "Parameters") && paramArr is not null)
+        {
+            foreach (var pf in paramArr)
+            {
+                var pName = NiagaraParameterStoreData.SafeFName(pf, "Name");
+                if (string.IsNullOrEmpty(pName) || existingNames.Contains(pName)) continue;
+                var pType = ExtractNiagaraVarTypeString(pf);
+                list.Add(new { Name = pName, Type = pType, Value = (object?)null, DataInterfaceClass = (string?)null });
+                existingNames.Add(pName);
+            }
+        }
+        return list;
+    }
+
+    private static ExportOutcome ExportNiagaraParameterCollection(UObject npcObj, IFileProvider? provider, Action<string>? log)
+    {
+        var safeName = SanitizeName(npcObj.Name);
+        var outDir = PrepareExportDir("NiagaraParameterCollection", safeName);
+        var nsName = "";
+        if (npcObj.TryGetValue(out FName nsFn, "Namespace") && !nsFn.IsNone) nsName = nsFn.Text;
+
+        string? sourceMpcPath = null;
+        if (npcObj.TryGetValue(out CUE4Parse.UE4.Objects.UObject.FPackageIndex? mpcIdx, "SourceMaterialCollection") &&
+            mpcIdx is not null && mpcIdx.TryLoad(out var mpcObj) && mpcObj is not null)
+        {
+            sourceMpcPath = GetPakPackagePath(mpcObj);
+        }
+
+        var parameters = ExtractNpcParameters(npcObj);
+        var jsonPath = Path.Combine(outDir, "npc.json");
+        var payload = new
+        {
+            Name = npcObj.Name,
+            ClassName = npcObj.ExportType,
+            PackagePath = GetPakPackagePath(npcObj),
+            Namespace = nsName,
+            SourceMaterialCollection = sourceMpcPath,
+            Parameters = parameters
+        };
+        File.WriteAllText(jsonPath, JsonSerializer.Serialize(payload, _jsonOpts));
+        var manifestPath = WriteManifestAndQueue("NiagaraParameterCollection", npcObj.Name, GetPakPackagePath(npcObj), outDir,
+            new Dictionary<string, string> { ["NpcJson"] = jsonPath });
+        log?.Invoke($"[Export to Unreal] Exported NiagaraParameterCollection '{npcObj.Name}' (ns='{nsName}', {parameters.Count} params) -> {outDir}");
+        return new ExportOutcome(true, "NiagaraParameterCollection", npcObj.Name, outDir, manifestPath, $"Exported NiagaraParameterCollection '{npcObj.Name}'");
+    }
+
+    private static ExportOutcome ExportNiagaraParameterCollectionInstance(UObject npciObj, IFileProvider? provider, Action<string>? log)
+    {
+        var safeName = SanitizeName(npciObj.Name);
+        var outDir = PrepareExportDir("NiagaraParameterCollectionInstance", safeName);
+        string? parentNpcJson = null;
+        string? parentNpcPkgPath = null;
+        if (npciObj.TryGetValue(out CUE4Parse.UE4.Objects.UObject.FPackageIndex? colIdx, "Collection") &&
+            colIdx is not null && colIdx.TryLoad(out var colObj) && colObj is not null)
+        {
+            parentNpcPkgPath = GetPakPackagePath(colObj);
+            var parentRes = ExportNiagaraParameterCollection(colObj, provider, log);
+            if (parentRes.Success)
+                parentNpcJson = Path.Combine(parentRes.OutputDirectory, "npc.json");
+        }
+
+        var parameters = new List<object>();
+        if (npciObj.TryGetValue(out CUE4Parse.UE4.Assets.Objects.FStructFallback storeFb, "ParameterStorage") && storeFb is not null)
+            parameters = ExtractNiagaraStoreParams(storeFb);
+
+        var overridden = new List<string>();
+        if (npciObj.TryGetValue(out CUE4Parse.UE4.Assets.Objects.FStructFallback[] ovArr, "OverridenParameters") && ovArr is not null)
+        {
+            foreach (var ov in ovArr)
+            {
+                var n = NiagaraParameterStoreData.SafeFName(ov, "Name");
+                if (!string.IsNullOrEmpty(n)) overridden.Add(n);
+            }
+        }
+
+        var jsonPath = Path.Combine(outDir, "npci.json");
+        var payload = new
+        {
+            Name = npciObj.Name,
+            ClassName = npciObj.ExportType,
+            PackagePath = GetPakPackagePath(npciObj),
+            ParentNpcPackagePath = parentNpcPkgPath,
+            ParentNpcJson = parentNpcJson,
+            OverridenParameters = overridden,
+            Parameters = parameters
+        };
+        File.WriteAllText(jsonPath, JsonSerializer.Serialize(payload, _jsonOpts));
+        var manifestPath = WriteManifestAndQueue("NiagaraParameterCollectionInstance", npciObj.Name, GetPakPackagePath(npciObj), outDir,
+            new Dictionary<string, string> { ["NpcInstanceJson"] = jsonPath });
+        log?.Invoke($"[Export to Unreal] Exported NiagaraParameterCollectionInstance '{npciObj.Name}' ({parameters.Count} params, {overridden.Count} overrides) -> {outDir}");
+        return new ExportOutcome(true, "NiagaraParameterCollectionInstance", npciObj.Name, outDir, manifestPath, $"Exported NiagaraParameterCollectionInstance '{npciObj.Name}'");
     }
 
     private static ExportOutcome ExportNiagara(UObject niagaraObj, Action<string>? log)
@@ -1942,9 +2447,7 @@ public static partial class UnrealBridgeExporter
             var key = mat.CookedMaterial?.GetPathName() ?? mat.Name;
             if (exportedMats.TryGetValue(key, out var existing))
                 return existing;
-            var mDir = Path.Combine(matsDir, GetUniqueMaterialExportName(mat));
-            Directory.CreateDirectory(mDir);
-            var (mJson, _) = WriteMaterialFiles(mat, mDir);
+            var (mJson, _) = GetOrExportMaterialFiles(mat, matsDir);
             exportedMats[key] = mJson;
             return mJson;
         }
@@ -2406,11 +2909,69 @@ public static partial class UnrealBridgeExporter
             le.RadiusScale
         }).ToList();
 
+        // Extract exposed User.* parameters so users can tweak them inside UE5 Niagara System / Component Details.
+        var userParams = new List<object>();
+        if (sysObj.TryGetValue(out CUE4Parse.UE4.Assets.Objects.FStructFallback exposedFb, "ExposedParameters") && exposedFb is not null)
+        {
+            var exposedStore = NiagaraParameterStoreData.FromStruct(exposedFb);
+            var diList = exposedStore.DataInterfaces;
+            var diIdx = 0;
+            foreach (var (_, entry) in exposedStore.Entries.OrderBy(kv => kv.Value.Offset))
+            {
+                var pType = entry.TypeName ?? string.Empty;
+                var off = entry.Offset;
+                object? val = null;
+                string? diClass = null;
+                var buf = exposedStore.ParameterData;
+                if (pType.Contains("DataInterface", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (diIdx < diList.Count && diList[diIdx] is { } diObj)
+                        diClass = diObj.ExportType;
+                    diIdx++;
+                }
+                else if (off >= 0 && buf.Length > 0)
+                {
+                    if (pType.Contains("Float", StringComparison.OrdinalIgnoreCase) && off + 4 <= buf.Length)
+                        val = BitConverter.ToSingle(buf, off);
+                    else if (pType.Contains("Bool", StringComparison.OrdinalIgnoreCase) && off + 4 <= buf.Length)
+                        val = BitConverter.ToInt32(buf, off) != 0;
+                    else if (pType.Contains("Int", StringComparison.OrdinalIgnoreCase) && off + 4 <= buf.Length)
+                        val = BitConverter.ToInt32(buf, off);
+                    else if (pType.Contains("Vector2", StringComparison.OrdinalIgnoreCase) && off + 8 <= buf.Length)
+                        val = new[] { BitConverter.ToSingle(buf, off), BitConverter.ToSingle(buf, off + 4) };
+                    else if ((pType.Contains("LinearColor", StringComparison.OrdinalIgnoreCase) ||
+                              pType.Contains("Vector4", StringComparison.OrdinalIgnoreCase) ||
+                              pType.Contains("Quat", StringComparison.OrdinalIgnoreCase)) && off + 16 <= buf.Length)
+                        val = new[]
+                        {
+                            BitConverter.ToSingle(buf, off), BitConverter.ToSingle(buf, off + 4),
+                            BitConverter.ToSingle(buf, off + 8), BitConverter.ToSingle(buf, off + 12)
+                        };
+                    else if ((pType.Contains("Vector3", StringComparison.OrdinalIgnoreCase) ||
+                              pType.EndsWith("Vector", StringComparison.OrdinalIgnoreCase) ||
+                              pType.EndsWith("Position", StringComparison.OrdinalIgnoreCase)) && off + 12 <= buf.Length)
+                        val = new[]
+                        {
+                            BitConverter.ToSingle(buf, off), BitConverter.ToSingle(buf, off + 4),
+                            BitConverter.ToSingle(buf, off + 8)
+                        };
+                }
+                userParams.Add(new
+                {
+                    entry.Name,
+                    Type = pType,
+                    Value = val,
+                    DataInterfaceClass = diClass
+                });
+            }
+        }
+
         var payload = new
         {
             Name = sysObj.Name,
             ClassName = sysObj.ExportType,
             PackagePath = GetPakPackagePath(sysObj),
+            UserParameters = userParams,
             SpriteEmitters = spriteList,
             MeshEmitters = meshList,
             LightEmitters = lightList,
@@ -2419,6 +2980,7 @@ public static partial class UnrealBridgeExporter
             ImportCompleteness = new
             {
                 UnsupportedRendererCount = asset.UnsupportedRenderers.Count,
+                UserParameterCount = userParams.Count,
                 HasGpuEmitters = asset.SpriteEmitters.Any(x => x.IsGpuCompute) || asset.MeshEmitters.Any(x => x.IsGpuCompute),
                 IsReducedDescriptorExport = true
             }
@@ -2850,14 +3412,15 @@ public static partial class UnrealBridgeExporter
                             if (int.TryParse(dm.Groups[1].Value, out var treg) && !boundRegs.Contains(treg))
                                 psLooseTextureRegs.Add($"t{treg}");
                         }
-                        foreach (var texEntry in psInfo.Textures)
+                        foreach (var texEntry in psInfo.Textures.Concat(psInfo.ShaderResourceViews))
                         {
+                            var regKey = $"t{texEntry.Register}";
+                            if (psTextureSlots.ContainsKey(regKey)) continue;
                             if (texEntry.UniformBuffer >= 0 && texEntry.UniformBuffer < psInfo.UniformBufferNames.Count &&
                                 psInfo.UniformBufferNames[texEntry.UniformBuffer].Equals("Material", StringComparison.OrdinalIgnoreCase) &&
                                 texEntry.Resource >= 0 && texEntry.Resource < matResources.Length &&
                                 matResources[texEntry.Resource] is { } texObj)
                             {
-                                var regKey = $"t{texEntry.Register}";
                                 var samplerSrc = resourceSamplerSources[texEntry.Resource];
                                 var texKey = RegisterTexture(texObj, samplerSrc);
                                 psTextureSlots[regKey] = texKey;
@@ -3036,13 +3599,15 @@ public static partial class UnrealBridgeExporter
                 var mpcInfos = new List<CUE4Parse.UE4.Assets.Objects.FStructFallback>();
                 for (var node = matAsset; node != null; node = node.Parent)
                 {
-                    var c = node.CookedMaterial?.GetOrDefault<CUE4Parse.UE4.Assets.Objects.FStructFallback?>("CachedExpressionData");
+                    var c = (node.CookedMaterial as UMaterialInterface)?.CachedExpressionData
+                            ?? node.CookedMaterial?.GetOrDefault<CUE4Parse.UE4.Assets.Objects.FStructFallback?>("CachedExpressionData");
                     if (c?.GetOrDefault<CUE4Parse.UE4.Assets.Objects.FStructFallback[]>("ParameterCollectionInfos") is { Length: > 0 } found)
                         mpcInfos.AddRange(found);
                 }
                 if (mpcInfos.Count == 0 && matAsset.RootMaterial() is { } rootMpcMat)
                 {
-                    var c = rootMpcMat.GetOrDefault<CUE4Parse.UE4.Assets.Objects.FStructFallback?>("CachedExpressionData");
+                    var c = rootMpcMat.CachedExpressionData
+                            ?? rootMpcMat.GetOrDefault<CUE4Parse.UE4.Assets.Objects.FStructFallback?>("CachedExpressionData");
                     if (c?.GetOrDefault<CUE4Parse.UE4.Assets.Objects.FStructFallback[]>("ParameterCollectionInfos") is { Length: > 0 } found)
                         mpcInfos.AddRange(found);
                 }
@@ -3061,41 +3626,84 @@ public static partial class UnrealBridgeExporter
                         orderedMpcInfos.Add(info);
                 }
                 var exportedMpcNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                void WriteExportedMpc(UObject mpcObj)
+                {
+                    if (!exportedMpcNames.Add(mpcObj.Name)) return;
+                    var mpcScalars = new List<object>();
+                    foreach (var s in mpcObj.GetOrDefault<CUE4Parse.UE4.Assets.Objects.FStructFallback[]>("ScalarParameters") ?? [])
+                    {
+                        var pName = s.GetOrDefault<CUE4Parse.UE4.Objects.UObject.FName>("ParameterName").Text;
+                        var pVal = s.GetOrDefault<float>("DefaultValue");
+                        var pId = s.GetOrDefault<CUE4Parse.UE4.Objects.Core.Misc.FGuid>("Id").ToString();
+                        mpcScalars.Add(new { Name = pName, Value = pVal, Id = pId });
+                    }
+                    var mpcVectors = new List<object>();
+                    foreach (var v in mpcObj.GetOrDefault<CUE4Parse.UE4.Assets.Objects.FStructFallback[]>("VectorParameters") ?? [])
+                    {
+                        var pName = v.GetOrDefault<CUE4Parse.UE4.Objects.UObject.FName>("ParameterName").Text;
+                        var pCol = v.GetOrDefault<CUE4Parse.UE4.Objects.Core.Math.FLinearColor>("DefaultValue");
+                        var pId = v.GetOrDefault<CUE4Parse.UE4.Objects.Core.Misc.FGuid>("Id").ToString();
+                        mpcVectors.Add(new { Name = pName, Value = new[] { pCol.R, pCol.G, pCol.B, pCol.A }, Id = pId });
+                    }
+                    var stateId = mpcObj.GetOrDefault<CUE4Parse.UE4.Objects.Core.Misc.FGuid>("StateId").ToString();
+                    var mpcJsonPath = Path.Combine(outDir, SanitizeName(mpcObj.Name) + ".mpc.json");
+                    var mpcPayload = new
+                    {
+                        Name = mpcObj.Name,
+                        PackagePath = GetPakPackagePath(mpcObj),
+                        StateId = stateId,
+                        ScalarParameters = mpcScalars,
+                        VectorParameters = mpcVectors
+                    };
+                    File.WriteAllText(mpcJsonPath, JsonSerializer.Serialize(mpcPayload, _jsonOpts));
+                    parameterCollections.Add(new { Name = mpcObj.Name, MpcJson = mpcJsonPath });
+                }
                 foreach (var info in orderedMpcInfos)
                 {
-                    if (info.GetOrDefault<CUE4Parse.UE4.Objects.UObject.FPackageIndex?>("ParameterCollection") is { IsNull: false } idx &&
-                        idx.TryLoad<UObject>(out var mpcObj) &&
-                        exportedMpcNames.Add(mpcObj.Name))
+                    UObject? mpcObj = null;
+                    if (info.GetOrDefault<CUE4Parse.UE4.Objects.UObject.FPackageIndex?>("ParameterCollection") is { IsNull: false } idx)
+                        idx.TryLoad<UObject>(out mpcObj);
+                    if (mpcObj is null && matAsset.CookedMaterial?.Owner?.Provider is { } mpcProv)
                     {
-                        var mpcScalars = new List<object>();
-                        foreach (var s in mpcObj.GetOrDefault<CUE4Parse.UE4.Assets.Objects.FStructFallback[]>("ScalarParameters") ?? [])
+                        if (info.TryGetValue(out CUE4Parse.UE4.Objects.UObject.FSoftObjectPath softMpc, "ParameterCollection") &&
+                            !string.IsNullOrWhiteSpace(softMpc.AssetPathName.Text))
                         {
-                            var pName = s.GetOrDefault<CUE4Parse.UE4.Objects.UObject.FName>("ParameterName").Text;
-                            var pVal = s.GetOrDefault<float>("DefaultValue");
-                            var pId = s.GetOrDefault<CUE4Parse.UE4.Objects.Core.Misc.FGuid>("Id").ToString();
-                            mpcScalars.Add(new { Name = pName, Value = pVal, Id = pId });
+                            softMpc.TryLoad<UObject>(mpcProv, out mpcObj);
                         }
-                        var mpcVectors = new List<object>();
-                        foreach (var v in mpcObj.GetOrDefault<CUE4Parse.UE4.Assets.Objects.FStructFallback[]>("VectorParameters") ?? [])
-                        {
-                            var pName = v.GetOrDefault<CUE4Parse.UE4.Objects.UObject.FName>("ParameterName").Text;
-                            var pCol = v.GetOrDefault<CUE4Parse.UE4.Objects.Core.Math.FLinearColor>("DefaultValue");
-                            var pId = v.GetOrDefault<CUE4Parse.UE4.Objects.Core.Misc.FGuid>("Id").ToString();
-                            mpcVectors.Add(new { Name = pName, Value = new[] { pCol.R, pCol.G, pCol.B, pCol.A }, Id = pId });
-                        }
-                        var stateId = mpcObj.GetOrDefault<CUE4Parse.UE4.Objects.Core.Misc.FGuid>("StateId").ToString();
-                        var mpcJsonPath = Path.Combine(outDir, SanitizeName(mpcObj.Name) + ".mpc.json");
-                        var mpcPayload = new
-                        {
-                            Name = mpcObj.Name,
-                            PackagePath = GetPakPackagePath(mpcObj),
-                            StateId = stateId,
-                            ScalarParameters = mpcScalars,
-                            VectorParameters = mpcVectors
-                        };
-                        File.WriteAllText(mpcJsonPath, JsonSerializer.Serialize(mpcPayload, _jsonOpts));
-                        parameterCollections.Add(new { Name = mpcObj.Name, MpcJson = mpcJsonPath });
                     }
+                    if (mpcObj is not null)
+                        WriteExportedMpc(mpcObj);
+                }
+                // Fallback for UE 4.18–4.24 (no CachedExpressionData.ParameterCollectionInfos) and UE 5.x assets where
+                // CachedExpressionData moved or omitted ParameterCollectionInfos: discover MPCs via package ImportMap.
+                if (parameterCollections.Count == 0 || (mpcGuids.Length > 0 && parameterCollections.Count < mpcGuids.Length))
+                {
+                    var importedMpcs = new List<UObject>();
+                    var seenPkgNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    for (var node = matAsset; node != null; node = node.Parent)
+                    {
+                        if (node.CookedMaterial?.Owner is CUE4Parse.UE4.Assets.Package pkg && seenPkgNames.Add(pkg.Name))
+                        {
+                            for (var ii = 0; ii < pkg.ImportMap.Length; ii++)
+                            {
+                                var imp = pkg.ImportMap[ii];
+                                if (!imp.ClassName.Text.Equals("MaterialParameterCollection", StringComparison.OrdinalIgnoreCase)) continue;
+                                var pIdx = new CUE4Parse.UE4.Objects.UObject.FPackageIndex(pkg, -ii - 1);
+                                if (pIdx.TryLoad<UObject>(out var mpcObj) && !exportedMpcNames.Contains(mpcObj.Name))
+                                    importedMpcs.Add(mpcObj);
+                            }
+                        }
+                    }
+                    if (mpcGuids.Length > 0)
+                    {
+                        foreach (var g in mpcGuids)
+                        {
+                            var match = importedMpcs.FirstOrDefault(m => m.GetOrDefault<CUE4Parse.UE4.Objects.Core.Misc.FGuid>("StateId").Equals(g));
+                            if (match is not null) WriteExportedMpc(match);
+                        }
+                    }
+                    foreach (var m in importedMpcs)
+                        WriteExportedMpc(m);
                 }
 
                 if (primarySet.UniformSet is { } uniforms)
@@ -3182,6 +3790,8 @@ public static partial class UnrealBridgeExporter
         // from the active static-switch shader bytecode while preserving MI scalar/vector/texture overrides.
         string? parentMaterialJson = null;
         string? variantParentName = null;
+        string? staticSwitchIndexJson = null;
+        bool useStaticVariantParent = false;
         var effectivePermKey = variantPermKey ?? propsSource.GetEffectiveStaticPermutationKey();
         var instanceScalarOverrides = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
         var instanceVectorOverrides = new Dictionary<string, float[]>(StringComparer.OrdinalIgnoreCase);
@@ -3197,52 +3807,104 @@ public static partial class UnrealBridgeExporter
 
         if (isActualMi && matAsset.CookedMaterial is UMaterialInstance)
         {
-            var parentPermKey = matAsset.Parent?.GetEffectiveStaticPermutationKey() ?? string.Empty;
+            // Static-switch handling:
+            // Preserve each cooked permutation shader under Exports\_SharedMaterials\<Root>__sw<hash6>__<key>\ (zero _{n}),
+            // and register root + variants in <Root>__sw_index.json so UE5 merges <= 16 distinct cooked permutations into
+            // ONE parent UMaterial with real editable UMaterialExpressionStaticSwitchParameter nodes.
+            // When > 16 distinct cooked variants exist, fall back cleanly to __sw<hash6> variant parents.
+            var rootMatAsset = matAsset.RootMaterial() is { } rm ? new MaterialAsset(rm) : matAsset.Parent;
             var needsVariantParent = !string.IsNullOrEmpty(effectivePermKey) &&
-                                     !string.Equals(effectivePermKey, parentPermKey, StringComparison.Ordinal);
-
-            if (needsVariantParent)
+                                     !string.IsNullOrEmpty(pixelShaderAsm) &&
+                                     rootMatAsset is not null;
+            if (needsVariantParent && rootMatAsset is not null)
             {
-                var permOwner = matAsset.GetStaticPermutationOwner();
-                var variantDirName = GetCleanStaticVariantName(rootAsset, effectivePermKey);
-                variantParentName = variantDirName;
-                var parentRootDir = Directory.GetParent(outDir)?.FullName ?? outDir;
-                var variantDir = Path.Combine(parentRootDir, variantDirName);
-                var expectedVariantJson = Path.Combine(variantDir, "material.json");
-                var variantVisitKey = $"__PERM__:{rootVisitId}:{effectivePermKey}";
-                if (visitedMaterials.Contains(variantVisitKey))
+                var sanRootName = SanitizeName(rootMatAsset.Name);
+                var varName = $"{sanRootName}__sw{ShortHash6(effectivePermKey)}";
+                variantParentName = varName;
+                var rootPkg = GetPakPackagePath(rootMatAsset.CookedMaterial, rootMatAsset.Name);
+                var verTag = GetGlobalMaterialVersionTag(matAsset);
+                var varCacheKey = $"{verTag}|{rootPkg}|{varName}";
+                string? variantJsonPath = null;
+                lock (GlobalMatCacheLock)
                 {
-                    parentMaterialJson = File.Exists(expectedVariantJson) ? expectedVariantJson : null;
+                    if (_globalExportedMaterialCache.TryGetValue(varCacheKey, out var cachedVar) && File.Exists(cachedVar.JsonPath))
+                        variantJsonPath = cachedVar.JsonPath;
+                }
+                if (variantJsonPath is null)
+                {
+                    var varDir = Path.Combine(ExportsDir, "_SharedMaterials", $"{varName}__{ShortHash6(varCacheKey)}");
+                    Directory.CreateDirectory(varDir);
+                    var (vpJson, vpT3d) = WriteMaterialFiles(
+                        matAsset,
+                        varDir,
+                        visitedMaterials,
+                        forceAsVariantRoot: true,
+                        variantExportNameOverride: varName,
+                        variantPermKey: effectivePermKey);
+                    lock (GlobalMatCacheLock)
+                    {
+                        _globalExportedMaterialCache[varCacheKey] = (vpJson, vpT3d);
+                    }
+                    variantJsonPath = vpJson;
+                }
+
+                // Ensure the root UMaterial json also exists so the merged decision tree can include the default branch.
+                string? rootJsonPath = null;
+                if (TryGetSharedMaterialJson(rootMatAsset, out var existingRootJson, out _))
+                {
+                    rootJsonPath = existingRootJson;
                 }
                 else
                 {
-                    Directory.CreateDirectory(variantDir);
-                    var (vJson, _) = WriteMaterialFiles(
-                        permOwner,
-                        variantDir,
-                        visitedMaterials,
-                        forceAsVariantRoot: true,
-                        variantSourceMat: matAsset,
-                        variantExportNameOverride: variantDirName,
-                        variantPermKey: effectivePermKey);
-                    parentMaterialJson = vJson;
+                    var rootCacheKey = $"{verTag}|{rootPkg}|{sanRootName}__root";
+                    var rootDir = Path.Combine(ExportsDir, "_SharedMaterials", $"{sanRootName}__root__{ShortHash6(rootCacheKey)}");
+                    Directory.CreateDirectory(rootDir);
+                    var (rj, rt) = WriteMaterialFiles(rootMatAsset, rootDir, visitedMaterials, forceAsVariantRoot: true, variantExportNameOverride: sanRootName, variantPermKey: "");
+                    lock (GlobalMatCacheLock)
+                    {
+                        _globalExportedMaterialCache[rootCacheKey] = (rj, rt);
+                    }
+                    rootJsonPath = rj;
+                }
+
+                var rootSwitches = rootMatAsset.GetEffectiveStaticSwitches();
+                var (idxPath, varCount) = RegisterStaticSwitchIndex(
+                    sanRootName, verTag, rootPkg, rootJsonPath, rootSwitches,
+                    varName, effectivePermKey, variantJsonPath, staticSwitchParameters);
+                if (varCount >= 2 && varCount <= 16 && !string.IsNullOrEmpty(rootJsonPath))
+                {
+                    staticSwitchIndexJson = idxPath;
+                    parentMaterialJson = rootJsonPath;
+                    variantParentName = null;
+                    useStaticVariantParent = false;
+                }
+                else
+                {
+                    parentMaterialJson = variantJsonPath;
+                    useStaticVariantParent = true;
                 }
             }
             else if (matAsset.Parent is { } parentMat)
             {
-                var parentRootDir = Directory.GetParent(outDir)?.FullName ?? outDir;
-                var parentDir = Path.Combine(parentRootDir, GetUniqueMaterialExportName(parentMat));
-                var expectedParentJson = Path.Combine(parentDir, "material.json");
                 var parentKey = parentMat.CookedMaterial?.GetPathName() ?? parentMat.Name;
-                if (visitedMaterials.Contains(parentKey))
+                if (TryGetSharedMaterialJson(parentMat, out var reusedParentJson, out _))
                 {
-                    parentMaterialJson = File.Exists(expectedParentJson) ? expectedParentJson : null;
+                    parentMaterialJson = reusedParentJson;
                 }
                 else
                 {
-                    Directory.CreateDirectory(parentDir);
-                    var (pJson, _) = WriteMaterialFiles(parentMat, parentDir, visitedMaterials);
-                    parentMaterialJson = pJson;
+                    var parentRootDir = Directory.GetParent(outDir)?.FullName ?? outDir;
+                    var parentDir = Path.Combine(parentRootDir, GetUniqueMaterialExportName(parentMat));
+                    var expectedParentJson = Path.Combine(parentDir, "material.json");
+                    if (visitedMaterials.Contains(parentKey))
+                    {
+                        parentMaterialJson = File.Exists(expectedParentJson) ? expectedParentJson : null;
+                    }
+                    else
+                    {
+                        var (pJson, _) = GetOrExportMaterialFiles(parentMat, parentRootDir, visitedMaterials);
+                        parentMaterialJson = pJson;
+                    }
                 }
             }
 
@@ -3353,10 +4015,12 @@ public static partial class UnrealBridgeExporter
             IsMaterialInstanceDynamic = !forceAsVariantRoot && matAsset.CookedMaterial is UMaterialInstanceDynamic,
             ParentName = forceAsVariantRoot ? variantParentName : (variantParentName ?? matAsset.Parent?.Name),
             VariantParentName = variantParentName,
-            UsesStaticVariantParent = !forceAsVariantRoot && !string.IsNullOrEmpty(variantParentName),
+            UsesStaticVariantParent = !forceAsVariantRoot && useStaticVariantParent,
+            StaticSwitchIndexJson = staticSwitchIndexJson,
             StaticPermutationKey = effectivePermKey,
             ParentPath = forceAsVariantRoot ? null : (matAsset.Parent?.CookedMaterial is not null ? GetPakPackagePath(matAsset.Parent.CookedMaterial) : null),
             ParentMaterialJson = forceAsVariantRoot ? null : parentMaterialJson,
+            BasePropertyOverrides = forceAsVariantRoot ? null : matAsset.GetBasePropertyOverridesForExport(),
             InstanceScalarOverrides = instanceScalarOverrides,
             InstanceVectorOverrides = instanceVectorOverrides,
             InstanceTextureOverrides = instanceTextureOverrides,
@@ -3497,18 +4161,62 @@ public static partial class UnrealBridgeExporter
 
         // Canonical View CB slot table in UExplorerShaderTranslator.cpp is UE 4.27 (Fortnite 16.50 / 17.50 / 18.40).
         if (fnMajor is 16 or 17 or 18) return null;
-        if (fnMajor is 10 or 11 || (fnMajor < 0 && game == CUE4Parse.UE4.Versions.EGame.GAME_UE4_23))
+        if (fnMajor is >= 1 and <= 4 || (fnMajor < 0 && game <= CUE4Parse.UE4.Versions.EGame.GAME_UE4_19))
         {
             return new Dictionary<string, int>
             {
                 ["40"] = 44, ["41"] = 45, ["42"] = 46, ["43"] = 47,
-                ["62"] = 70,
-                ["121"] = 126, ["122"] = 129,
-                ["126"] = 136, ["127"] = 137, ["128"] = 138,
-                ["130"] = 140, ["135"] = 145
+                ["60"] = 67, ["62"] = 70,
+                ["121"] = 129, ["122"] = 130,
+                ["132"] = 142, ["133"] = 143
             };
         }
-        if (fnMajor == 13 || (fnMajor < 0 && game == CUE4Parse.UE4.Versions.EGame.GAME_UE4_25))
+        if (fnMajor is 5 or 6 or 7 || (fnMajor < 0 && game is CUE4Parse.UE4.Versions.EGame.GAME_UE4_20 or CUE4Parse.UE4.Versions.EGame.GAME_UE4_21))
+        {
+            return new Dictionary<string, int>
+            {
+                ["40"] = 44, ["41"] = 45, ["42"] = 46, ["43"] = 47,
+                ["59"] = 67, ["60"] = 67, ["62"] = 70,
+                ["121"] = 129, ["122"] = 130,
+                ["126"] = 136, ["127"] = 137, ["128"] = 138, ["129"] = 139,
+                ["130"] = 140, ["131"] = 141, ["132"] = 142, ["133"] = 143, ["134"] = 145
+            };
+        }
+        if (fnMajor == 8)
+        {
+            return new Dictionary<string, int>
+            {
+                ["40"] = 44, ["41"] = 45, ["42"] = 46, ["43"] = 47,
+                ["59"] = 67, ["60"] = 67, ["62"] = 70,
+                ["121"] = 129, ["122"] = 130,
+                ["126"] = 136, ["127"] = 137, ["128"] = 138,
+                ["129"] = 139, ["130"] = 140, ["131"] = 141,
+                ["132"] = 142, ["133"] = 143, ["134"] = 144, ["135"] = 145
+            };
+        }
+        if (fnMajor is 9 or 10 || (fnMajor < 0 && game == CUE4Parse.UE4.Versions.EGame.GAME_UE4_23))
+        {
+            return new Dictionary<string, int>
+            {
+                ["63"] = 67, ["64"] = 67, ["66"] = 70,
+                ["125"] = 129, ["126"] = 130,
+                ["130"] = 136, ["131"] = 137, ["132"] = 138, ["133"] = 139,
+                ["134"] = 140, ["135"] = 141, ["136"] = 142, ["137"] = 143,
+                ["138"] = 144, ["139"] = 145
+            };
+        }
+        if (fnMajor == 11)
+        {
+            return new Dictionary<string, int>
+            {
+                ["63"] = 67, ["64"] = 67, ["66"] = 70,
+                ["125"] = 129, ["126"] = 130,
+                ["131"] = 136, ["132"] = 137, ["133"] = 138, ["134"] = 139,
+                ["135"] = 140, ["136"] = 141, ["137"] = 142, ["138"] = 143,
+                ["139"] = 144, ["140"] = 145
+            };
+        }
+        if (fnMajor is 12 or 13 || (fnMajor < 0 && game is CUE4Parse.UE4.Versions.EGame.GAME_UE4_24 or CUE4Parse.UE4.Versions.EGame.GAME_UE4_25))
         {
             return new Dictionary<string, int>
             {
@@ -3534,7 +4242,7 @@ public static partial class UnrealBridgeExporter
                 ["121"] = 126, ["124"] = 129, ["125"] = 130,
                 ["130"] = 135, ["131"] = 136, ["132"] = 137, ["133"] = 138,
                 ["134"] = 139, ["135"] = 140, ["137"] = 142, ["138"] = 143, ["140"] = 145,
-                ["149"] = 154, ["155"] = 161, ["177"] = 183
+                ["149"] = 154, ["151"] = 183, ["155"] = 161, ["177"] = 183
             };
         }
         if (fnMajor == 22 || (fnMajor < 0 && game == CUE4Parse.UE4.Versions.EGame.GAME_UE5_1))
@@ -3547,7 +4255,7 @@ public static partial class UnrealBridgeExporter
                 ["125"] = 126, ["128"] = 129, ["129"] = 130,
                 ["136"] = 135, ["137"] = 136, ["138"] = 137, ["139"] = 138,
                 ["140"] = 139, ["141"] = 140, ["143"] = 142, ["144"] = 143, ["146"] = 145,
-                ["183"] = 183
+                ["183"] = 183, ["246"] = 183
             };
         }
         if (fnMajor is >= 40 and <= 41 || (fnMajor < 0 && game >= CUE4Parse.UE4.Versions.EGame.GAME_UE5_7))
@@ -3783,62 +4491,174 @@ public static partial class UnrealBridgeExporter
         return obj.GetPathName();
     }
 
-    private static readonly object PermNameLock = new();
-    private static Dictionary<string, Dictionary<string, int>>? _permNameRegistry;
-    private static string PermNameRegistryPath =>
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "UExplorer", "StaticPermIndex.json");
+    private static readonly object GlobalMatCacheLock = new();
 
-    private static int GetOrAssignCleanVariantIndex(string groupKey, string itemKey)
+    private sealed class StaticSwitchVariantEntry
     {
-        lock (PermNameLock)
+        public string PermKey { get; set; } = "";
+        public string Name { get; set; } = "";
+        public string MaterialJsonPath { get; set; } = "";
+        public Dictionary<string, bool> StaticSwitchParameters { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    }
+
+    private sealed class StaticSwitchIndexFile
+    {
+        public string RootName { get; set; } = "";
+        public string VersionTag { get; set; } = "";
+        public string RootPackagePath { get; set; } = "";
+        public List<StaticSwitchVariantEntry> Variants { get; set; } = [];
+    }
+
+    private static (string IndexPath, int Count) RegisterStaticSwitchIndex(
+        string sanRootName,
+        string verTag,
+        string rootPkg,
+        string? rootJsonPath,
+        Dictionary<string, bool> rootSwitches,
+        string varName,
+        string varPermKey,
+        string varJsonPath,
+        Dictionary<string, bool> varSwitches)
+    {
+        var idxKey = $"{verTag}|{rootPkg}|{sanRootName}";
+        var idxDir = Path.Combine(ExportsDir, "_SharedMaterials");
+        Directory.CreateDirectory(idxDir);
+        var idxPath = Path.Combine(idxDir, $"{sanRootName}__{ShortHash6(idxKey)}__sw_index.json");
+
+        lock (GlobalMatCacheLock)
         {
-            if (_permNameRegistry is null)
+            StaticSwitchIndexFile index;
+            if (File.Exists(idxPath))
             {
                 try
                 {
-                    if (File.Exists(PermNameRegistryPath))
-                    {
-                        _permNameRegistry = JsonSerializer.Deserialize<Dictionary<string, Dictionary<string, int>>>(
-                            File.ReadAllText(PermNameRegistryPath)) ?? new(StringComparer.OrdinalIgnoreCase);
-                    }
-                    else
-                    {
-                        _permNameRegistry = new(StringComparer.OrdinalIgnoreCase);
-                    }
+                    index = JsonSerializer.Deserialize<StaticSwitchIndexFile>(File.ReadAllText(idxPath)) ?? new StaticSwitchIndexFile();
                 }
                 catch
                 {
-                    _permNameRegistry = new(StringComparer.OrdinalIgnoreCase);
+                    index = new StaticSwitchIndexFile();
+                }
+            }
+            else
+            {
+                index = new StaticSwitchIndexFile();
+            }
+
+            index.RootName = sanRootName;
+            index.VersionTag = verTag;
+            index.RootPackagePath = rootPkg;
+
+            void Upsert(string permKey, string name, string jsonPath, Dictionary<string, bool> switches)
+            {
+                if (string.IsNullOrEmpty(jsonPath) || !File.Exists(jsonPath)) return;
+                var existing = index.Variants.FirstOrDefault(v => string.Equals(v.PermKey, permKey, StringComparison.OrdinalIgnoreCase));
+                if (existing is null)
+                {
+                    index.Variants.Add(new StaticSwitchVariantEntry
+                    {
+                        PermKey = permKey,
+                        Name = name,
+                        MaterialJsonPath = jsonPath,
+                        StaticSwitchParameters = new Dictionary<string, bool>(switches, StringComparer.OrdinalIgnoreCase)
+                    });
+                }
+                else
+                {
+                    existing.MaterialJsonPath = jsonPath;
+                    existing.Name = name;
+                    if (switches.Count > 0)
+                        existing.StaticSwitchParameters = new Dictionary<string, bool>(switches, StringComparer.OrdinalIgnoreCase);
                 }
             }
 
-            if (!_permNameRegistry.TryGetValue(groupKey, out var map))
-            {
-                map = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-                _permNameRegistry[groupKey] = map;
-            }
-            if (!map.TryGetValue(itemKey, out var idx))
-            {
-                idx = map.Count == 0 ? 1 : map.Values.Max() + 1;
-                map[itemKey] = idx;
-                try
-                {
-                    var dir = Path.GetDirectoryName(PermNameRegistryPath);
-                    if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-                    File.WriteAllText(PermNameRegistryPath, JsonSerializer.Serialize(_permNameRegistry, _jsonOpts));
-                }
-                catch { }
-            }
-            return idx;
+            if (!string.IsNullOrEmpty(rootJsonPath))
+                Upsert("", sanRootName, rootJsonPath, rootSwitches);
+            Upsert(varPermKey, varName, varJsonPath, varSwitches);
+
+            // Keep root variant first so DefaultValue matches the root cooked shader.
+            index.Variants = index.Variants
+                .OrderBy(v => string.IsNullOrEmpty(v.PermKey) ? 0 : 1)
+                .ThenBy(v => v.PermKey, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            File.WriteAllText(idxPath, JsonSerializer.Serialize(index, _jsonOpts));
+            return (idxPath, index.Variants.Count);
         }
+    }
+    private static readonly Dictionary<string, (string JsonPath, string T3dPath)> _globalExportedMaterialCache = new(StringComparer.OrdinalIgnoreCase);
+
+    private static string GetGlobalMaterialVersionTag(MaterialAsset matAsset)
+    {
+        var verTag = "default";
+        var prov = matAsset.CookedMaterial?.Owner?.Provider;
+        if (prov is not null)
+        {
+            verTag = prov.Versions.Game.ToString();
+            if (prov is CUE4Parse.FileProvider.Vfs.IVfsFileProvider vfs)
+            {
+                var samplePath = vfs.MountedVfs.FirstOrDefault()?.Path;
+                if (!string.IsNullOrEmpty(samplePath))
+                {
+                    var m = Regex.Match(samplePath, @"Release-(\d{1,3})\.(\d{1,3})", RegexOptions.IgnoreCase);
+                    if (m.Success) verTag += $"_{m.Groups[1].Value}.{m.Groups[2].Value}";
+                }
+            }
+        }
+        return verTag;
+    }
+
+    private static string BuildGlobalMaterialCacheKey(MaterialAsset matAsset, out string cleanName)
+    {
+        cleanName = GetUniqueMaterialExportName(matAsset);
+        var pkgPath = GetPakPackagePath(matAsset.CookedMaterial, matAsset.Name);
+        var verTag = GetGlobalMaterialVersionTag(matAsset);
+        return $"{verTag}|{pkgPath}|{cleanName}";
+    }
+
+    private static bool TryGetSharedMaterialJson(MaterialAsset matAsset, out string jsonPath, out string t3dPath)
+    {
+        jsonPath = "";
+        t3dPath = "";
+        var key = BuildGlobalMaterialCacheKey(matAsset, out _);
+        lock (GlobalMatCacheLock)
+        {
+            if (_globalExportedMaterialCache.TryGetValue(key, out var cached) && File.Exists(cached.JsonPath))
+            {
+                jsonPath = cached.JsonPath;
+                t3dPath = cached.T3dPath;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static (string JsonPath, string T3dPath) GetOrExportMaterialFiles(
+        MaterialAsset matAsset,
+        string fallbackParentDir,
+        HashSet<string>? visitedMaterials = null)
+    {
+        var key = BuildGlobalMaterialCacheKey(matAsset, out var cleanName);
+        lock (GlobalMatCacheLock)
+        {
+            if (_globalExportedMaterialCache.TryGetValue(key, out var cached) && File.Exists(cached.JsonPath))
+                return cached;
+        }
+
+        // Write shared materials once under Exports\_SharedMaterials so meshes, MIs, Niagaras, blueprints, and levels reuse them.
+        var sharedRoot = Path.Combine(ExportsDir, "_SharedMaterials");
+        var outDir = Path.Combine(sharedRoot, $"{cleanName}__{ShortHash6(key)}");
+        Directory.CreateDirectory(outDir);
+        var result = WriteMaterialFiles(matAsset, outDir, visitedMaterials);
+        lock (GlobalMatCacheLock)
+        {
+            _globalExportedMaterialCache[key] = result;
+        }
+        return result;
     }
 
     private static string GetCleanStaticVariantName(MaterialAsset rootAsset, string permKey)
     {
-        var baseName = SanitizeName(rootAsset.Name);
-        var groupKey = GetPakPackagePath(rootAsset.CookedMaterial, rootAsset.Name);
-        var idx = GetOrAssignCleanVariantIndex(groupKey, permKey);
-        return $"{baseName}_{idx}";
+        return SanitizeName(rootAsset.Name);
     }
 
     private static string GetUniqueMaterialExportName(MaterialAsset matAsset)
@@ -3847,12 +4667,67 @@ public static partial class UnrealBridgeExporter
         if (matAsset.CookedMaterial is UMaterialInstanceDynamic ||
             matAsset.Name.StartsWith("MaterialInstanceDynamic", StringComparison.OrdinalIgnoreCase))
         {
-            var path = matAsset.CookedMaterial?.GetPathName() ?? matAsset.Name;
             var parentBase = matAsset.Parent is not null ? SanitizeName(matAsset.Parent.Name) : baseName;
-            var idx = GetOrAssignCleanVariantIndex($"MID:{parentBase}", path);
-            return $"{parentBase}_Dyn_{idx}";
+            return $"{parentBase}_Dyn";
         }
         return baseName;
+    }
+
+    private static ExportOutcome ExportBuildingTextureData(UObject tdObj, Action<string>? log)
+    {
+        var safeName = SanitizeName(tdObj.Name);
+        var outDir = PrepareExportDir("TextureData", safeName);
+        var texDir = Path.Combine(outDir, "Textures");
+        var matsDir = Path.Combine(outDir, "Materials");
+        Directory.CreateDirectory(texDir);
+        Directory.CreateDirectory(matsDir);
+
+        var btd = tdObj as CUE4Parse.GameTypes.FN.Assets.Exports.DataAssets.UBuildingTextureData;
+        var diffIdx = btd?.Diffuse ?? tdObj.GetOrDefault("Diffuse", new FPackageIndex());
+        var normIdx = btd?.Normal ?? tdObj.GetOrDefault("Normal", new FPackageIndex());
+        var specIdx = btd?.Specular ?? tdObj.GetOrDefault("Specular", new FPackageIndex());
+        var overIdx = btd?.OverrideMaterial ?? tdObj.GetOrDefault("OverrideMaterial", new FPackageIndex());
+        var tint = btd?.TintColor ?? tdObj.GetOrDefault<CUE4Parse.UE4.Objects.Core.Math.FColor?>("TintColor");
+
+        string? ExportSlotTex(FPackageIndex idx)
+        {
+            if (idx is not { IsNull: false } || !idx.TryLoad<UTexture>(out var tex) || tex is null)
+                return null;
+            var metaDir = Path.Combine(texDir, SanitizeName(tex.Name) + "_meta");
+            Directory.CreateDirectory(metaDir);
+            return WriteTextureFiles(tex, metaDir)?.TextureJsonPath;
+        }
+
+        var diffJson = ExportSlotTex(diffIdx);
+        var normJson = ExportSlotTex(normIdx);
+        var specJson = ExportSlotTex(specIdx);
+        string? overMatJson = null;
+        if (overIdx is { IsNull: false } && overIdx.TryLoad<UUnrealMaterial>(out var overMat) && overMat is not null)
+        {
+            (overMatJson, _) = GetOrExportMaterialFiles(new MaterialAsset(overMat), matsDir);
+        }
+
+        var tdJsonPath = Path.Combine(outDir, "texturedata.json");
+        var payload = new
+        {
+            Name = tdObj.Name,
+            ExportType = tdObj.ExportType,
+            PackagePath = GetPakPackagePath(tdObj),
+            DiffuseJson = diffJson,
+            NormalJson = normJson,
+            SpecularJson = specJson,
+            OverrideMaterialJson = overMatJson,
+            TintColor = tint is { } c ? new[] { c.R / 255f, c.G / 255f, c.B / 255f, c.A / 255f } : null,
+            Type = tdObj.Properties.FirstOrDefault(p => p.Name.Text == "Type")?.Tag?.GenericValue?.ToString(),
+            ResourceType = tdObj.Properties.FirstOrDefault(p => p.Name.Text == "ResourceType")?.Tag?.GenericValue?.ToString(),
+            ResourceCost = tdObj.GetOrDefault("ResourceCost", 0)
+        };
+        File.WriteAllText(tdJsonPath, JsonSerializer.Serialize(payload, _jsonOpts));
+
+        var manifestPath = WriteManifestAndQueue("TextureData", tdObj.Name, GetPakPackagePath(tdObj), outDir,
+            new Dictionary<string, string> { ["TextureDataJson"] = tdJsonPath });
+        log?.Invoke($"[Export to Unreal] Exported BuildingTextureData '{tdObj.Name}' -> {outDir}");
+        return new ExportOutcome(true, "TextureData", tdObj.Name, outDir, manifestPath, $"Exported BuildingTextureData '{tdObj.Name}'");
     }
 
     private static string SanitizeName(string name)

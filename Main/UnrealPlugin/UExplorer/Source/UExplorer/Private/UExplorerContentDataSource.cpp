@@ -45,6 +45,12 @@
 #include "Subsystems/AssetEditorSubsystem.h"
 #include "ToolMenus.h"
 #include "Widgets/Notifications/SNotificationList.h"
+#include "Misc/EngineVersionComparison.h"
+#if UE_VERSION_OLDER_THAN(5, 6, 0)
+#include "EditorStyleSet.h"
+#else
+#include "Styling/AppStyle.h"
+#endif
 
 // Keep the existing session state alive (MountAsync, IsMounted etc.)
 #include "UExplorerPakSession.h"
@@ -72,20 +78,22 @@ namespace
 			FTickerDelegate::CreateLambda([Fn = MoveTemp(Fn)](float) { Fn(); return false; }), 0.f);
 	}
 
+	/** Editor icon style set name (4.26 has no FAppStyle; 5.6+ uses FAppStyle). */
+	FName GetEditorIconStyleName()
+	{
+#if UE_VERSION_OLDER_THAN(5, 6, 0)
+		return FEditorStyle::GetStyleSetName();
+#else
+		return FAppStyle::GetAppStyleSetName();
+#endif
+	}
+
 	bool IsMaterializable(const FString& Kind)
 	{
-		return Kind == TEXT("StaticMesh")            || Kind == TEXT("Material")              ||
-		       Kind == TEXT("MaterialInstance")      || Kind == TEXT("Niagara")               ||
-		       Kind == TEXT("World")                 || Kind == TEXT("WidgetBlueprint")       ||
-		       Kind == TEXT("LevelSequence")         || Kind == TEXT("SkeletalMesh")          ||
-		       Kind == TEXT("Texture")               || Kind == TEXT("TextureCube")           ||
-		       Kind == TEXT("VolumeTexture")         || Kind == TEXT("CurveLinearColorAtlas") ||
-		       Kind == TEXT("CurveLinearColor")      || Kind == TEXT("CurveFloat")            ||
-		       Kind == TEXT("CurveVector")           || Kind == TEXT("Blueprint")             ||
-		       Kind == TEXT("Sound")                 || Kind == TEXT("Asset");
-		// NOTE: "Blueprint" import attempts the Blueprint-handling code already present in
-		// UExplorerAssetImporter.cpp; full Kismet/event-graph reconstruction may still be a separate,
-		// deeper gap in the exporter itself if the imported Blueprint's graph comes back empty.
+		// Keep double-click/menu eligibility identical to what the exporter + manifest importer
+		// support end-to-end. Generic "Asset" and game DataAssets have no converter and must not
+		// be presented as importable.
+		return FUExplorerBulkImporter::IsImportableKind(Kind);
 	}
 
 	bool IsItemDefinitionKind(const FString& Kind)
@@ -122,6 +130,8 @@ namespace
 		if (Kind == TEXT("World"))                       return UWorld::StaticClass()->GetClassPathName();
 		if (Kind == TEXT("WidgetBlueprint"))             return FTopLevelAssetPath(TEXT("/Script/UMGEditor"), TEXT("WidgetBlueprint"));
 		if (Kind == TEXT("LevelSequence"))               return FTopLevelAssetPath(TEXT("/Script/LevelSequence"), TEXT("LevelSequence"));
+		if (Kind == TEXT("NiagaraParameterCollection"))  return FTopLevelAssetPath(TEXT("/Script/Niagara"), TEXT("NiagaraParameterCollection"));
+		if (Kind == TEXT("NiagaraParameterCollectionInstance")) return FTopLevelAssetPath(TEXT("/Script/Niagara"), TEXT("NiagaraParameterCollectionInstance"));
 		if (Kind == TEXT("Niagara"))                     return FTopLevelAssetPath(TEXT("/Script/Niagara"), TEXT("NiagaraSystem"));
 		if (Kind == TEXT("ParticleSystem"))              return FTopLevelAssetPath(TEXT("/Script/Engine"), TEXT("ParticleSystem"));
 		if (Kind == TEXT("Blueprint"))                   return UBlueprint::StaticClass()->GetClassPathName();
@@ -169,6 +179,8 @@ namespace
 		if (Kind == TEXT("CurveLinearColor"))            return TEXT("Linear Color Curve");
 		if (Kind == TEXT("CurveFloat"))                  return TEXT("Float Curve");
 		if (Kind == TEXT("CurveVector"))                 return TEXT("Vector Curve");
+		if (Kind == TEXT("NiagaraParameterCollection"))  return TEXT("Niagara Parameter Collection");
+		if (Kind == TEXT("NiagaraParameterCollectionInstance")) return TEXT("Niagara Parameter Collection Instance");
 		if (Kind == TEXT("Niagara"))                     return TEXT("Niagara System");
 		if (Kind == TEXT("ParticleSystem"))              return TEXT("Particle System");
 		if (Kind == TEXT("Sound"))                       return TEXT("Sound Wave");
@@ -287,6 +299,8 @@ namespace
 		if (Kind == TEXT("World"))                       return FLinearColor(FColor(255, 156, 0)); // UE Level orange
 		if (Kind == TEXT("WidgetBlueprint"))             return FLinearColor(FColor(44, 89, 180));
 		if (Kind == TEXT("LevelSequence"))               return FLinearColor(FColor(200, 80, 80));
+		if (Kind == TEXT("NiagaraParameterCollection"))  return FLinearColor(FColor(0, 192, 128));
+		if (Kind == TEXT("NiagaraParameterCollectionInstance")) return FLinearColor(FColor(0, 150, 110));
 		if (Kind == TEXT("Niagara"))                     return FLinearColor(FColor(76, 165, 64));
 		if (Kind == TEXT("ParticleSystem"))              return FLinearColor(FColor(255, 191, 0));
 		if (Kind == TEXT("Blueprint"))                   return FLinearColor(FColor(63, 126, 255));
@@ -1437,9 +1451,12 @@ bool UUExplorerContentDataSource::EditItem(const FContentBrowserItemData& InItem
 			{
 				if (UWorld* World = Cast<UWorld>(Obj))
 				{
+					// LoadMap replaces the editor world and can invalidate Obj/World, so capture
+					// everything we need (package path + asset name) before calling it.
 					const FString WorldPkg = World->GetOutermost()->GetName();
+					const FString WorldName = World->GetName();
 					FEditorFileUtils::LoadMap(WorldPkg, false, true);
-					FUExplorerAssetImporter::FocusAssetInContentBrowser(WorldPkg, World->GetName());
+					FUExplorerAssetImporter::FocusAssetInContentBrowser(WorldPkg, WorldName);
 				}
 				else if (GEditor)
 					if (UAssetEditorSubsystem* Eds = GEditor->GetEditorSubsystem<UAssetEditorSubsystem>())
@@ -1518,9 +1535,12 @@ bool UUExplorerContentDataSource::EditItem(const FContentBrowserItemData& InItem
 					{
 						if (UWorld* World = Cast<UWorld>(Obj))
 						{
+							// LoadMap replaces the editor world and can invalidate Obj/World, so capture
+							// everything we need (package path + asset name) before calling it.
 							const FString WorldPkg = World->GetOutermost()->GetName();
+							const FString WorldName = World->GetName();
 							FEditorFileUtils::LoadMap(WorldPkg, false, true);
-							FUExplorerAssetImporter::FocusAssetInContentBrowser(WorldPkg, World->GetName());
+							FUExplorerAssetImporter::FocusAssetInContentBrowser(WorldPkg, WorldName);
 						}
 						else if (USoundBase* Sound = Cast<USoundBase>(Obj))
 						{
@@ -1665,81 +1685,70 @@ void UUExplorerContentDataSource::RegisterContextMenus()
 
 	FToolMenuOwnerScoped OwnerScoped(this);
 
-	// 1. Folder context menu: right-click any ghost folder -> "Export Folder from Pak"
+	// 1. Folder context menu: right-click one or more ghost folders -> "Export Folder from Pak"
+	//    Registered as a dynamic section on the engine-registered base menu only; the section is
+	//    created lazily only when the selected folders are actually UExplorer pak folders.
 	if (UToolMenu* FolderMenu = ToolMenus->ExtendMenu("ContentBrowser.FolderContextMenu"))
 	{
-		FToolMenuSection& FolderSection = FolderMenu->FindOrAddSection("UExplorerPakFolderActions", FText::FromString(TEXT("UExplorer")));
-		FolderSection.AddDynamicEntry("UExplorerExportPakFolder", FNewToolMenuSectionDelegate::CreateLambda([WeakThis = TWeakObjectPtr<UUExplorerContentDataSource>(this)](FToolMenuSection& InSection)
+		FolderMenu->AddDynamicSection("UExplorerPakFolderActions", FNewToolMenuDelegate::CreateLambda(
+			[WeakThis = TWeakObjectPtr<UUExplorerContentDataSource>(this)](UToolMenu* InMenu)
 		{
 			UUExplorerContentDataSource* Self = WeakThis.Get();
-			if (!Self || !Self->bMounted) return;
+			if (!Self || !Self->bMounted || !InMenu) return;
+
+			const UContentBrowserDataMenuContext_FolderMenu* FolderCtx = InMenu->FindContext<UContentBrowserDataMenuContext_FolderMenu>();
+			if (!FolderCtx || FolderCtx->SelectedItems.Num() == 0) return;
 
 			TArray<FString> PakFolderPaths;
 			TSet<FString> SeenFolders;
-			if (const UContentBrowserDataMenuContext_FolderMenu* FolderCtx = InSection.FindContext<UContentBrowserDataMenuContext_FolderMenu>())
+			for (const FContentBrowserItem& Item : FolderCtx->SelectedItems)
 			{
-				for (const FContentBrowserItem& Item : FolderCtx->SelectedItems)
+				if (!Item.IsFolder()) continue;
+				const FString Candidate = Self->VirtualToPakPath(Item.GetVirtualPath());
+				if (Self->StaticFolders.Contains(Candidate) && !SeenFolders.Contains(Candidate))
 				{
-					const FString Candidate = Self->VirtualToPakPath(Item.GetVirtualPath());
-					if (Self->StaticFolders.Contains(Candidate) && !SeenFolders.Contains(Candidate))
-					{
-						SeenFolders.Add(Candidate);
-						PakFolderPaths.Add(Candidate);
-					}
+					SeenFolders.Add(Candidate);
+					PakFolderPaths.Add(Candidate);
 				}
 			}
-			if (PakFolderPaths.Num() == 0)
-			{
-				if (const UContentBrowserFolderContext* LegacyFolderCtx = InSection.FindContext<UContentBrowserFolderContext>())
-				{
-					for (const FString& PathStr : LegacyFolderCtx->SelectedPackagePaths)
-					{
-						const FString Candidate = Self->VirtualToPakPath(FName(*PathStr));
-						if (Self->StaticFolders.Contains(Candidate) && !SeenFolders.Contains(Candidate))
-						{
-							SeenFolders.Add(Candidate);
-							PakFolderPaths.Add(Candidate);
-						}
-					}
-				}
-			}
+			if (PakFolderPaths.Num() == 0) return;
 
-			if (PakFolderPaths.Num() > 0)
-			{
-				const FString Label = PakFolderPaths.Num() == 1
-					? TEXT("Export Folder from Pak")
-					: FString::Printf(TEXT("[UExplorer]Bulk Import Selected Folders (%d)"), PakFolderPaths.Num());
-				const FString Tooltip = PakFolderPaths.Num() == 1
-					? FString::Printf(TEXT("Export and import all supported assets under '%s' (including subfolders) into the project."), *PakFolderPaths[0])
-					: FString::Printf(TEXT("Export and import all supported assets under %d selected pak folders (including subfolders)."), PakFolderPaths.Num());
-				InSection.AddMenuEntry(
-					"UExplorerExportFolderFromPak",
-					FText::FromString(Label),
-					FText::FromString(Tooltip),
-					FSlateIcon(FAppStyle::GetAppStyleSetName(), "Icons.Import"),
-					FUIAction(
-						FExecuteAction::CreateLambda([PakFolderPaths]()
-						{
-							FUExplorerBulkImporter::Get().StartFolders(PakFolderPaths, /*bForceReimport=*/true);
-						}),
-						FCanExecuteAction::CreateLambda([]()
-						{
-							return !FUExplorerBulkImporter::Get().IsRunning();
-						})));
-			}
+			FToolMenuSection& Section = InMenu->AddSection("UExplorerPakFolderActions", FText::FromString(TEXT("UExplorer")));
+			const FString Label = PakFolderPaths.Num() == 1
+				? TEXT("Export Folder from Pak")
+				: FString::Printf(TEXT("[UExplorer]Bulk Import Selected Folders (%d)"), PakFolderPaths.Num());
+			const FString Tooltip = PakFolderPaths.Num() == 1
+				? FString::Printf(TEXT("Export and import all supported assets under '%s' (including subfolders) into the project."), *PakFolderPaths[0])
+				: FString::Printf(TEXT("Export and import all supported assets under %d selected pak folders (including subfolders)."), PakFolderPaths.Num());
+			Section.AddMenuEntry(
+				"UExplorerExportFolderFromPak",
+				FText::FromString(Label),
+				FText::FromString(Tooltip),
+				FSlateIcon(GetEditorIconStyleName(), "Icons.Import"),
+				FUIAction(
+					FExecuteAction::CreateLambda([PakFolderPaths]()
+					{
+						FUExplorerBulkImporter::Get().StartFolders(PakFolderPaths, /*bForceReimport=*/true);
+					}),
+					FCanExecuteAction::CreateLambda([]()
+					{
+						return !FUExplorerBulkImporter::Get().IsRunning();
+					})));
 		}));
 	}
 
-	// 2. Item context menu: right-click ghost asset -> "Go to Folder (Pak)" + Sound playback
-	if (UToolMenu* Menu = ToolMenus->ExtendMenu("ContentBrowser.ItemContextMenu"))
+	// 2. Asset/item context menu: right-click one or more ghost assets -> bulk import,
+	//    "Go to Folder (Pak)" + Sound playback. Dynamic section on the base menu so it also
+	//    applies to the per-class derived menus without touching the legacy item menu.
+	if (UToolMenu* Menu = ToolMenus->ExtendMenu("ContentBrowser.AssetContextMenu"))
 	{
-		FToolMenuSection& Section = Menu->FindOrAddSection("UExplorerPakActions", FText::FromString(TEXT("UExplorer")));
-		Section.AddDynamicEntry("UExplorerPakSoundActions", FNewToolMenuSectionDelegate::CreateLambda([WeakThis = TWeakObjectPtr<UUExplorerContentDataSource>(this)](FToolMenuSection& InSection)
+		Menu->AddDynamicSection("UExplorerPakActions", FNewToolMenuDelegate::CreateLambda(
+			[WeakThis = TWeakObjectPtr<UUExplorerContentDataSource>(this)](UToolMenu* InMenu)
 		{
 			UUExplorerContentDataSource* Self = WeakThis.Get();
-			if (!Self) return;
+			if (!Self || !InMenu) return;
 
-			const UContentBrowserDataMenuContext_FileMenu* Context = InSection.FindContext<UContentBrowserDataMenuContext_FileMenu>();
+			const UContentBrowserDataMenuContext_FileMenu* Context = InMenu->FindContext<UContentBrowserDataMenuContext_FileMenu>();
 			if (!Context || Context->SelectedItems.Num() == 0) return;
 
 			FString AnyPakPath;
@@ -1752,6 +1761,7 @@ void UUExplorerContentDataSource::RegisterContextMenus()
 				const FContentBrowserItemDataAttributeValue PathAttr = Item.GetItemAttribute(FName(TEXT("UExplorerPakPath")));
 				if (!PathAttr.IsValid()) continue;
 				const FString PakPath = PathAttr.GetValue<FString>();
+				if (PakPath.IsEmpty()) continue;
 				if (AnyPakPath.IsEmpty()) AnyPakPath = PakPath;
 
 				const FContentBrowserItemDataAttributeValue TypeAttr = Item.GetItemAttribute(ContentBrowserItemAttributes::ItemTypeName);
@@ -1769,13 +1779,26 @@ void UUExplorerContentDataSource::RegisterContextMenus()
 				}
 			}
 
+			FString ParentPakFolder;
+			if (!AnyPakPath.IsEmpty())
+			{
+				int32 LastSlash = INDEX_NONE;
+				if (AnyPakPath.FindLastChar(TEXT('/'), LastSlash))
+				{
+					ParentPakFolder = AnyPakPath.Left(LastSlash);
+				}
+			}
+			if (SelectedItems.Num() == 0 && ParentPakFolder.IsEmpty() && SoundPakPath.IsEmpty()) return;
+
+			FToolMenuSection& Section = InMenu->AddSection("UExplorerPakActions", FText::FromString(TEXT("UExplorer")));
+
 			if (SelectedItems.Num() > 0)
 			{
-				InSection.AddMenuEntry(
+				Section.AddMenuEntry(
 					"UExplorerBulkImportSelected",
 					FText::FromString(TEXT("[UExplorer]Bulk Import Selected")),
 					FText::FromString(FString::Printf(TEXT("Export and import %d selected asset(s) from the mounted game paks into the project."), SelectedItems.Num())),
-					FSlateIcon(FAppStyle::GetAppStyleSetName(), "Icons.Import"),
+					FSlateIcon(GetEditorIconStyleName(), "Icons.Import"),
 					FUIAction(
 						FExecuteAction::CreateLambda([SelectedItems]()
 						{
@@ -1787,36 +1810,31 @@ void UUExplorerContentDataSource::RegisterContextMenus()
 						})));
 			}
 
-			if (!AnyPakPath.IsEmpty())
+			if (!ParentPakFolder.IsEmpty())
 			{
-				int32 LastSlash = INDEX_NONE;
-				const FString ParentPakFolder = AnyPakPath.FindLastChar(TEXT('/'), LastSlash) ? AnyPakPath.Left(LastSlash) : FString();
-				if (!ParentPakFolder.IsEmpty())
-				{
-					InSection.AddMenuEntry(
-						"UExplorerGoToPakFolder",
-						FText::FromString(TEXT("Go to Folder (Pak)")),
-						FText::FromString(FString::Printf(TEXT("Navigate the Content Browser to '%s'."), *ParentPakFolder)),
-						FSlateIcon(FAppStyle::GetAppStyleSetName(), "Icons.FolderOpen"),
-						FUIAction(FExecuteAction::CreateLambda([WeakThis, ParentPakFolder]()
+				Section.AddMenuEntry(
+					"UExplorerGoToPakFolder",
+					FText::FromString(TEXT("Go to Folder (Pak)")),
+					FText::FromString(FString::Printf(TEXT("Navigate the Content Browser to '%s'."), *ParentPakFolder)),
+					FSlateIcon(GetEditorIconStyleName(), "Icons.FolderOpen"),
+					FUIAction(FExecuteAction::CreateLambda([WeakThis, ParentPakFolder]()
+					{
+						if (UUExplorerContentDataSource* S = WeakThis.Get())
 						{
-							if (UUExplorerContentDataSource* S = WeakThis.Get())
-							{
-								const FString VPath = S->PakPathToVirtual(ParentPakFolder).ToString();
-								FContentBrowserModule& CB = FModuleManager::LoadModuleChecked<FContentBrowserModule>("ContentBrowser");
-								CB.Get().SyncBrowserToFolders({ VPath }, /*bAllowLockedBrowsers=*/false, /*bFocusContentBrowser=*/true);
-							}
-						})));
-				}
+							const FString VPath = S->PakPathToVirtual(ParentPakFolder).ToString();
+							FContentBrowserModule& CB = FModuleManager::LoadModuleChecked<FContentBrowserModule>("ContentBrowser");
+							CB.Get().SyncBrowserToFolders({ VPath }, /*bAllowLockedBrowsers=*/false, /*bFocusContentBrowser=*/true);
+						}
+					})));
 			}
 
 			if (!SoundPakPath.IsEmpty())
 			{
-				InSection.AddMenuEntry(
+				Section.AddMenuEntry(
 					"UExplorerPlayPakSound",
 					FText::FromString(TEXT("Play Sound (From Pak)")),
 					FText::FromString(TEXT("Decode and play this sound directly from the mounted game paks without importing.")),
-					FSlateIcon(FAppStyle::GetAppStyleSetName(), "MediaAsset.AssetActions.Play.Small"),
+					FSlateIcon(GetEditorIconStyleName(), "MediaAsset.AssetActions.Play.Small"),
 					FUIAction(FExecuteAction::CreateLambda([WeakThis, SoundPakPath, SoundName]()
 					{
 						if (UUExplorerContentDataSource* S = WeakThis.Get())
@@ -1825,11 +1843,11 @@ void UUExplorerContentDataSource::RegisterContextMenus()
 						}
 					})));
 
-				InSection.AddMenuEntry(
+				Section.AddMenuEntry(
 					"UExplorerStopPakSound",
 					FText::FromString(TEXT("Stop Sound")),
 					FText::FromString(TEXT("Stop preview audio playback.")),
-					FSlateIcon(FAppStyle::GetAppStyleSetName(), "MediaAsset.AssetActions.Stop.Small"),
+					FSlateIcon(GetEditorIconStyleName(), "MediaAsset.AssetActions.Stop.Small"),
 					FUIAction(FExecuteAction::CreateLambda([]()
 					{
 						if (GEditor) GEditor->ResetPreviewAudioComponent();

@@ -1,0 +1,18 @@
+{
+  "Name": "Fixture_MaskedClip50",
+  "BlendMode": "BLEND_Masked",
+  "ShadingModel": "MSM_DefaultLit",
+  "MaterialDomain": "MD_Surface",
+  "TwoSided": true,
+  "OpacityMaskClipValue": 0.5,
+  "DitherOpacityMask": false,
+  "PsMaterialCbSlot": 1,
+  "PsViewCbSlot": 0,
+  "EvaluatedCbSlots": [
+    [0.9, 0.4, 0.2, 1.0]
+  ],
+  "CbVectorCount": 1,
+  "PsTextureSlots": {},
+  "PsTextureParamNames": {},
+  "Textures": {}
+}

@@ -1,4 +1,4 @@
-using System.Runtime.CompilerServices;
+﻿using System.Runtime.CompilerServices;
 using System.Text;
 using CUE4Parse_Conversion.Options;
 using CUE4Parse.UE4.Assets.Exports.Texture;
@@ -13,6 +13,9 @@ namespace CUE4Parse_Conversion.Textures;
 
 public static class TextureEncoder
 {
+    public static byte[] Encode(this CTexture bitmap, ETextureFormat format, bool saveHdrAsHdr, out string ext, int quality = 100, CancellationToken cancellationToken = default)
+        => bitmap.Encode(new ExportOptions(textureFormat: format, exportHdrTexturesAsHdr: saveHdrAsHdr, textureQuality: quality), out ext, cancellationToken);
+
     public static byte[] Encode(this CTexture bitmap, ExportOptions options, out string ext, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();

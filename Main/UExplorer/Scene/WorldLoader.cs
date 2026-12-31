@@ -5,8 +5,10 @@ using CUE4Parse.UE4.Assets.Exports;
 using CUE4Parse.UE4.Assets.Exports.Component;
 using CUE4Parse.UE4.Assets.Exports.Component.Landscape;
 using CUE4Parse.UE4.Assets.Exports.Component.Lights;
+using CUE4Parse.UE4.Assets.Exports.Component.SkeletalMesh;
 using CUE4Parse.UE4.Assets.Exports.Component.StaticMesh;
 using CUE4Parse.UE4.Assets.Exports.Material;
+using CUE4Parse.UE4.Assets.Exports.SkeletalMesh;
 using CUE4Parse.UE4.Assets.Exports.StaticMesh;
 using CUE4Parse.UE4.Assets.Exports.WorldPartition;
 using CUE4Parse.UE4.Assets.Objects;
@@ -36,6 +38,7 @@ public static class WorldLoader
         public required SceneLevel TargetLevel { get; init; }
         public required Action<string>? Log { get; init; }
         public Matrix4x4? LevelTransform { get; init; }
+        public IFileProvider? Provider { get; init; }
         public readonly Dictionary<UObject, SceneObject> Components = new(ReferenceEqualityComparer.Instance);
         public readonly List<(UObject Component, SceneObject Node, SceneObject Actor)> Pending = [];
         public Dictionary<UObject, List<UObject>> SubobjectsByOuter { get; init; } = new(ReferenceEqualityComparer.Instance);
@@ -286,7 +289,8 @@ public static class WorldLoader
         {
             TargetLevel = level,
             Log = onLog,
-            LevelTransform = null
+            LevelTransform = null,
+            Provider = provider
         });
 
         if (cell.IsHlod)
@@ -344,7 +348,8 @@ public static class WorldLoader
         {
             TargetLevel = level,
             Log = onLog,
-            LevelTransform = effectiveTransform
+            LevelTransform = effectiveTransform,
+            Provider = provider
         });
 
         if (isPersistent && string.Equals(scene.WorldName, "Untitled World", StringComparison.Ordinal))
@@ -415,7 +420,7 @@ public static class WorldLoader
         if (world.PersistentLevel is { IsNull: false } && world.PersistentLevel.TryLoad<ULevel>(out var persistent) && persistent is not null)
         {
             var effectiveTransform = parentTransform is { } pt && pt != Matrix4x4.Identity ? pt : (Matrix4x4?) null;
-            LoadLevel(persistent, new LevelContext { TargetLevel = sceneLevel, Log = onLog, LevelTransform = effectiveTransform });
+            LoadLevel(persistent, new LevelContext { TargetLevel = sceneLevel, Log = onLog, LevelTransform = effectiveTransform, Provider = provider });
         }
         scene.Levels.Add(sceneLevel);
 
@@ -552,6 +557,7 @@ public static class WorldLoader
             TargetLevel = ctx.TargetLevel,
             Log = ctx.Log,
             LevelTransform = ctx.LevelTransform,
+            Provider = ctx.Provider ?? level.Owner?.Provider,
             SubobjectsByOuter = subobjects
         };
 
@@ -583,16 +589,34 @@ public static class WorldLoader
             var parent = actor;
             if (UnrealSpace.TryGetInherited(component, "AttachParent", out FPackageIndex attach) &&
                 UnrealSpace.Load(attach) is { } attachObj &&
-                ctx.Components.TryGetValue(attachObj, out var found) &&
-                !ReferenceEquals(found, node) &&
-                !WouldCreateCycle(found, node))
+                !ReferenceEquals(attachObj, component))
             {
-                parent = found;
-                if (UnrealSpace.TryGetInherited(component, "AttachSocketName", out FName socket) && !socket.IsNone)
+                SceneObject? found = ctx.Components.TryGetValue(attachObj, out var registered) ? registered : null;
+                if (found is null)
                 {
-                    node.AttachSocketName = socket.Text;
-                    if (found is SceneMesh parentMesh && FindSocket(parentMesh.Mesh, socket.Text) is { } socketMatrix)
-                        node.AttachSocketMatrix = socketMatrix;
+                    // Blueprint CDO subobject templates (e.g. character part "Head") point at CDO components that are not
+                    // the serialized level exports; match by name within the same actor.
+                    foreach (var (_, candidate, pendingActor) in ctx.Pending)
+                    {
+                        if (!ReferenceEquals(pendingActor, actor) || ReferenceEquals(candidate, node)) continue;
+                        if (candidate.Name.Equals(attachObj.Name, StringComparison.OrdinalIgnoreCase))
+                        {
+                            found = candidate;
+                            break;
+                        }
+                    }
+                }
+                if (found is not null &&
+                    !ReferenceEquals(found, node) &&
+                    !WouldCreateCycle(found, node))
+                {
+                    parent = found;
+                    if (UnrealSpace.TryGetInherited(component, "AttachSocketName", out FName socket) && !socket.IsNone)
+                    {
+                        node.AttachSocketName = socket.Text;
+                        if (found is SceneMesh parentMesh && FindSocket(parentMesh.Mesh, socket.Text) is { } socketMatrix)
+                            node.AttachSocketMatrix = socketMatrix;
+                    }
                 }
             }
             if (!WouldCreateCycle(parent, node))
@@ -647,6 +671,7 @@ public static class WorldLoader
         Collect("ParticleSystemComponent");
         Collect("LightComponent");
         Collect("StaticMeshComponent");
+        Collect("SkeletalMeshComponent");
         Collect("LandscapeComponents");
 
         var seen = new HashSet<UObject>(ReferenceEqualityComparer.Instance);
@@ -667,10 +692,13 @@ public static class WorldLoader
         }
 
         var added = 0;
+
         foreach (var compObj in compObjects)
         {
             ExtractPostProcessFromComponent(compObj, ctx.TargetLevel);
-            if (CreateComponentNodeForLevel(compObj, ctx.TargetLevel, isHlod) is not { } node) continue;
+            if (ctx.Components.ContainsKey(compObj))
+                continue;
+            if (CreateComponentNodeForLevel(compObj, ctx.TargetLevel, isHlod, actorObj) is not { } node) continue;
             ctx.Components[compObj] = node;
             ctx.Pending.Add((compObj, node, actorNode));
             added++;
@@ -699,11 +727,68 @@ public static class WorldLoader
         return added > 0 ? actorNode : null;
     }
 
+    /// <summary>Resolves a package object path (/Game/.../Asset.Asset or /Game/.../Asset) to an export.</summary>
+    internal static UObject? ResolveObjectPath(IFileProvider provider, string objectPath)
+    {
+        if (string.IsNullOrWhiteSpace(objectPath))
+            return null;
+        var norm = objectPath.Trim().Replace('\\', '/');
+        try
+        {
+            if (provider.TryLoadPackageObject(norm, out var direct) && direct is not null)
+                return direct;
+        }
+        catch { }
+
+        var dot = norm.LastIndexOf('.');
+        var slash = norm.LastIndexOf('/');
+        if (dot > slash && !norm.EndsWith(".uasset", StringComparison.OrdinalIgnoreCase) && !norm.EndsWith(".umap", StringComparison.OrdinalIgnoreCase))
+        {
+            var pkgPart = norm[..dot];
+            var objName = norm[(dot + 1)..];
+            try
+            {
+                if (provider.TryLoadPackage(pkgPart, out var pkg))
+                {
+                    var exports = pkg.GetExports().ToList();
+                    var exact = exports.FirstOrDefault(e => e is not null && e.Name.Equals(objName, StringComparison.OrdinalIgnoreCase));
+                    if (exact is not null) return exact;
+                }
+            }
+            catch { }
+        }
+
+        // fallback: package without object suffix, then find the export with the asset filename
+        var pkgOnly = dot > slash && !norm.EndsWith(".uasset", StringComparison.OrdinalIgnoreCase) ? norm[..dot] : norm;
+        var fallbackName = norm[(slash + 1)..];
+        var fallbackDot = fallbackName.LastIndexOf('.');
+        if (fallbackDot > 0) fallbackName = fallbackName[..fallbackDot];
+        try
+        {
+            if (provider.TryLoadPackage(pkgOnly, out var pkg2))
+            {
+                var exports = pkg2.GetExports().ToList();
+                var exact = exports.FirstOrDefault(e => e is not null && e.Name.Equals(fallbackName, StringComparison.OrdinalIgnoreCase));
+                if (exact is not null) return exact;
+                return exports.FirstOrDefault(e => e is not null && e.ExportType.StartsWith("SkeletalMesh", StringComparison.OrdinalIgnoreCase))
+                       ?? exports.FirstOrDefault(e => e is not null && e.ExportType.StartsWith("Material", StringComparison.OrdinalIgnoreCase));
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    internal static MaterialAsset? TryCreateMaterialAsset(IFileProvider? provider, string objectPath)
+    {
+        if (provider is null) return null;
+        return ResolveObjectPath(provider, objectPath) is UUnrealMaterial mat ? new MaterialAsset(mat) : null;
+    }
+
     /// <summary>Scene node for a component (mesh, light, fog, niagara, plain scene component), not yet parented.</summary>
     internal static SceneObject? CreateComponentNode(UObject compObj, WorldScene? scene, bool isHlod)
         => CreateComponentNodeForLevel(compObj, scene?.GetOrCreatePersistentLevel(), isHlod);
 
-    internal static SceneObject? CreateComponentNodeForLevel(UObject compObj, SceneLevel? level, bool isHlod)
+    internal static SceneObject? CreateComponentNodeForLevel(UObject compObj, SceneLevel? level, bool isHlod, UObject? owningActor = null)
     {
         SceneObject? node = null;
 
@@ -718,7 +803,7 @@ public static class WorldLoader
                     Path = compObj.GetPathName(),
                     SourceObject = compObj,
                     Mesh = sm,
-                    Materials = ResolveMaterialSlots(compObj, sm),
+                    Materials = ResolveMaterialSlots(compObj, sm, owningActor),
                     IsHlod = isHlod
                 };
                 if (compObj is UInstancedStaticMeshComponent { PerInstanceSMData: { Length: > 0 } instData })
@@ -729,6 +814,32 @@ public static class WorldLoader
                 }
                 level?.Meshes.Add(meshNode);
                 node = meshNode;
+            }
+            else
+            {
+                node = new SceneObject { Name = compObj.Name, ClassName = compObj.ExportType, Path = compObj.GetPathName(), SourceObject = compObj };
+            }
+        }
+        else if (compObj is USkeletalMeshComponent || compObj is USkinnedMeshComponent ||
+                 compObj.ExportType.Contains("SkeletalMeshComponent", StringComparison.OrdinalIgnoreCase) ||
+                 compObj.ExportType.Contains("SkinnedMeshComponent", StringComparison.OrdinalIgnoreCase))
+        {
+            USkeletalMesh? skm = null;
+            if (UnrealSpace.TryGetInherited<FPackageIndex?>(compObj, "SkeletalMesh", out var skIdx) && skIdx is { IsNull: false } &&
+                UnrealSpace.Load(skIdx) is USkeletalMesh loadedSm)
+            {
+                skm = loadedSm;
+            }
+            else if (UnrealSpace.TryGetInherited<FPackageIndex?>(compObj, "SkinnedAsset", out var saIdx) && saIdx is { IsNull: false } &&
+                     UnrealSpace.Load(saIdx) is USkeletalMesh loadedSkinned)
+            {
+                skm = loadedSkinned;
+            }
+
+            if (skm is not null)
+            {
+                node = CreateSkeletalMeshNode(compObj, skm, ResolveSkeletalMaterialSlots(compObj, skm), isHlod);
+                level?.SkeletalMeshes.Add((SceneSkeletalMesh)node);
             }
             else
             {
@@ -849,6 +960,47 @@ public static class WorldLoader
         return node;
     }
 
+    private static SceneSkeletalMesh CreateSkeletalMeshNode(UObject compObj, USkeletalMesh mesh, MaterialAsset?[] materials, bool isHlod)
+    {
+        var skNode = new SceneSkeletalMesh
+        {
+            Name = compObj.Name,
+            ClassName = compObj.ExportType,
+            Path = compObj.GetPathName(),
+            SourceObject = compObj,
+            Mesh = mesh,
+            Materials = materials,
+            IsHlod = isHlod
+        };
+        ApplyTransform(skNode, compObj);
+        return skNode;
+    }
+
+    private static (SceneObject? Node, UObject? SourceComp) CreateCharacterPartNode(
+        UObject? template,
+        string compName,
+        USkeletalMesh mesh,
+        MaterialAsset?[] materials,
+        bool isHlod)
+    {
+        // No serialized level component for this part: synthesize one from the blueprint CDO template
+        // (or a plain skeletal component when the template is missing).
+        if (template is null)
+            return (null, null);
+        var skNode = new SceneSkeletalMesh
+        {
+            Name = compName,
+            ClassName = template.ExportType,
+            Path = template.GetPathName(),
+            SourceObject = template,
+            Mesh = mesh,
+            Materials = materials,
+            IsHlod = isHlod
+        };
+        ApplyTransform(skNode, template);
+        return (skNode, template);
+    }
+
     private static Matrix4x4? FindSocket(UStaticMesh mesh, string name)
     {
         foreach (var socketIdx in mesh.Sockets ?? [])
@@ -864,7 +1016,81 @@ public static class WorldLoader
         return null;
     }
 
-    internal static MaterialAsset?[] ResolveMaterialSlots(UObject component, UStaticMesh sm)
+    internal static MaterialAsset?[] ResolveMaterialSlots(UObject component, UStaticMesh sm, UObject? owningActor = null)
+    {
+        var baseMats = sm.Materials ?? [];
+        var overMats = UnrealSpace.GetInherited(component, "OverrideMaterials", Array.Empty<FPackageIndex>());
+        var count = Math.Max(baseMats.Length, overMats.Length);
+        if (count == 0) return [];
+
+        var result = new MaterialAsset?[count];
+        for (var i = 0; i < count; i++)
+        {
+            UUnrealMaterial? mat = null;
+            if (i < overMats.Length && overMats[i] is { IsNull: false } oIdx && oIdx.TryLoad<UUnrealMaterial>(out var oMat)) mat = oMat;
+            if (mat is null && i < baseMats.Length && baseMats[i] is { IsNull: false } bIdx && bIdx.TryLoad<UUnrealMaterial>(out var bMat)) mat = bMat;
+            if (mat is not null) result[i] = new MaterialAsset(mat);
+        }
+        ApplyBuildingTextureData(owningActor ?? (component.Outer?.TryLoad(out var outerObj) == true ? outerObj : null), result);
+        return result;
+    }
+
+    internal static void ApplyBuildingTextureData(UObject? owner, MaterialAsset?[] slots)
+    {
+        if (owner is null || slots.Length == 0) return;
+
+        FPackageIndex?[] tdRefs = [];
+        if (UnrealSpace.TryGetInherited(owner, "TextureData", out FPackageIndex[] arr) && arr is { Length: > 0 })
+            tdRefs = arr;
+        else if (UnrealSpace.TryGetInherited(owner, "TextureData", out FPackageIndex single) && single is { IsNull: false })
+            tdRefs = [single];
+
+        if (tdRefs.Length == 0 && UnrealSpace.TryGetInherited(owner, "PrimaryBuildingTextureData", out FPackageIndex prim) && prim is { IsNull: false })
+            tdRefs = [prim];
+        else if (tdRefs.Length > 0 && (tdRefs[0] is null || tdRefs[0]!.IsNull) &&
+                 UnrealSpace.TryGetInherited(owner, "PrimaryBuildingTextureData", out FPackageIndex prim0) && prim0 is { IsNull: false })
+        {
+            tdRefs = (FPackageIndex?[])tdRefs.Clone();
+            tdRefs[0] = prim0;
+        }
+
+        for (var i = 0; i < tdRefs.Length && i < slots.Length; i++)
+        {
+            if (tdRefs[i] is not { IsNull: false } tdIdx) continue;
+            if (!tdIdx.TryLoad(out var tdObj) || tdObj is null) continue;
+            if (!tdObj.ExportType.Equals("BuildingTextureData", StringComparison.OrdinalIgnoreCase)) continue;
+
+            var btd = tdObj as CUE4Parse.GameTypes.FN.Assets.Exports.DataAssets.UBuildingTextureData;
+            var overIdx = btd?.OverrideMaterial ?? tdObj.GetOrDefault("OverrideMaterial", new FPackageIndex());
+            var diffIdx = btd?.Diffuse ?? tdObj.GetOrDefault("Diffuse", new FPackageIndex());
+            var normIdx = btd?.Normal ?? tdObj.GetOrDefault("Normal", new FPackageIndex());
+            var specIdx = btd?.Specular ?? tdObj.GetOrDefault("Specular", new FPackageIndex());
+            var tint = btd?.TintColor ?? tdObj.GetOrDefault<CUE4Parse.UE4.Objects.Core.Math.FColor?>("TintColor");
+
+            MaterialAsset? slot = null;
+            if (overIdx is { IsNull: false } && overIdx.TryLoad<UUnrealMaterial>(out var overMat) && overMat is not null)
+                slot = new MaterialAsset(overMat);
+            else if (slots[i]?.CookedMaterial is { } cooked)
+            {
+                slot = new MaterialAsset(cooked);
+                slot.CopyOverridesFrom(slots[i]!);
+            }
+            if (slot is null) continue;
+
+            if (diffIdx is { IsNull: false } && diffIdx.TryLoad<CUE4Parse.UE4.Assets.Exports.Texture.UTexture>(out var diffTex) && diffTex is not null)
+                slot.NativeTextureOverrides["Diffuse"] = diffTex.GetPathName();
+            if (normIdx is { IsNull: false } && normIdx.TryLoad<CUE4Parse.UE4.Assets.Exports.Texture.UTexture>(out var normTex) && normTex is not null)
+                slot.NativeTextureOverrides["Normal"] = normTex.GetPathName();
+            if (specIdx is { IsNull: false } && specIdx.TryLoad<CUE4Parse.UE4.Assets.Exports.Texture.UTexture>(out var specTex) && specTex is not null)
+                slot.NativeTextureOverrides["Specular"] = specTex.GetPathName();
+            if (tint is { } c)
+                slot.NativeVectorOverrides["TintColor"] = new Vector4(c.R / 255f, c.G / 255f, c.B / 255f, c.A / 255f);
+
+            slots[i] = slot;
+        }
+    }
+
+    internal static MaterialAsset?[] ResolveSkeletalMaterialSlots(UObject component, USkeletalMesh sm)
     {
         var baseMats = sm.Materials ?? [];
         var overMats = UnrealSpace.GetInherited(component, "OverrideMaterials", Array.Empty<FPackageIndex>());

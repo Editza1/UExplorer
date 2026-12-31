@@ -57,11 +57,12 @@ public static class BlueprintComponents
         }
 
         // native components on the class default object (e.g. StaticMeshComponent of a StaticMeshActor based blueprint)
-        if (UnrealSpace.Load(bp.ClassDefaultObject) is { } cdo &&
+        var cdoObj = UnrealSpace.Load(bp.ClassDefaultObject);
+        if (cdoObj is { } cdo &&
             UnrealSpace.TryGetInherited(cdo, "RootComponent", out FPackageIndex rootIdx) &&
             UnrealSpace.Load(rootIdx) is { } nativeRoot &&
             !(skipNames?.Contains(nativeRoot.Name) ?? false) &&
-            WorldLoader.CreateComponentNodeForLevel(nativeRoot, level, isHlod) is { } nativeNode)
+            WorldLoader.CreateComponentNodeForLevel(nativeRoot, level, isHlod, cdo) is { } nativeNode)
         {
             byName[nativeRoot.Name] = nativeNode;
             Add(nativeNode, null, null);
@@ -85,7 +86,7 @@ public static class BlueprintComponents
             SceneObject? node = null;
             if (template is not null && !(skipNames?.Contains(name) ?? false) && !(skipNames?.Contains(template.Name) ?? false))
             {
-                node = WorldLoader.CreateComponentNodeForLevel(template, level, isHlod);
+                node = WorldLoader.CreateComponentNodeForLevel(template, level, isHlod, cdoObj);
                 if (node is not null)
                 {
                     node.Name = name;

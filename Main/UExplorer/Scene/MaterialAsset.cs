@@ -650,12 +650,17 @@ public sealed partial class MaterialAsset
 
         var tail = chain[^1];
         var sb = new System.Text.StringBuilder();
-        sb.Append("BM=").Append(tail.BlendMode)
+        // Base properties TwoSided / OpacityMaskClipValue / DitherOpacityMask / CastDynamicShadowAsMasked
+        // and same-family non-opaque BlendMode changes (e.g. Translucent <-> Additive) are handled natively
+        // via UMaterialInstanceConstant.BasePropertyOverrides without spawning a duplicate _1 parent material.
+        static string BlendFamily(EBlendMode bm) => bm switch
+        {
+            EBlendMode.BLEND_Translucent or EBlendMode.BLEND_Additive or EBlendMode.BLEND_Modulate
+                or EBlendMode.BLEND_AlphaComposite or EBlendMode.BLEND_AlphaHoldout => "NonOpaque",
+            _ => bm.ToString()
+        };
+        sb.Append("BMF=").Append(BlendFamily(tail.BlendMode))
           .Append(";SM=").Append(tail.ShadingModel)
-          .Append(";TS=").Append(tail.TwoSided ? 1 : 0)
-          .Append(";OC=").Append(tail.OpacityMaskClipValue.ToString("R", System.Globalization.CultureInfo.InvariantCulture))
-          .Append(";DM=").Append(tail.DitherOpacityMask ? 1 : 0)
-          .Append(";CS=").Append(tail.CastDynamicShadowAsMasked ? 1 : 0)
           .Append(';');
         foreach (var (k, v) in swMap)
             sb.Append("SW:").Append(k).Append('=').Append(v ? '1' : '0').Append(';');
@@ -666,6 +671,35 @@ public sealed partial class MaterialAsset
         foreach (var (k, v) in layerMap)
             sb.Append("ML:").Append(k).Append('=').Append(v).Append(';');
         return sb.ToString();
+    }
+
+    public object? GetBasePropertyOverridesForExport()
+    {
+        if (_cookedStrong is not UMaterialInstance inst ||
+            inst.GetOrDefault<FStructFallback?>("BasePropertyOverrides") is not { } ov)
+            return null;
+
+        var ovBm = ov.GetOrDefault("bOverride_BlendMode", false);
+        var ovSm = ov.GetOrDefault("bOverride_ShadingModel", false);
+        var ovTs = ov.GetOrDefault("bOverride_TwoSided", false);
+        var ovClip = ov.GetOrDefault("bOverride_OpacityMaskClipValue", false);
+        var ovCast = ov.GetOrDefault("bOverride_CastDynamicShadowAsMasked", false);
+        if (!ovBm && !ovSm && !ovTs && !ovClip && !ovCast)
+            return null;
+
+        return new
+        {
+            bOverride_BlendMode = ovBm,
+            BlendMode = ovBm ? ov.GetOrDefault("BlendMode", BlendMode).ToString() : null,
+            bOverride_ShadingModel = ovSm,
+            ShadingModel = ovSm ? ov.GetOrDefault("ShadingModel", ShadingModel).ToString() : null,
+            bOverride_TwoSided = ovTs,
+            TwoSided = ovTs ? ov.GetOrDefault("TwoSided", TwoSided) : TwoSided,
+            bOverride_OpacityMaskClipValue = ovClip,
+            OpacityMaskClipValue = ovClip ? ov.GetOrDefault("OpacityMaskClipValue", OpacityMaskClipValue) : OpacityMaskClipValue,
+            bOverride_CastDynamicShadowAsMasked = ovCast,
+            CastDynamicShadowAsMasked = ovCast ? ov.GetOrDefault("CastDynamicShadowAsMasked", CastDynamicShadowAsMasked) : CastDynamicShadowAsMasked
+        };
     }
 
     public string GetEffectiveStaticPermutationKey()
@@ -679,17 +713,13 @@ public sealed partial class MaterialAsset
 
         var rootOnly = new List<MaterialAsset> { chain[0] };
         var rootSig = ComputePermutationSignatureForChain(rootOnly, out _);
-        var effectiveSig = ComputePermutationSignatureForChain(chain, out var hasOwnResource);
+        var effectiveSig = ComputePermutationSignatureForChain(chain, out _);
 
+        // When switches, masks, terrain/layer params, shading model, and blend-mode family all match
+        // the root material, never synthesize a duplicate _1 variant parent even if the cooked MI carries
+        // its own shader resource cache.
         if (string.Equals(rootSig, effectiveSig, StringComparison.Ordinal))
-        {
-            if (!hasOwnResource)
-                return string.Empty;
-            var owner = GetStaticPermutationOwner();
-            if (ReferenceEquals(owner, chain[0]))
-                return string.Empty;
-            effectiveSig += $"|RES={owner._cookedStrong?.GetPathName() ?? owner.Name}";
-        }
+            return string.Empty;
 
         var bytes = System.Text.Encoding.UTF8.GetBytes(effectiveSig);
         var hash = System.Security.Cryptography.SHA256.HashData(bytes);
@@ -768,6 +798,31 @@ public sealed partial class MaterialAsset
                     textures.Add(new ExportTextureOverride(name, assoc.ToString(), idx, tex, objPath));
                 }
             }
+        }
+
+        // Merge runtime overrides (e.g. Fortnite BuildingTextureData Diffuse/Normal/Specular/TintColor).
+        foreach (var (name, val) in NativeScalarOverrides)
+        {
+            var dedupKey = $"{name}|GlobalParameter|-1";
+            scalars.RemoveAll(s => string.Equals(s.Name, name, StringComparison.OrdinalIgnoreCase) && s.Association == "GlobalParameter" && s.Index == -1);
+            seenScalar.Add(dedupKey);
+            scalars.Add(new ExportScalarOverride(name, "GlobalParameter", -1, val));
+        }
+        foreach (var (name, val) in NativeVectorOverrides)
+        {
+            var dedupKey = $"{name}|GlobalParameter|-1";
+            vectors.RemoveAll(v => string.Equals(v.Name, name, StringComparison.OrdinalIgnoreCase) && v.Association == "GlobalParameter" && v.Index == -1);
+            seenVector.Add(dedupKey);
+            vectors.Add(new ExportVectorOverride(name, "GlobalParameter", -1, val));
+        }
+        foreach (var (name, objPath) in NativeTextureOverrides)
+        {
+            if (string.IsNullOrEmpty(objPath)) continue;
+            var dedupKey = $"{name}|GlobalParameter|-1";
+            textures.RemoveAll(t => string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase) && t.Association == "GlobalParameter" && t.Index == -1);
+            seenTexture.Add(dedupKey);
+            TryResolveTextureOverride(name, _provider, out var tex);
+            textures.Add(new ExportTextureOverride(name, "GlobalParameter", -1, tex, objPath));
         }
     }
 

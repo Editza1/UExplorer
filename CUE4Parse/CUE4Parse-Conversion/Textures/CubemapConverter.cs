@@ -6,17 +6,16 @@ namespace CUE4Parse_Conversion.Textures;
 
 public static class CubemapConverter
 {
-    public static CTexture ToPanorama(this CTexture cubeMap)
+    public static CTexture ToPanorama(this CTexture cubeMap, bool linearizeSrgb = false, int panoramaWidth = 0, int panoramaHeight = 0)
     {
         float boundary = 0.005f; //TODO calculate value based on Texture Size?
 
-        //preserve pixel density
-        double widthSphereMap = Math.Sqrt(12) * cubeMap.Width; // 2 * sqrt(3) * W
-        double heightSphereMap = Math.Sqrt(3) * cubeMap.Width; // sqrt(3) * W
-
-        // Round width and height to integers
-        int panoramaWidth = (int) Math.Floor(widthSphereMap);
-        int panoramaHeight = (int) Math.Floor(heightSphereMap);
+        if (panoramaWidth <= 0 || panoramaHeight <= 0)
+        {
+            // Legacy CUE4Parse panorama sizing, retained for normal exporter callers.
+            panoramaWidth = (int) Math.Floor(Math.Sqrt(12) * cubeMap.Width);
+            panoramaHeight = (int) Math.Floor(Math.Sqrt(3) * cubeMap.Width);
+        }
 
         byte[] panoramaData = new byte[panoramaWidth * panoramaHeight * 16]; // 16 bytes per pixel (4 floats)
 
@@ -31,12 +30,12 @@ public static class CubemapConverter
 
                 for (var j = 0; j < panoramaHeight; j++)
                 {
-                    sphereV = 1 - ((double) j / panoramaHeight);
+                    sphereV = 1 - ((j + 0.5) / panoramaHeight);
                     theta = sphereV * Math.PI;
 
                     for (var i = 0; i < panoramaWidth; i++)
                     {
-                        sphereU = ((double) i / panoramaWidth);
+                        sphereU = ((i + 0.5) / panoramaWidth);
                         phi = sphereU * 2 * Math.PI;
 
                         x = Math.Sin(phi) * Math.Sin(theta) * -1;
@@ -48,9 +47,9 @@ public static class CubemapConverter
                         // Sample edges directly
                         if (u <= boundary || u >= 1 - boundary || IsCloseToVerticalEdge(v, boundary))
                         {
-                            int xPixel = (int) (u * cubeMap.Width);
-                            int yPixel = (int) (v * cubeMap.Height);
-                            var color = GetColorFromCubeMap(cubeDataPtr, cubeMap, xPixel, yPixel);
+                            int xPixel = ClampEdgePixel(u, cubeMap.Width);
+                            int yPixel = ClampEdgePixel(v, cubeMap.Height);
+                            var color = GetColorFromCubeMap(cubeDataPtr, cubeMap, xPixel, yPixel, linearizeSrgb);
                             SetPixel(sphereDataPtr, i, j, panoramaWidth, color);
                         }
                         else // Bilinear interpolation on non-edges
@@ -63,10 +62,10 @@ public static class CubemapConverter
                             double weightX = u * cubeMap.Width - x0;
                             double weightY = v * cubeMap.Height - y0;
 
-                            var color00 = GetColorFromCubeMap(cubeDataPtr, cubeMap, x0, y0);
-                            var color01 = GetColorFromCubeMap(cubeDataPtr, cubeMap, x0, y1);
-                            var color10 = GetColorFromCubeMap(cubeDataPtr, cubeMap, x1, y0);
-                            var color11 = GetColorFromCubeMap(cubeDataPtr, cubeMap, x1, y1);
+                            var color00 = GetColorFromCubeMap(cubeDataPtr, cubeMap, x0, y0, linearizeSrgb);
+                            var color01 = GetColorFromCubeMap(cubeDataPtr, cubeMap, x0, y1, linearizeSrgb);
+                            var color10 = GetColorFromCubeMap(cubeDataPtr, cubeMap, x1, y0, linearizeSrgb);
+                            var color11 = GetColorFromCubeMap(cubeDataPtr, cubeMap, x1, y1, linearizeSrgb);
 
                             // Interpolate colors
                             var interpolatedColor = InterpolateColor(color00, color01, color10, color11, weightX, weightY);
@@ -112,12 +111,12 @@ public static class CubemapConverter
 
                 for (var j = 0; j < panoramaHeight; j++)
                 {
-                    sphereV = 1 - ((double) j / panoramaHeight);
+                    sphereV = 1 - ((j + 0.5) / panoramaHeight);
                     theta = sphereV * Math.PI;
 
                     for (var i = 0; i < panoramaWidth; i++)
                     {
-                        sphereU = ((double) i / panoramaWidth);
+                        sphereU = ((i + 0.5) / panoramaWidth);
                         phi = sphereU * 2 * Math.PI;
 
                         x = Math.Sin(phi) * Math.Sin(theta) * -1;
@@ -142,8 +141,8 @@ public static class CubemapConverter
                             // Sample edges directly
                             if (u <= boundary || u >= 1 - boundary || IsCloseToVerticalEdge(v, boundary))
                             {
-                                int xPixel = (int) (u * targetFace.Width);
-                                int yPixel = (int) (v * targetFace.Height);
+                                int xPixel = ClampEdgePixel(u, targetFace.Width);
+                                int yPixel = ClampEdgePixel(v, targetFace.Height);
                                 var color = GetColorFromCubeMap(cubeDataPtr, targetFace, xPixel, yPixel);
                                 SetPixel(sphereDataPtr, i, j, panoramaWidth, color);
                             }
@@ -173,6 +172,14 @@ public static class CubemapConverter
         }
 
         return new CTexture(panoramaWidth, panoramaHeight, EPixelFormat.PF_A32B32G32R32F, panoramaData);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int ClampEdgePixel(double coordinate, int size)
+    {
+        if (size <= 1) return 0;
+        var pixel = (int) Math.Floor(coordinate * size);
+        return Math.Clamp(pixel, 0, size - 1);
     }
 
     private static void MapCartesianToUvMulti(double x, double y, double z, out int faceIndex, out double u, out double v)
@@ -205,102 +212,141 @@ public static class CubemapConverter
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static unsafe void SetPixel(byte* dataPtr, int x, int y, int width, FLinearColor color)
     {
-        *(FLinearColor*) (dataPtr + ((y * width + x) * 16)) = color; // 16 bytes per pixel (FLinearColor / 4 floats)
+        // The panorama CTexture is labeled PF_A32B32G32R32F. TextureEncoder
+        // therefore reads its four float components in reverse order (ABGR -> RGB).
+        // Do not write an FLinearColor struct directly here: that is RGBA memory and
+        // causes alpha (1.0) to be interpreted as red during HDR/TGA encoding.
+        float* pixel = (float*) (dataPtr + ((y * width + x) * 16));
+        pixel[0] = color.A;
+        pixel[1] = color.B;
+        pixel[2] = color.G;
+        pixel[3] = color.R;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static unsafe FLinearColor GetColorFromCubeMap(byte* cubeDataPtr, CTexture cubeMap, int x, int y)
+    private static unsafe FLinearColor GetColorFromCubeMap(byte* cubeDataPtr, CTexture cubeMap, int x, int y, bool linearizeSrgb = false)
     {
-        int pixelOffset = (y * cubeMap.Width + x); // Base offset for the pixel (x, y)
+        var color = GetColorFromCubeMapRaw(cubeDataPtr, cubeMap, x, y);
+        if (!linearizeSrgb || !IsEightBitSrgbFormat(cubeMap.PixelFormat))
+            return color;
+
+        return new FLinearColor(
+            SrgbToLinear(color.R),
+            SrgbToLinear(color.G),
+            SrgbToLinear(color.B),
+            color.A);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsEightBitSrgbFormat(EPixelFormat format) => format is
+        EPixelFormat.PF_R8G8B8A8 or
+        EPixelFormat.PF_B8G8R8A8 or
+        EPixelFormat.PF_A8R8G8B8;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static float SrgbToLinear(float value)
+    {
+        value = Math.Clamp(value, 0.0f, 1.0f);
+        return value <= 0.04045f
+            ? value / 12.92f
+            : MathF.Pow((value + 0.055f) / 1.055f, 2.4f);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static unsafe FLinearColor GetColorFromCubeMapRaw(byte* cubeDataPtr, CTexture cubeMap, int x, int y)
+    {
+        int pixelOffset = (y * cubeMap.Width + x);
 
         switch (cubeMap.PixelFormat)
         {
             case EPixelFormat.PF_A32B32G32R32F:
-                pixelOffset *= 16; // 16 bytes per pixel (4x float32)
+                pixelOffset *= 16;
                 return new FLinearColor(
-                    *(float*) (cubeDataPtr + pixelOffset + 12), // A
-                    *(float*) (cubeDataPtr + pixelOffset + 8), // B
+                    *(float*) (cubeDataPtr + pixelOffset + 0), // R
                     *(float*) (cubeDataPtr + pixelOffset + 4), // G
-                    *(float*) (cubeDataPtr + pixelOffset + 0) // R
+                    *(float*) (cubeDataPtr + pixelOffset + 8), // B
+                    *(float*) (cubeDataPtr + pixelOffset + 12) // A
                 );
 
             case EPixelFormat.PF_R32G32B32F:
-                pixelOffset *= 12; // 12 bytes per pixel (3x float32)
+                pixelOffset *= 12;
                 return new FLinearColor(
-                    1.0f, // A
-                    *(float*) (cubeDataPtr + pixelOffset + 8), // B
+                    *(float*) (cubeDataPtr + pixelOffset + 0), // R
                     *(float*) (cubeDataPtr + pixelOffset + 4), // G
-                    *(float*) (cubeDataPtr + pixelOffset + 0) // R
+                    *(float*) (cubeDataPtr + pixelOffset + 8), // B
+                    1.0f // A
                 );
 
             case EPixelFormat.PF_FloatRGBA:
-                pixelOffset *= 8; // 8 bytes per pixel (4x half16)
+                pixelOffset *= 8;
                 return new FLinearColor(
-                    (float) *(Half*) (cubeDataPtr + pixelOffset + 6), // A
-                    (float) *(Half*) (cubeDataPtr + pixelOffset + 4), // B
+                    (float) *(Half*) (cubeDataPtr + pixelOffset + 0), // R
                     (float) *(Half*) (cubeDataPtr + pixelOffset + 2), // G
-                    (float) *(Half*) (cubeDataPtr + pixelOffset + 0) // R
+                    (float) *(Half*) (cubeDataPtr + pixelOffset + 4), // B
+                    (float) *(Half*) (cubeDataPtr + pixelOffset + 6) // A
                 );
 
             case EPixelFormat.PF_A16B16G16R16:
-                pixelOffset *= 8; // 8 bytes per pixel (4x half16)
+                pixelOffset *= 8;
                 return new FLinearColor(
-                    (float) *(Half*) (cubeDataPtr + pixelOffset + 0), // A
-                    (float) *(Half*) (cubeDataPtr + pixelOffset + 2), // B
-                    (float) *(Half*) (cubeDataPtr + pixelOffset + 4), // G
-                    (float) *(Half*) (cubeDataPtr + pixelOffset + 6) // R
+                    *(ushort*) (cubeDataPtr + pixelOffset + 0) / 65535.0f, // R
+                    *(ushort*) (cubeDataPtr + pixelOffset + 2) / 65535.0f, // G
+                    *(ushort*) (cubeDataPtr + pixelOffset + 4) / 65535.0f, // B
+                    *(ushort*) (cubeDataPtr + pixelOffset + 6) / 65535.0f // A
                 );
 
             case EPixelFormat.PF_FloatRGB:
-                pixelOffset *= 6; // 6 bytes per pixel (3x half16)
+                pixelOffset *= 6;
                 return new FLinearColor(
-                    1.0f, // A
-                    (float) *(Half*) (cubeDataPtr + pixelOffset + 4), // B
+                    (float) *(Half*) (cubeDataPtr + pixelOffset + 0), // R
                     (float) *(Half*) (cubeDataPtr + pixelOffset + 2), // G
-                    (float) *(Half*) (cubeDataPtr + pixelOffset + 0) // R
+                    (float) *(Half*) (cubeDataPtr + pixelOffset + 4), // B
+                    1.0f // A
                 );
 
             case EPixelFormat.PF_R8G8B8A8:
-                pixelOffset *= 4; // 4 bytes per pixel
+                pixelOffset *= 4;
                 return new FLinearColor(
-                    *(cubeDataPtr + pixelOffset + 3) / 255.0f, // A
-                    *(cubeDataPtr + pixelOffset + 2) / 255.0f, // B
+                    *(cubeDataPtr + pixelOffset + 0) / 255.0f, // R
                     *(cubeDataPtr + pixelOffset + 1) / 255.0f, // G
-                    *(cubeDataPtr + pixelOffset + 0) / 255.0f // R
+                    *(cubeDataPtr + pixelOffset + 2) / 255.0f, // B
+                    *(cubeDataPtr + pixelOffset + 3) / 255.0f // A
                 );
 
             case EPixelFormat.PF_B8G8R8A8:
-                pixelOffset *= 4; // 4 bytes per pixel
+                pixelOffset *= 4;
                 return new FLinearColor(
-                    *(cubeDataPtr + pixelOffset + 3) / 255.0f, // A
-                    *(cubeDataPtr + pixelOffset + 0) / 255.0f, // B
+                    *(cubeDataPtr + pixelOffset + 2) / 255.0f, // R
                     *(cubeDataPtr + pixelOffset + 1) / 255.0f, // G
-                    *(cubeDataPtr + pixelOffset + 2) / 255.0f // R
+                    *(cubeDataPtr + pixelOffset + 0) / 255.0f, // B
+                    *(cubeDataPtr + pixelOffset + 3) / 255.0f // A
                 );
 
             case EPixelFormat.PF_A8R8G8B8:
-                pixelOffset *= 4; // 4 bytes per pixel
+                pixelOffset *= 4;
                 return new FLinearColor(
-                    *(cubeDataPtr + pixelOffset + 0) / 255.0f, // A
-                    *(cubeDataPtr + pixelOffset + 3) / 255.0f, // B
-                    *(cubeDataPtr + pixelOffset + 2) / 255.0f, // G
-                    *(cubeDataPtr + pixelOffset + 1) / 255.0f // R
+                    *(cubeDataPtr + pixelOffset + 2) / 255.0f, // R
+                    *(cubeDataPtr + pixelOffset + 1) / 255.0f, // G
+                    *(cubeDataPtr + pixelOffset + 0) / 255.0f, // B
+                    *(cubeDataPtr + pixelOffset + 3) / 255.0f // A
                 );
 
             case EPixelFormat.PF_R8:
-                float gray8 = *(ushort*) (cubeDataPtr + pixelOffset) / 255.0f;
-                return new FLinearColor(1.0f, gray8, gray8, gray8); // A, B, G, R
+                float gray8 = *(cubeDataPtr + pixelOffset) / 255.0f;
+                return new FLinearColor(gray8, gray8, gray8, 1.0f);
 
             case EPixelFormat.PF_G16:
+                pixelOffset *= 2;
                 float gray16 = *(ushort*) (cubeDataPtr + pixelOffset) / 65535.0f;
-                return new FLinearColor(1.0f, gray16, gray16, gray16); // A, B, G, R
+                return new FLinearColor(gray16, gray16, gray16, 1.0f);
 
             case EPixelFormat.PF_G16R16:
+                pixelOffset *= 4;
                 return new FLinearColor(
-                    1.0f, // A
+                    *(ushort*) (cubeDataPtr + pixelOffset + 0) / 65535.0f, // R
+                    *(ushort*) (cubeDataPtr + pixelOffset + 2) / 65535.0f, // G
                     0.0f, // B
-                    *(ushort*) (cubeDataPtr + pixelOffset + 0) / 65535.0f, // G
-                    *(ushort*) (cubeDataPtr + pixelOffset + 2) / 65535.0f // R
+                    1.0f // A
                 );
 
             default:
