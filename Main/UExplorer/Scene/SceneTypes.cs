@@ -222,6 +222,65 @@ public sealed class SceneDecal : SceneObject
     public float FadeScreenSize { get; set; } = 0.01f;
 }
 
+public sealed class SceneCapture : SceneObject
+{
+    public bool IsCube { get; set; }
+    public CUE4Parse.UE4.Assets.Exports.UObject? TextureTarget { get; set; }
+    public float FovAngle { get; set; } = 90f;
+    public string ProjectionType { get; set; } = "Perspective";
+    public float OrthoWidth { get; set; } = 512f;
+    public string CaptureSource { get; set; } = "SCS_SceneColorHDR";
+    public string PrimitiveRenderMode { get; set; } = "PRM_RenderScenePrimitives";
+    public string CompositeMode { get; set; } = "SCCM_Overwrite";
+    public bool CaptureEveryFrame { get; set; } = true;
+    public bool CaptureOnMovement { get; set; } = true;
+    public bool AlwaysPersistRenderingState { get; set; }
+    public bool UseRayTracingIfEnabled { get; set; }
+    public bool ConsiderUnrenderedOpaquePixelAsFullyTranslucent { get; set; }
+    public bool UseShowOnlyList { get; set; }
+    public float MaxViewDistanceOverride { get; set; } = -1f;
+    public int CaptureSortPriority { get; set; }
+    public float PostProcessBlendWeight { get; set; } = 1f;
+    public Dictionary<string, object?> PostProcessSettings { get; } = new(StringComparer.OrdinalIgnoreCase);
+    public List<(string ShowFlagName, bool Enabled)> ShowFlagSettings { get; } = [];
+    public float? CustomNearClippingPlane { get; set; }
+    public bool UseCustomProjectionMatrix { get; set; }
+    public bool EnableClipPlane { get; set; }
+    public Vector3 ClipPlaneBase { get; set; }
+    public Vector3 ClipPlaneNormal { get; set; } = Vector3.UnitZ;
+}
+
+public sealed class SceneCamera : SceneObject
+{
+    public bool IsCineCamera { get; set; }
+    public float FieldOfView { get; set; } = 90f;
+    public float AspectRatio { get; set; } = 1.777778f;
+    public bool ConstrainAspectRatio { get; set; }
+    public string ProjectionMode { get; set; } = "Perspective";
+    public float OrthoWidth { get; set; } = 512f;
+    public float OrthoNearClipPlane { get; set; }
+    public float OrthoFarClipPlane { get; set; } = 2097152f;
+    public bool UsePawnControlRotation { get; set; }
+    public float PostProcessBlendWeight { get; set; } = 1f;
+    public Dictionary<string, object?> PostProcessSettings { get; } = new(StringComparer.OrdinalIgnoreCase);
+    // CineCamera filmback / lens / focus settings
+    public float SensorWidth { get; set; } = 23.76f;
+    public float SensorHeight { get; set; } = 13.365f;
+    public float SqueezeFactor { get; set; } = 1f;
+    public float MinFocalLength { get; set; } = 4f;
+    public float MaxFocalLength { get; set; } = 1000f;
+    public float MinFStop { get; set; } = 1.2f;
+    public float MaxFStop { get; set; } = 22f;
+    public int DiaphragmBladeCount { get; set; } = 7;
+    public float CurrentFocalLength { get; set; } = 35f;
+    public float CurrentAperture { get; set; } = 2.8f;
+    public string FocusMethod { get; set; } = "DoNotOverride";
+    public float ManualFocusDistance { get; set; } = 100000f;
+    public float FocusOffset { get; set; }
+    public bool SmoothFocusChanges { get; set; }
+    public float FocusSmoothingInterpSpeed { get; set; } = 8f;
+}
+
 public sealed class SceneHeightFog : SceneObject
 {
     public float FogDensity { get; set; } = 0.02f;
@@ -363,6 +422,9 @@ public static class SceneObjectExtensions
             SceneRectLight rl => CopyRectLight(rl),
             SceneDirectionalLight dl => CopyDirectionalLight(dl),
             SceneSkyLight sky => CopySkyLight(sky),
+            SceneDecal dec => CopyDecal(dec),
+            SceneCapture cap => CopyCapture(cap),
+            SceneCamera cam => CopyCamera(cam),
             SceneHeightFog fog => CopyHeightFog(fog),
             SceneLandscape land => CopyLandscape(land),
             _ => new SceneObject()
@@ -504,6 +566,80 @@ public static class SceneObjectExtensions
         dst.SkyDistanceThreshold = src.SkyDistanceThreshold;
         dst.LowerHemisphereColor = src.LowerHemisphereColor;
         dst.Cubemap = src.Cubemap;
+        return dst;
+    }
+
+    private static SceneDecal CopyDecal(SceneDecal src) => new()
+    {
+        DecalMaterial = src.DecalMaterial,
+        DecalSize = src.DecalSize,
+        SortOrder = src.SortOrder,
+        FadeScreenSize = src.FadeScreenSize
+    };
+
+    private static SceneCapture CopyCapture(SceneCapture src)
+    {
+        var dst = new SceneCapture
+        {
+            IsCube = src.IsCube,
+            TextureTarget = src.TextureTarget,
+            FovAngle = src.FovAngle,
+            ProjectionType = src.ProjectionType,
+            OrthoWidth = src.OrthoWidth,
+            CaptureSource = src.CaptureSource,
+            PrimitiveRenderMode = src.PrimitiveRenderMode,
+            CompositeMode = src.CompositeMode,
+            CaptureEveryFrame = src.CaptureEveryFrame,
+            CaptureOnMovement = src.CaptureOnMovement,
+            AlwaysPersistRenderingState = src.AlwaysPersistRenderingState,
+            UseRayTracingIfEnabled = src.UseRayTracingIfEnabled,
+            ConsiderUnrenderedOpaquePixelAsFullyTranslucent = src.ConsiderUnrenderedOpaquePixelAsFullyTranslucent,
+            UseShowOnlyList = src.UseShowOnlyList,
+            MaxViewDistanceOverride = src.MaxViewDistanceOverride,
+            CaptureSortPriority = src.CaptureSortPriority,
+            PostProcessBlendWeight = src.PostProcessBlendWeight,
+            CustomNearClippingPlane = src.CustomNearClippingPlane,
+            UseCustomProjectionMatrix = src.UseCustomProjectionMatrix,
+            EnableClipPlane = src.EnableClipPlane,
+            ClipPlaneBase = src.ClipPlaneBase,
+            ClipPlaneNormal = src.ClipPlaneNormal
+        };
+        foreach (var kv in src.PostProcessSettings) dst.PostProcessSettings[kv.Key] = kv.Value;
+        dst.ShowFlagSettings.AddRange(src.ShowFlagSettings);
+        return dst;
+    }
+
+    private static SceneCamera CopyCamera(SceneCamera src)
+    {
+        var dst = new SceneCamera
+        {
+            IsCineCamera = src.IsCineCamera,
+            FieldOfView = src.FieldOfView,
+            AspectRatio = src.AspectRatio,
+            ConstrainAspectRatio = src.ConstrainAspectRatio,
+            ProjectionMode = src.ProjectionMode,
+            OrthoWidth = src.OrthoWidth,
+            OrthoNearClipPlane = src.OrthoNearClipPlane,
+            OrthoFarClipPlane = src.OrthoFarClipPlane,
+            UsePawnControlRotation = src.UsePawnControlRotation,
+            PostProcessBlendWeight = src.PostProcessBlendWeight,
+            SensorWidth = src.SensorWidth,
+            SensorHeight = src.SensorHeight,
+            SqueezeFactor = src.SqueezeFactor,
+            MinFocalLength = src.MinFocalLength,
+            MaxFocalLength = src.MaxFocalLength,
+            MinFStop = src.MinFStop,
+            MaxFStop = src.MaxFStop,
+            DiaphragmBladeCount = src.DiaphragmBladeCount,
+            CurrentFocalLength = src.CurrentFocalLength,
+            CurrentAperture = src.CurrentAperture,
+            FocusMethod = src.FocusMethod,
+            ManualFocusDistance = src.ManualFocusDistance,
+            FocusOffset = src.FocusOffset,
+            SmoothFocusChanges = src.SmoothFocusChanges,
+            FocusSmoothingInterpSpeed = src.FocusSmoothingInterpSpeed
+        };
+        foreach (var kv in src.PostProcessSettings) dst.PostProcessSettings[kv.Key] = kv.Value;
         return dst;
     }
 

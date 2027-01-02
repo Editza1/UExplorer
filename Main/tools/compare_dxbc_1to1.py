@@ -299,9 +299,9 @@ class FxcHlslSynthesizer:
             v, ch = get_in("", 0.0)
             st, dt = n.get("st", 1), n.get("dt", 2)
             if st == 1 and dt == 2:
-                expr = f"float4({v}.xyz * Prim_Scale.xyz, {v}.w)"
+                expr = f"float4({v}.x * Prim_L2W0.xyz + {v}.y * Prim_L2W1.xyz + {v}.z * Prim_L2W2.xyz, {v}.w)"
             elif st == 2 and dt == 1:
-                expr = f"float4({v}.xyz * Prim_InvScale.xyz, {v}.w)"
+                expr = f"float4({v}.x * Prim_W2L0.xyz + {v}.y * Prim_W2L1.xyz + {v}.z * Prim_W2L2.xyz, {v}.w)"
             else:
                 expr = v
         elif c in ("UMaterialExpressionVertexNormalWS", "UMaterialExpressionPixelNormalWS"):
@@ -343,6 +343,8 @@ class FxcHlslSynthesizer:
             prop_id = int(n.get("prop", 0))
             if prop_id in (0, 3):
                 expr = "float4(View_ViewSizeAndInvSize.xy, 0.0f, 0.0f)"; ch = 2
+            elif prop_id == 2:
+                expr = "float4(1.0f, 1.0f, 0.0f, 0.0f)"; ch = 2
             elif prop_id == 19:
                 expr = "View_RealTime.xxxx"; ch = 1
             else:
@@ -380,6 +382,14 @@ class FxcHlslSynthesizer:
             stid = int(n.get("stid", 14))
             if stid in (1, 13):
                 expr = "float4(200.0f,200.0f,200.0f,200.0f)"; ch = 4
+            elif stid == 8:
+                wn_reg = next((r for r, v in self.mat.get("PsTextureSlots", {}).items() if v == "__SceneWorldNormal__"), "")
+                if not wn_reg:
+                    wn_reg = next((r for r, v in self.active_tex_slots.items() if v == "__SceneWorldNormal__"), "t3")
+                self.active_tex_slots.setdefault(wn_reg, "__SceneWorldNormal__")
+                var_s = f"texsamp_{nid}"
+                self.lines.append(f"    float4 {var_s} = Tex_{wn_reg}.Sample(Samp0, ({uv_v}).xy);")
+                expr = f"float4({var_s}.xyz * 2.0f - 1.0f, {var_s}.w)"; ch = 4
             else:
                 loose = self.mat.get("PsLooseTextureRegs", ["t3"])
                 t_reg = (loose[0] if loose else "t3") if stid == 14 else "t0"
@@ -479,11 +489,73 @@ class FxcHlslSynthesizer:
             a, ca = get_in("A", 0.0); b, cb = get_in("B", 0.0)
             lanes = max(ca, cb); sw = "xyzw"[:max(1, lanes)]
             expr = f"distance(({a}).{sw}, ({b}).{sw}).xxxx"; ch = 1
+        elif c == "UMaterialExpressionLength":
+            a, ca = get_in("", 0.0)
+            sw = "xyzw"[:max(1, ca)]
+            expr = f"length(({a}).{sw}).xxxx"; ch = 1
+        elif c == "UMaterialExpressionSmoothStep":
+            mn, _ = get_in("Min", n.get("cmin", 0.0))
+            mx, _ = get_in("Max", n.get("cmax", 1.0))
+            val, cv = get_in("Value", n.get("cval", 0.0))
+            expr = f"smoothstep({mn}, {mx}, {val})"; ch = cv
         elif c == "UMaterialExpressionPanner":
             coord, _ = get_in("Coordinate", 0.0) if has_in("Coordinate") else ("float4(inp.UV0.xy,0,0)", 2)
             t, _ = get_in("Time", 0.0) if has_in("Time") else ("View_RealTime.zzzz", 1)
             spd, _ = get_in("Speed", 0.0) if has_in("Speed") else (f"float4({self._f(n.get('sx',0.0))},{self._f(n.get('sy',0.0))},0,0)", 2)
             expr = f"float4(({coord}).xy + ({t}).x * ({spd}).xy, 0.0f, 0.0f)"; ch = 2
+        elif c == "UMaterialExpressionReroute":
+            expr, ch = get_in("Input", 0.0)
+        elif c == "UMaterialExpressionDeriveNormalZ":
+            xy, _ = get_in("InXY", 0.0)
+            expr = f"float4(({xy}).xy, sqrt(saturate(1.0f - dot(({xy}).xy, ({xy}).xy))), 0.0f)"; ch = 3
+        elif c == "UMaterialExpressionInverseLinearInterpolate":
+            a, ca = get_in("A", n.get("ca", 0.0))
+            b, cb = get_in("B", n.get("cb", 1.0))
+            v, cv = get_in("Value", n.get("cv", 0.0))
+            ch = max(ca, cb, cv)
+            raw_t = f"((({v}) - ({a})) / (({b}) - ({a})))"
+            expr = f"saturate({raw_t})" if n.get("clamp", False) else raw_t
+        elif c == "UMaterialExpressionSign":
+            a, ch = get_in("", 0.0)
+            expr = f"sign({a})"
+        elif c == "UMaterialExpressionExponential2":
+            a, ch = get_in("", 0.0)
+            expr = f"exp2({a})"
+        elif c == "UMaterialExpressionExponential":
+            a, ch = get_in("", 0.0)
+            expr = f"exp({a})"
+        elif c == "UMaterialExpressionLogarithm":
+            a, ch = get_in("", 1.0)
+            expr = f"log(max({a}, 1e-12f))"
+        elif c == "UMaterialExpressionLogarithm10":
+            a, ch = get_in("X", 1.0)
+            expr = f"log10(max({a}, 1e-12f))"
+        elif c == "UMaterialExpressionArccosine":
+            a, ch = get_in("", 0.0)
+            expr = f"acos(clamp({a}, -1.0f, 1.0f))"
+        elif c == "UMaterialExpressionArccosineFast":
+            a, ch = get_in("", 0.0)
+            self._uses_acos_fast = True
+            expr = f"float4(ue_acosFast({a}.x), ue_acosFast({a}.y), ue_acosFast({a}.z), ue_acosFast({a}.w))"
+        elif c == "UMaterialExpressionArctangent2Fast":
+            yv, c0 = get_in("Y", 0.0)
+            xv, c1 = get_in("X", 1.0)
+            ch = max(c0, c1)
+            self._uses_atan2_fast = True
+            expr = f"float4(ue_atan2Fast({yv}.x, {xv}.x), ue_atan2Fast({yv}.y, {xv}.y), ue_atan2Fast({yv}.z, {xv}.z), ue_atan2Fast({yv}.w, {xv}.w))"
+        elif c == "UMaterialExpressionSphereMask":
+            av, c0 = get_in("A", 0.0)
+            bv, c1 = get_in("B", 0.0)
+            rv, _ = get_in("Radius", n.get("rad", 256.0))
+            hv, _ = get_in("Hardness", n.get("hard", 100.0) * 0.01)
+            vch = max(c0, c1)
+            sw = {1: "x", 2: "xy", 3: "xyz"}.get(vch, "xyzw")
+            expr = f"saturate((1.0f - length(({av}).{sw} - ({bv}).{sw}) * (1.0f / max(1e-5f, ({rv}).x))) * (1.0f / max(1.0f - ({hv}).x, 1e-5f))).xxxx"
+            ch = 1
+        elif c == "UMaterialExpressionReflectionVectorWS":
+            nrm, _ = get_in("CustomWorldNormal", 0.0) if has_in("CustomWorldNormal") else ("float4(inp.TangZ.xyz,0)", 3)
+            nv = f"normalize(({nrm}).xyz)" if n.get("norm", False) else f"({nrm}).xyz"
+            expr = f"float4((2.0f * dot({nv}, View_CamDir.xyz) * {nv}) - View_CamDir.xyz, 0.0f)"; ch = 3
         elif c == "UMaterialExpressionDesaturation":
             a, _ = get_in("Input", 0.0)
             lf = n.get("luma", [0.3, 0.59, 0.11])
@@ -506,6 +578,9 @@ class FxcHlslSynthesizer:
             a, ch = get_in("", 0.0); expr = f"abs({a})"
         elif c == "UMaterialExpressionOneMinus":
             a, ch = get_in("", 0.0); expr = f"(1.0f - ({a}))"
+        elif c == "UMaterialExpressionConstantBiasScale":
+            a, ch = get_in("", 0.0)
+            expr = f"((({a}) + {self._f(n.get('bias', 1.0))}) * {self._f(n.get('scale', 0.5))})"
         elif c == "UMaterialExpressionFrac":
             a, ch = get_in("", 0.0); expr = f"frac({a})"
         elif c == "UMaterialExpressionFloor":
@@ -627,6 +702,12 @@ class FxcHlslSynthesizer:
             "    float4 Prim_ObjPos;",
             "    float4 Prim_Scale;",
             "    float4 Prim_InvScale;",
+            "    float4 Prim_L2W0;",
+            "    float4 Prim_L2W1;",
+            "    float4 Prim_L2W2;",
+            "    float4 Prim_W2L0;",
+            "    float4 Prim_W2L1;",
+            "    float4 Prim_W2L2;",
             "};",
             "cbuffer MaterialCB : register(b2) {",
             f"    float4 MatCB[{cb_count}];",
@@ -648,13 +729,15 @@ class FxcHlslSynthesizer:
             "struct VSOutput {",
             "    float4 SvPos : SV_Position;",
             "};",
+            "static float ue_acosFast(float x) { float ax = abs(x); float s = (((-0.0187293f * ax + 0.0742610f) * ax - 0.2121144f) * ax + 1.5707288f) * sqrt(max(1.0f - ax, 0.0f)); return x >= 0.0f ? s : (3.14159265f - s); }",
+            "static float ue_atan2Fast(float y, float x) { float ax = abs(x), ay = abs(y); float t0 = max(ax, ay), t1 = min(ax, ay); float t3 = t0 > 0.0f ? (t1 / t0) : 0.0f; float t4 = t3 * t3; float p = ((0.0872929f * t4 - 0.301895f) * t4 + 1.0f) * t3; p = ay > ax ? (1.57079633f - p) : p; p = x < 0.0f ? (3.14159265f - p) : p; return y < 0.0f ? -p : p; }",
             "VSOutput VSMain(VSInput inp) {",
             "    VSOutput outp;",
         ]
         # Note Texture2D.Sample isn't allowed in VS; convert .Sample -> .SampleLevel(..., 0)
         vs_lines = [ln.replace(".Sample(Samp0,", ".SampleLevel(Samp0,").replace(");", ", 0.0);") if ".Sample(Samp0," in ln else ln for ln in self.lines]
         body = vs_lines + [
-            f"    float3 wpos = inp.LocalPos.xyz * Prim_Scale.xyz + Prim_ObjPos.xyz;",
+            f"    float3 wpos = inp.LocalPos.x * Prim_L2W0.xyz + inp.LocalPos.y * Prim_L2W1.xyz + inp.LocalPos.z * Prim_L2W2.xyz + Prim_ObjPos.xyz;",
             f"    float3 offset = ({wpo_expr}).xyz;",
             "    outp.SvPos = float4(wpos + offset + View_PreViewTranslation.xyz, 1.0);",
             "    return outp;",
@@ -729,6 +812,12 @@ class FxcHlslSynthesizer:
             "    float4 Prim_ObjPos;",
             "    float4 Prim_Scale;",
             "    float4 Prim_InvScale;",
+            "    float4 Prim_L2W0;",
+            "    float4 Prim_L2W1;",
+            "    float4 Prim_L2W2;",
+            "    float4 Prim_W2L0;",
+            "    float4 Prim_W2L1;",
+            "    float4 Prim_W2L2;",
             "};",
             "cbuffer MaterialCB : register(b2) {",
             f"    float4 MatCB[{cb_count}];",
@@ -759,6 +848,8 @@ class FxcHlslSynthesizer:
             "    float4 o4 : SV_Target4;",
             "    float4 o5 : SV_Target5;",
             "};",
+            "static float ue_acosFast(float x) { float ax = abs(x); float s = (((-0.0187293f * ax + 0.0742610f) * ax - 0.2121144f) * ax + 1.5707288f) * sqrt(max(1.0f - ax, 0.0f)); return x >= 0.0f ? s : (3.14159265f - s); }",
+            "static float ue_atan2Fast(float y, float x) { float ax = abs(x), ay = abs(y); float t0 = max(ax, ay), t1 = min(ax, ay); float t3 = t0 > 0.0f ? (t1 / t0) : 0.0f; float t4 = t3 * t3; float p = ((0.0872929f * t4 - 0.301895f) * t4 + 1.0f) * t3; p = ay > ax ? (1.57079633f - p) : p; p = x < 0.0f ? (3.14159265f - p) : p; return y < 0.0f ? -p : p; }",
             "PSOutput PSMain(PSInput inp) {",
             "    PSOutput outp;",
             "    outp.o0 = 0; outp.o1 = 0; outp.o2 = 0; outp.o3 = 0; outp.o4 = 0; outp.o5 = 0;",
@@ -1060,7 +1151,7 @@ def _compile_fxc_asm(hlsl_src: str, profile: str, entry: str, fxc_path: str) -> 
         return fc_txt
 
 
-def _apply_view_cb_remap(asm_text: str, view_slot: int, remap: Optional[dict]) -> str:
+def _apply_view_cb_remap(asm_text: str, view_slot: int, remap: Optional[dict], eng_ver: str = "") -> str:
     if not remap or view_slot < 0 or not asm_text:
         return asm_text
     eff_remap = remap
@@ -1068,8 +1159,20 @@ def _apply_view_cb_remap(asm_text: str, view_slot: int, remap: Optional[dict]) -
         # LWC ViewTilePosition (cb[60] UE5.0, cb[64] UE5.1, cb[125] UE5.7+) is a tile offset (0 here),
         # never PreViewTranslation (70) or WorldCameraOrigin (67).
         eff_remap = {k: v for k, v in remap.items() if not (k in ("60", "64", "125") and v in (67, 70))}
-    pat = re.compile(rf"\bcb{view_slot}\[(\d+)\]")
-    return pat.sub(lambda m: f"cb{view_slot}[{eff_remap.get(m.group(1), m.group(1))}]", asm_text)
+    ev = eng_ver.upper()
+    def _sub(m):
+        old_s = m.group(1)
+        new_i = eff_remap.get(old_s, old_s)
+        sw = m.group(2) or ""
+        if sw:
+            old_i = int(old_s)
+            ni = int(new_i)
+            y_to_z = (ev == "GAME_UE5_0" and ((old_i == 130 and ni == 135) or (old_i == 137 and ni == 142))) or (ev == "GAME_UE5_1" and old_i == 143 and ni == 142)
+            if y_to_z:
+                sw = "." + "".join("z" if ch == "y" else ch for ch in sw[1:])
+        return f"cb{view_slot}[{new_i}]{sw}"
+    pat = re.compile(rf"\bcb{view_slot}\[(\d+)\](\.[xyzw]+)?")
+    return pat.sub(_sub, asm_text)
 
 
 def compare_offline_fxc(d: str, exe_path: str = DEFAULT_TRANSLATOR, fxc_path: str = DEFAULT_FXC, verbose: bool = True) -> Tuple[float, str]:
@@ -1082,6 +1185,10 @@ def compare_offline_fxc(d: str, exe_path: str = DEFAULT_TRANSLATOR, fxc_path: st
     remap = dict(mat["ViewCbRemap"]) if mat.get("ViewCbRemap") else None
     if remap and remap.get("139") == 140 and remap.get("141") == 142 and "140" not in remap:
         remap["140"] = 141
+    elif str(mat.get("EngineVersion", "")) in ("GAME_UE5_7", "GAME_UE5_8"):
+        remap = dict(remap) if remap else {}
+        for k_s, v_i in (("77", 62), ("82", 65), ("89", 70), ("126", 67), ("156", 132), ("157", 133), ("178", 152)):
+            remap.setdefault(k_s, v_i)
     elif (not remap or remap.get("129") == 134) and str(mat.get("EngineVersion", "")) == "GAME_UE4_23":
         remap = {
             "40": 44, "41": 45, "42": 46, "43": 47,
@@ -1091,13 +1198,21 @@ def compare_offline_fxc(d: str, exe_path: str = DEFAULT_TRANSLATOR, fxc_path: st
             "129": 139, "130": 140, "131": 141,
             "132": 142, "133": 143, "134": 144, "135": 145,
         }
-    pak_asm_remapped = _apply_view_cb_remap(raw_pak_asm, int(mat.get("PsViewCbSlot", -1)), remap)
+    eng_ver = str(mat.get("EngineVersion", ""))
+    if remap:
+        if eng_ver.upper() == "GAME_UE5_0":
+            for k, v in (("68", 66), ("127", 132), ("151", 183)):
+                remap.setdefault(k, v)
+        elif eng_ver.upper() in ("GAME_UE5_7", "GAME_UE5_8"):
+            for k, v in (("82", 65), ("89", 70), ("126", 67), ("156", 132), ("157", 133), ("178", 152)):
+                remap.setdefault(k, v)
+    pak_asm_remapped = _apply_view_cb_remap(raw_pak_asm, int(mat.get("PsViewCbSlot", -1)), remap, eng_ver)
     pak_lines = pak_asm_remapped.splitlines()
-    pak_sig, pak_insts = parse_asm(pak_lines)
-    pak_vm = DxbcVM(mat, pak_sig, pak_insts)
+    pak_sig, pak_insts, pak_icb = parse_asm(pak_lines, return_icb=True)
+    pak_vm = DxbcVM(mat, pak_sig, pak_insts, icb_rows=pak_icb)
     if remap and mat.get("VertexShaderAsm"):
         mat = dict(mat)
-        mat["VertexShaderAsm"] = _apply_view_cb_remap(mat["VertexShaderAsm"], int(mat.get("VsViewCbSlot", -1)), remap)
+        mat["VertexShaderAsm"] = _apply_view_cb_remap(mat["VertexShaderAsm"], int(mat.get("VsViewCbSlot", -1)), remap, eng_ver)
 
     with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
         tmp_json = tf.name
@@ -1114,8 +1229,8 @@ def compare_offline_fxc(d: str, exe_path: str = DEFAULT_TRANSLATOR, fxc_path: st
     synth = FxcHlslSynthesizer(graph, mat)
     hlsl_src, fxc_meta = synth.build_ps_hlsl(has_tc12=has_tc12)
     fxc_asm = _compile_fxc_asm(hlsl_src, "ps_5_0", "PSMain", fxc_path)
-    fxc_sig, fxc_insts = parse_asm(fxc_asm.splitlines())
-    fxc_vm = DxbcVM(fxc_meta, fxc_sig, fxc_insts)
+    fxc_sig, fxc_insts, fxc_icb = parse_asm(fxc_asm.splitlines(), return_icb=True)
+    fxc_vm = DxbcVM(fxc_meta, fxc_sig, fxc_insts, icb_rows=fxc_icb)
 
     vs_hlsl, vs_meta = synth.build_vs_hlsl()
     fxc_vs_vm = None
@@ -1123,8 +1238,8 @@ def compare_offline_fxc(d: str, exe_path: str = DEFAULT_TRANSLATOR, fxc_path: st
     fxc_vs_sig = {}
     if vs_hlsl:
         vs_asm = _compile_fxc_asm(vs_hlsl, "vs_5_0", "VSMain", fxc_path)
-        fxc_vs_sig, fxc_vs_insts = parse_asm(vs_asm.splitlines())
-        fxc_vs_vm = DxbcVM(vs_meta, fxc_vs_sig, fxc_vs_insts, is_vs=True)
+        fxc_vs_sig, fxc_vs_insts, fxc_vs_icb = parse_asm(vs_asm.splitlines(), return_icb=True)
+        fxc_vs_vm = DxbcVM(vs_meta, fxc_vs_sig, fxc_vs_insts, is_vs=True, icb_rows=fxc_vs_icb)
         for ln in vs_asm.splitlines():
             if ln.strip().startswith("dcl_output_siv") and "position" in ln:
                 fxc_vs_sv = ln.strip().split()[1].split(".")[0].split(",")[0]
@@ -1208,12 +1323,23 @@ def compare_offline_fxc(d: str, exe_path: str = DEFAULT_TRANSLATOR, fxc_path: st
             pak_run_env["view_cb"] = vcb_lf
         elif "MD_DeferredDecal" in dom and int(mat.get("PsMaterialCbSlot", -1)) != 0 and int(mat.get("PsViewCbSlot", 0)) != 0:
             pak_run_env["extra_cbs"] = dict(pak_run_env.get("extra_cbs", {}))
-            pak_run_env["extra_cbs"]["cb0"] = {
-                0: [0.0, 0.0, 2.0 / 1920.0, 0.0], 1: [0.0, 2.0 / 1080.0, 0.0, 0.0],
-                2: [0.0, 0.0, 0.0, 0.0], 3: [0.0, -1.0, -1.0, 1.0],
-                4: [1.0, 0.0, 0.0, 0.0], 5: [0.0, 1.0, 0.0, 0.0], 6: [0.0, 0.0, 1.0, 0.0],
-                13: [1.0, 0.0, 0.0, 0.0],
-            }
+            if "cb0[14]" in pak_asm_remapped:
+                pak_run_env["extra_cbs"]["cb0"] = {
+                    0: [0.0, 0.0, 0.0, 0.0],
+                    1: [0.0, 0.0, 2.0 / 1920.0, 0.0], 2: [0.0, 2.0 / 1080.0, 0.0, 0.0],
+                    3: [0.0, 0.0, 0.0, 0.0], 4: [0.0, -1.0, -1.0, 1.0],
+                    5: [1.0, 0.0, 0.0, 0.0], 6: [0.0, 1.0, 0.0, 0.0], 7: [0.0, 0.0, 1.0, 0.0],
+                    13: [1.0, 1.0, 0.0, 0.0],
+                    14: [1.0, 1.0, 0.0, 0.0],
+                }
+            else:
+                pak_run_env["extra_cbs"]["cb0"] = {
+                    0: [0.0, 0.0, 2.0 / 1920.0, 0.0], 1: [0.0, 2.0 / 1080.0, 0.0, 0.0],
+                    2: [0.0, 0.0, 0.0, 0.0], 3: [0.0, -1.0, -1.0, 1.0],
+                    4: [1.0, 0.0, 0.0, 0.0], 5: [0.0, 1.0, 0.0, 0.0], 6: [0.0, 0.0, 1.0, 0.0],
+                    13: [1.0, 1.0, 0.0, 0.0],
+                    14: [1.0, 1.0, 0.0, 0.0],
+                }
         if water:
             pak_run_env["struct_buffers"] = {water[1]: {0: [0., 4., 200., 0.]}, water[2]: {2*i: w for i, w in enumerate(waves)}}
         if is_rvt_out and "view_cb" in pak_run_env:
@@ -1227,11 +1353,18 @@ def compare_offline_fxc(d: str, exe_path: str = DEFAULT_TRANSLATOR, fxc_path: st
         # Actually use DxbcVM directly with cb1 overridden through mpc_cbs slot trick:
         fxc_env = make_fxc_env(pak_env, fxc_meta, fxc_sig)
         fxc_env["sample_fn"] = _make_wrapped_sample_fn(pak_env["sample_fn"], fxc_tex_map, clamp_names, False, mat.get("Textures"))
-        fxc_vm.mpc_cbs["cb1"] = [
+        sc = pak_env["obj_scale"]
+        isc = [1.0 / sc[c] for c in range(3)]
+        l2w = pak_env.get("l2w") or [[sc[0], 0.0, 0.0], [0.0, sc[1], 0.0], [0.0, 0.0, sc[2]]]
+        w2l = pak_env.get("w2l") or [[isc[0], 0.0, 0.0], [0.0, isc[1], 0.0], [0.0, 0.0, isc[2]]]
+        prim_cb = [
             pak_env["obj_pos"] + [1.0],
-            pak_env["obj_scale"] + [0.0],
-            [1.0 / pak_env["obj_scale"][c] for c in range(3)] + [0.0],
+            sc + [0.0],
+            isc + [0.0],
+            l2w[0] + [0.0], l2w[1] + [0.0], l2w[2] + [0.0],
+            w2l[0] + [0.0], w2l[1] + [0.0], w2l[2] + [0.0],
         ]
+        fxc_vm.mpc_cbs["cb1"] = prim_cb
         f_out = fxc_vm.run(fxc_env)
 
         if is_rvt_out:
@@ -1282,10 +1415,10 @@ def compare_offline_fxc(d: str, exe_path: str = DEFAULT_TRANSLATOR, fxc_path: st
                 for c in range(4):
                     rec(f"o5_CustomData[{c}]", p_out["o5"][c], f_out.get("o5", [0]*4)[c], idx)
         pak_wpo = None
+        vs_clamp = set(clamp_names)
         if "MD_UI" not in dom and "MD_PostProcess" not in dom and "MD_LightFunction" not in dom:
             pak_vs_env = dict(pak_env)
             pak_vs_slots = dict(mat.get("VsTextureSlots", {}))
-            vs_clamp = set(clamp_names)
             for t_slot, sampler_src in mat.get("VsTextureSamplerSources", {}).items():
                 if "Clamp" in str(sampler_src):
                     t_name = pak_vs_slots.get(t_slot, "")
@@ -1293,29 +1426,27 @@ def compare_offline_fxc(d: str, exe_path: str = DEFAULT_TRANSLATOR, fxc_path: st
                         vs_clamp.add(t_name)
             pak_vs_env["sample_fn"] = _make_wrapped_sample_fn(pak_env["sample_fn"], pak_vs_slots, vs_clamp, True)
             pak_wpo = eval_vs_wpo(mat, pak_vs_env)
-        if pak_wpo is not None and any(abs(v) > 1e-3 for v in pak_wpo):
+        if fxc_vs_vm is not None or (pak_wpo is not None and any(abs(v) > 1e-3 for v in pak_wpo)):
+            pw = pak_wpo if pak_wpo is not None else [0.0, 0.0, 0.0]
             if fxc_vs_vm is None:
                 for c in range(3):
-                    rec(f"WPO[{c}]", pak_wpo[c], 0.0, idx)
+                    rec(f"WPO[{c}]", pw[c], 0.0, idx)
             else:
                 v_env = make_fxc_env(pak_env, vs_meta, fxc_vs_sig)
                 v_env["sample_fn"] = _make_wrapped_sample_fn(pak_env["sample_fn"], vs_meta["VsTextureSlots"], vs_clamp, True)
-                local_pos = [(pak_env["wpos"][c] - pak_env["obj_pos"][c]) / pak_env["obj_scale"][c] for c in range(3)] + [1.0]
+                rel = [pak_env["wpos"][c] - pak_env["obj_pos"][c] for c in range(3)]
+                local_pos = [rel[0] * w2l[0][c] + rel[1] * w2l[1][c] + rel[2] * w2l[2][c] for c in range(3)] + [1.0]
                 for reg, (sem, _) in fxc_vs_sig.items():
                     if sem == "ATTRIBUTE":
                         v_env["inputs"][reg] = local_pos
-                fxc_vs_vm.mpc_cbs["cb1"] = [
-                    pak_env["obj_pos"] + [1.0],
-                    pak_env["obj_scale"] + [0.0],
-                    [1.0 / pak_env["obj_scale"][c] for c in range(3)] + [0.0],
-                ]
+                fxc_vs_vm.mpc_cbs["cb1"] = prim_cb
                 vs_out = fxc_vs_vm.run(v_env)
                 sv = vs_out.get(fxc_vs_sv, [0, 0, 0, 1])
                 pre_v = pak_env["view_cb"][70]
                 twpos = [pak_env["wpos"][c] + pre_v[c] for c in range(3)]
                 fxc_wpo = [sv[c] - twpos[c] for c in range(3)]
                 for c in range(3):
-                    rec(f"WPO[{c}]", pak_wpo[c], fxc_wpo[c], idx)
+                    rec(f"WPO[{c}]", pw[c], fxc_wpo[c], idx)
         if verbose:
             print(f"Sample {idx}: PAK o0={tuple(round(x,4) for x in p_out.get('o0',[0]*4)[:3])} | FXC o0={tuple(round(x,4) for x in f_out.get('o0',[0]*4)[:3])}")
     if verbose:
@@ -2152,7 +2283,15 @@ def _build_ue5_env(
         "ScreenToTranslatedWorld",
     ):
         for r in range(4):
-            row = [0.0, 0.0, 1.0, 0.0] if (r == 3 and m_name in ("ViewToClip", "ViewToClipNoAA")) else i4[r]
+            if m_name == "RelativeWorldToClip":
+                row = [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [pre_view[0], pre_view[1], 0.0, pre_view[2]],
+                ][r]
+            else:
+                row = [0.0, 0.0, 1.0, 0.0] if (r == 3 and m_name in ("ViewToClip", "ViewToClipNoAA")) else i4[r]
             _set_view_member(view_cb, offsets, m_name, row, r)
 
     _set_view_member(view_cb, offsets, "ViewForward", [1.0, 1.0, 1.0, 1.0] if is_ui_dom else [0.0, 1.0, 0.0, 0.0])
@@ -2176,6 +2315,7 @@ def _build_ue5_env(
     _set_view_member(view_cb, offsets, "ScreenPositionScaleBias", [0.5, -0.5, 0.5, 0.5])
     _set_view_member(view_cb, offsets, "ViewRectMin", [0.0, 0.0, 0.0, 0.0])
     _set_view_member(view_cb, offsets, "ViewSizeAndInvSize", [1920.0, 1080.0, 1.0 / 1920.0, 1.0 / 1080.0])
+    _set_view_member(view_cb, offsets, "TanAndInvTanHalfFOV", [1.0, 1.0, 1.0, 1.0])
     _set_view_member(view_cb, offsets, "BufferSizeAndInvSize", [1920.0, 1080.0, 1.0 / 1920.0, 1.0 / 1080.0])
     _set_view_member(view_cb, offsets, "BufferBilinearUVMinMax", [0.0, 0.0, 1.0, 1.0])
     _set_view_member(view_cb, offsets, "PreExposure", [1.0])
@@ -2243,7 +2383,7 @@ def _build_ue5_env(
             elif not is_vs and "NiagaraMesh" in vf:
                 inputs[reg] = [u * 0.5, v * 0.5, v * 0.25, u * 0.25]
             else:
-                inputs[reg] = [u * 0.5, v * 0.5, 0.0, 0.0]
+                inputs[reg] = [u * 0.5, v * 0.5, u * 0.25, v * 0.25]
         elif sem == "TEXCOORD" and idx == 2:
             if "NiagaraRibbon" in vf:
                 inputs[reg] = [1.0, 1.0, 1.0, 1.0]
@@ -2255,9 +2395,9 @@ def _build_ue5_env(
             inputs[reg] = [u * 0.25, v * 0.25, u * 0.25, v * 0.25]
         elif sem == "TEXCOORD" and idx == 5 and ("GPUSprite" in vf or "Particle" in vf) and not has_col1:
             inputs[reg] = [1.0, 1.0, 1.0, 1.0]
-        elif sem == "TEXCOORD" and idx in (7, 8):
+        elif sem == "TEXCOORD" and idx == 7:
             inputs[reg] = [0.0, 0.0, 0.0, 1.0]
-        elif sem == "TEXCOORD" and idx == 9:
+        elif sem == "TEXCOORD" and idx in (8, 9):
             inputs[reg] = [twpos[0], twpos[1], twpos[2], 1.0]
         elif sem in ("PARTICLE_RANDOM",):
             inputs[reg] = [0.5, 0.5, 0.5, 0.5]
@@ -2415,7 +2555,7 @@ def _make_ue5_vm(
     mpc_cb_slots: Optional[Dict[str, int]] = None,
     is_vs: bool = False,
 ) -> Tuple[dict, DxbcVM]:
-    sig, insts = parse_asm(asm_text.splitlines())
+    sig, insts, icb_rows = parse_asm(asm_text.splitlines(), return_icb=True)
     vm_mat = dict(base_mat)
     vm_mat["_is_ue5"] = True
     if is_vs:
@@ -2429,7 +2569,7 @@ def _make_ue5_vm(
         vm_mat["PsMpcCbSlots"] = dict(mpc_cb_slots or {})
         vm_mat["PsMpcCbSlot"] = -1
     vm_mat["EvaluatedCbSlots"] = eval_slots
-    return sig, DxbcVM(vm_mat, sig, insts, is_vs=is_vs)
+    return sig, DxbcVM(vm_mat, sig, insts, is_vs=is_vs, icb_rows=icb_rows)
 
 
 def _make_wrapped_sample_fn(base_fn, slots_map: dict, clamp_names: set, default_is_vs: bool = False, textures_meta: Optional[dict] = None):
@@ -2523,13 +2663,14 @@ def compare_live(audit_or_report_path: str, verbose: bool = True) -> Tuple[float
             "129": 139, "130": 140, "131": 141,
             "132": 142, "133": 143, "134": 144, "135": 145,
         }
-    pak_ps_asm = _apply_view_cb_remap(pak_ps_asm_raw, int(pak_mat.get("PsViewCbSlot", -1)), remap)
+    eng_ver_live = str(pak_mat.get("EngineVersion", ""))
+    pak_ps_asm = _apply_view_cb_remap(pak_ps_asm_raw, int(pak_mat.get("PsViewCbSlot", -1)), remap, eng_ver_live)
     if remap and pak_mat.get("VertexShaderAsm"):
         pak_mat = dict(pak_mat)
-        pak_mat["VertexShaderAsm"] = _apply_view_cb_remap(pak_mat["VertexShaderAsm"], int(pak_mat.get("VsViewCbSlot", -1)), remap)
+        pak_mat["VertexShaderAsm"] = _apply_view_cb_remap(pak_mat["VertexShaderAsm"], int(pak_mat.get("VsViewCbSlot", -1)), remap, eng_ver_live)
 
-    pak_sig, pak_insts = parse_asm(pak_ps_asm.splitlines())
-    pak_vm = DxbcVM(pak_mat, pak_sig, pak_insts)
+    pak_sig, pak_insts, pak_icb = parse_asm(pak_ps_asm.splitlines(), return_icb=True)
+    pak_vm = DxbcVM(pak_mat, pak_sig, pak_insts, icb_rows=pak_icb)
 
     ps_eval_slots, vs_eval_slots = _eval_ue_preshader_cb(
         ue_hlsl,
@@ -2675,7 +2816,8 @@ def compare_live(audit_or_report_path: str, verbose: bool = True) -> Tuple[float
                 4: [1.0, 0.0, 0.0, 0.0],
                 5: [0.0, 1.0, 0.0, 0.0],
                 6: [0.0, 0.0, 1.0, 0.0],
-                13: [1.0, 0.0, 0.0, 0.0],
+                13: [1.0, 1.0, 0.0, 0.0],
+                14: [1.0, 1.0, 0.0, 0.0],
             }
         if is_rvt_out and "view_cb" in pak_run_env:
             vcb = dict(pak_run_env["view_cb"])

@@ -563,6 +563,68 @@ public static partial class UnrealBridgeExporter
         return jsonPath;
     }
 
+    private static bool IsRenderTargetObject(UObject obj) =>
+        obj is UTextureRenderTarget || obj.ExportType.Contains("RenderTarget", StringComparison.OrdinalIgnoreCase);
+
+    private static string WriteRenderTargetFiles(UObject rtObj, string outDir, string? nameOverride = null)
+    {
+        Directory.CreateDirectory(outDir);
+        var name = SanitizeName(string.IsNullOrWhiteSpace(nameOverride) ? rtObj.Name : nameOverride);
+        var exportType = rtObj.ExportType;
+        var clearColor = rtObj.GetOrDefault("ClearColor", new CUE4Parse.UE4.Objects.Core.Math.FLinearColor(0f, 0f, 0f, 1f));
+        string EnumProp(string propName, string fallback = "") =>
+            rtObj.Properties.FirstOrDefault(p => p.Name.Text == propName)?.Tag?.GenericValue?.ToString() ?? fallback;
+        var rtFmt = EnumProp("RenderTargetFormat");
+        if (string.IsNullOrWhiteSpace(rtFmt) && exportType.Contains("2D", StringComparison.OrdinalIgnoreCase))
+            rtFmt = "RTF_RGBA16f";
+        var payload = new
+        {
+            Name = name,
+            ExportType = exportType,
+            PackagePath = GetPakPackagePath(rtObj, name),
+            SizeX = Math.Max(1, rtObj.GetOrDefault("SizeX", 256)),
+            SizeY = Math.Max(1, rtObj.GetOrDefault("SizeY", 256)),
+            Slices = Math.Max(1, rtObj.GetOrDefault("Slices", 1)),
+            SizeZ = Math.Max(1, rtObj.GetOrDefault("SizeZ", 1)),
+            RenderTargetFormat = rtFmt,
+            OverrideFormat = EnumProp("OverrideFormat"),
+            ClearColor = new[] { clearColor.R, clearColor.G, clearColor.B, clearColor.A },
+            SRGB = rtObj.GetOrDefault("SRGB", false),
+            bAutoGenerateMips = rtObj.GetOrDefault("bAutoGenerateMips", false),
+            bGPUSharedFlag = rtObj.GetOrDefault("bGPUSharedFlag", false),
+            bSupportsUAV = rtObj.GetOrDefault("bSupportsUAV", false),
+            bCanCreateUAV = rtObj.GetOrDefault("bCanCreateUAV", false),
+            bForceLinearGamma = rtObj.GetOrDefault("bForceLinearGamma", false),
+            TargetGamma = rtObj.GetOrDefault("TargetGamma", 0f),
+            AddressX = EnumProp("AddressX"),
+            AddressY = EnumProp("AddressY"),
+            Filter = EnumProp("Filter"),
+            LODGroup = EnumProp("LODGroup"),
+            MipsSamplerFilter = EnumProp("MipsSamplerFilter"),
+            MipsAddressU = EnumProp("MipsAddressU"),
+            MipsAddressV = EnumProp("MipsAddressV")
+        };
+        var jsonPath = Path.Combine(outDir, "render_target.json");
+        File.WriteAllText(jsonPath, JsonSerializer.Serialize(payload, _jsonOpts));
+        return jsonPath;
+    }
+
+    public static ExportOutcome ExportRenderTargetAsset(UObject rtObj, Action<string>? log = null)
+    {
+        var name = SanitizeName(rtObj.Name);
+        var kind = rtObj.ExportType.Contains("Cube", StringComparison.OrdinalIgnoreCase) ? "TextureRenderTargetCube"
+            : rtObj.ExportType.Contains("2DArray", StringComparison.OrdinalIgnoreCase) ? "TextureRenderTarget2DArray"
+            : rtObj.ExportType.Contains("Volume", StringComparison.OrdinalIgnoreCase) ? "TextureRenderTargetVolume"
+            : rtObj.ExportType.Contains("Canvas", StringComparison.OrdinalIgnoreCase) ? "CanvasRenderTarget2D"
+            : "TextureRenderTarget2D";
+        var outDir = PrepareExportDir(kind, name);
+        var jsonPath = WriteRenderTargetFiles(rtObj, outDir, name);
+        var manifestPath = WriteManifestAndQueue(kind, name, GetPakPackagePath(rtObj, name), outDir,
+            new Dictionary<string, string> { ["RenderTargetJson"] = jsonPath });
+        log?.Invoke($"[Export to Unreal] Exported {kind} '{name}' -> {outDir}");
+        return new ExportOutcome(true, kind, name, outDir, manifestPath, $"Exported {kind} '{name}'");
+    }
+
     public static ExportOutcome ExportCurveAtlasAsset(UObject atlasObj, Action<string>? log = null)
     {
         var name = SanitizeName(atlasObj.Name);
@@ -612,6 +674,8 @@ public static partial class UnrealBridgeExporter
                 _ when obj.ExportType.Equals("CurveLinearColorAtlas", StringComparison.OrdinalIgnoreCase) => ExportCurveAtlasAsset(obj, log),
                 UCurveLinearColor or UCurveVector or UCurveFloat => ExportCurveAsset(obj, log),
                 _ when obj.ExportType is "CurveLinearColor" or "CurveVector" or "CurveFloat" => ExportCurveAsset(obj, log),
+                UTextureRenderTarget rt => ExportRenderTargetAsset(rt, log),
+                _ when IsRenderTargetObject(obj) => ExportRenderTargetAsset(obj, log),
                 UTexture tex => ExportTextureAsset(tex, log),
                 UFont font => ExportFontAsset(font, provider, log),
                 UFontFace face => ExportFontFaceAsset(face, provider, log),
@@ -823,7 +887,7 @@ public static partial class UnrealBridgeExporter
 
             // If this node is a Blueprint actor (ClassName ends with "_C") that owns SceneMesh components,
             // export it as a single Blueprint actor with relative mesh components instead of loose StaticMeshActors.
-            if (node is not SceneMesh && node is not SceneSkeletalMesh && node is not SceneNiagara && node is not LocalLightComponent &&
+            if (node is not SceneMesh && node is not SceneSkeletalMesh && node is not SceneNiagara && node is not LocalLightComponent && node is not SceneCapture && node is not SceneCamera &&
                 node.ClassName.EndsWith("_C", StringComparison.OrdinalIgnoreCase) &&
                 node.Children.Count > 0)
             {
@@ -919,6 +983,9 @@ public static partial class UnrealBridgeExporter
                 name.StartsWith("InstancedStaticMeshComponent", StringComparison.OrdinalIgnoreCase) ||
                 name.StartsWith("HierarchicalInstancedStaticMeshComponent", StringComparison.OrdinalIgnoreCase) ||
                 name.StartsWith("SkeletalMeshComponent", StringComparison.OrdinalIgnoreCase) ||
+                name.StartsWith("CaptureComponent", StringComparison.OrdinalIgnoreCase) ||
+                name.StartsWith("CameraComponent", StringComparison.OrdinalIgnoreCase) ||
+                name.StartsWith("CineCameraComponent", StringComparison.OrdinalIgnoreCase) ||
                 name.Equals("Mesh", StringComparison.OrdinalIgnoreCase);
 
             static string? ActorNameFromPath(string path, string componentName)
@@ -1062,6 +1129,11 @@ public static partial class UnrealBridgeExporter
                         var nSys = isCascadeComp
                             ? (nObj.TryGetValue(out CUE4Parse.UE4.Objects.UObject.FPackageIndex tmplIdx, "Template") && tmplIdx is { IsNull: false } && TryLoadCascadeObj(tmplIdx, out var tmplObj) && tmplObj is not null ? tmplObj : nObj)
                             : (NiagaraAsset.ResolveSystemAssetFromComponent(nObj) ?? nObj);
+                        if (isCascadeComp && nSys.ExportType is not "ParticleSystem")
+                        {
+                            // Unresolved Cascade ParticleSystemComponent with no template: skip writing an empty niagara.json.
+                            break;
+                        }
                         var nKey = nSys.GetPathName();
                         if (!exportedNiagaras.TryGetValue(nKey, out var nJson))
                         {
@@ -1112,6 +1184,73 @@ public static partial class UnrealBridgeExporter
                     entry["FadeScreenSize"] = decal.FadeScreenSize;
                     if (decal.DecalMaterial is not null)
                         entry["DecalMaterialJson"] = EnsureMaterialExported(decal.DecalMaterial);
+                    break;
+                case SceneCapture cap:
+                    entry["Type"] = cap.IsCube ? "SceneCaptureCube" : "SceneCapture2D";
+                    entry["FOVAngle"] = cap.FovAngle;
+                    entry["ProjectionType"] = cap.ProjectionType;
+                    entry["OrthoWidth"] = cap.OrthoWidth;
+                    entry["CaptureSource"] = cap.CaptureSource;
+                    entry["PrimitiveRenderMode"] = cap.PrimitiveRenderMode;
+                    entry["CompositeMode"] = cap.CompositeMode;
+                    entry["bCaptureEveryFrame"] = cap.CaptureEveryFrame;
+                    entry["bCaptureOnMovement"] = cap.CaptureOnMovement;
+                    entry["bAlwaysPersistRenderingState"] = cap.AlwaysPersistRenderingState;
+                    entry["bUseRayTracingIfEnabled"] = cap.UseRayTracingIfEnabled;
+                    entry["bConsiderUnrenderedOpaquePixelAsFullyTranslucent"] = cap.ConsiderUnrenderedOpaquePixelAsFullyTranslucent;
+                    entry["bUseShowOnlyList"] = cap.UseShowOnlyList;
+                    entry["MaxViewDistanceOverride"] = cap.MaxViewDistanceOverride;
+                    entry["CaptureSortPriority"] = cap.CaptureSortPriority;
+                    entry["PostProcessBlendWeight"] = cap.PostProcessBlendWeight;
+                    if (cap.CustomNearClippingPlane.HasValue)
+                        entry["CustomNearClippingPlane"] = cap.CustomNearClippingPlane.Value;
+                    entry["bUseCustomProjectionMatrix"] = cap.UseCustomProjectionMatrix;
+                    entry["bEnableClipPlane"] = cap.EnableClipPlane;
+                    entry["ClipPlaneBase"] = new[] { cap.ClipPlaneBase.X, cap.ClipPlaneBase.Y, cap.ClipPlaneBase.Z };
+                    entry["ClipPlaneNormal"] = new[] { cap.ClipPlaneNormal.X, cap.ClipPlaneNormal.Y, cap.ClipPlaneNormal.Z };
+                    if (cap.PostProcessSettings.Count > 0)
+                        entry["PostProcessSettings"] = cap.PostProcessSettings;
+                    if (cap.ShowFlagSettings.Count > 0)
+                        entry["ShowFlagSettings"] = cap.ShowFlagSettings.Select(sf => new { sf.ShowFlagName, sf.Enabled }).ToArray();
+                    if (cap.TextureTarget is { } rtObj)
+                    {
+                        var rtSafe = SanitizeName(rtObj.Name);
+                        var rtDir = Path.Combine(sharedTexDir, rtSafe + "_rt");
+                        entry["TextureTargetJson"] = WriteRenderTargetFiles(rtObj, rtDir, rtObj.Name);
+                        entry["TextureTargetName"] = rtObj.Name;
+                    }
+                    break;
+                case SceneCamera cam:
+                    entry["Type"] = cam.IsCineCamera ? "CineCamera" : "Camera";
+                    entry["FieldOfView"] = cam.FieldOfView;
+                    entry["AspectRatio"] = cam.AspectRatio;
+                    entry["bConstrainAspectRatio"] = cam.ConstrainAspectRatio;
+                    entry["ProjectionMode"] = cam.ProjectionMode;
+                    entry["OrthoWidth"] = cam.OrthoWidth;
+                    entry["OrthoNearClipPlane"] = cam.OrthoNearClipPlane;
+                    entry["OrthoFarClipPlane"] = cam.OrthoFarClipPlane;
+                    entry["bUsePawnControlRotation"] = cam.UsePawnControlRotation;
+                    entry["PostProcessBlendWeight"] = cam.PostProcessBlendWeight;
+                    if (cam.PostProcessSettings.Count > 0)
+                        entry["PostProcessSettings"] = cam.PostProcessSettings;
+                    if (cam.IsCineCamera)
+                    {
+                        entry["SensorWidth"] = cam.SensorWidth;
+                        entry["SensorHeight"] = cam.SensorHeight;
+                        entry["SqueezeFactor"] = cam.SqueezeFactor;
+                        entry["MinFocalLength"] = cam.MinFocalLength;
+                        entry["MaxFocalLength"] = cam.MaxFocalLength;
+                        entry["MinFStop"] = cam.MinFStop;
+                        entry["MaxFStop"] = cam.MaxFStop;
+                        entry["DiaphragmBladeCount"] = cam.DiaphragmBladeCount;
+                        entry["CurrentFocalLength"] = cam.CurrentFocalLength;
+                        entry["CurrentAperture"] = cam.CurrentAperture;
+                        entry["FocusMethod"] = cam.FocusMethod;
+                        entry["ManualFocusDistance"] = cam.ManualFocusDistance;
+                        entry["FocusOffset"] = cam.FocusOffset;
+                        entry["bSmoothFocusChanges"] = cam.SmoothFocusChanges;
+                        entry["FocusSmoothingInterpSpeed"] = cam.FocusSmoothingInterpSpeed;
+                    }
                     break;
                 case SceneLandscape sl:
                     landscapeComponents.Add((sl, nodeWorld, wLoc, wRot, wScl));
@@ -2539,7 +2678,7 @@ public static partial class UnrealBridgeExporter
         foreach (var se in asset.SpriteEmitters)
         {
             string? texPath = null;
-            if (se.SpriteTexture is not null)
+            if (se.SpriteTexture is not null && !IsRenderTargetObject(se.SpriteTexture))
             {
                 if (_sharedTexCache.Value is { } stc)
                 {
@@ -3074,6 +3213,20 @@ public static partial class UnrealBridgeExporter
                         exportedTextureMetadata[texKey] = BuildTextureMetadataEntry(texKey, texObj, pkgPath, cached.PngPath, samplerSource, out _, skipTypedWrite: true, cachedTexJsonPath: typedJsonPath);
                     }
                 }
+                else if (IsRenderTargetObject(texObj))
+                {
+                    var rtDir = Path.Combine(texDir, $"{SanitizeName(texKey)}_rt");
+                    var rtJsonPath = WriteRenderTargetFiles(texObj, rtDir, texKey);
+                    var meta = BuildTextureMetadataEntry(texKey, texObj, pkgPath, rtJsonPath, samplerSource, out _, skipTypedWrite: true, cachedTexJsonPath: rtJsonPath);
+                    if (sharedTex is not null)
+                    {
+                        sharedTex.ByLookupKey[lookupKey] = (texKey, rtJsonPath, rtJsonPath);
+                    }
+                    exportedTextures[texKey] = rtJsonPath;
+                    exportedTexturePaths[texKey] = pkgPath;
+                    exportedTextureLookupKeys[texKey] = lookupKey;
+                    exportedTextureMetadata[texKey] = meta;
+                }
                 else if (TrySaveTexturePng(texObj, texDir, texKey) is { } pngPath)
                 {
                     var meta = BuildTextureMetadataEntry(texKey, texObj, pkgPath, pngPath, samplerSource, out var writtenTypedJsonPath, skipTypedWrite: false);
@@ -3275,6 +3428,19 @@ public static partial class UnrealBridgeExporter
                     }
                 }
 
+                static bool IsInlineShadowOrFom(NativeShaderEntry s)
+                {
+                    if (s.Code is null || s.Bytecode.Length == 0) return false;
+                    var asm = s.Disassembly ??= D3D11NativeShaderDevice.Disassemble(s) ?? string.Empty;
+                    if (s.Stage == ENativeShaderStage.Pixel)
+                        return asm.Contains("6.283185, 12.566371, 18.849556", StringComparison.Ordinal);
+                    if (s.Stage == ENativeShaderStage.Vertex)
+                        return asm.Contains("dcl_output o0.x\n", StringComparison.Ordinal) ||
+                               asm.Contains("dcl_output o0.x\r\n", StringComparison.Ordinal);
+                    return false;
+                }
+
+                var isInlineZlib = string.Equals(primarySet.Source, "inline-zlib-uexp", StringComparison.OrdinalIgnoreCase);
                 var ps = domainShader ?? rvtWriterPs ?? primarySet.Shaders.Where(s =>
                              IsDxbcShader(s) &&
                              s.ShaderType.Contains("BasePassPS", StringComparison.OrdinalIgnoreCase) &&
@@ -3285,7 +3451,11 @@ public static partial class UnrealBridgeExporter
                          ?? primarySet.Shaders.Where(s =>
                              IsDxbcShader(s) &&
                              s.ShaderType.Contains("BasePassPS", StringComparison.OrdinalIgnoreCase) &&
-                             s.VertexFactory.Contains("FLocalVertexFactory", StringComparison.OrdinalIgnoreCase))
+                             s.VertexFactory.Contains("FLocalVertexFactory", StringComparison.OrdinalIgnoreCase) &&
+                             (!isInlineZlib || !IsInlineShadowOrFom(s)))
+                             .OrderBy(s => BasePassPolicyRank(s.ShaderType)).FirstOrDefault()
+                         ?? primarySet.Shaders.Where(s => IsDxbcShader(s) && s.ShaderType.Contains("BasePassPS", StringComparison.OrdinalIgnoreCase) &&
+                             (!isInlineZlib || !IsInlineShadowOrFom(s)))
                              .OrderBy(s => BasePassPolicyRank(s.ShaderType)).FirstOrDefault()
                          ?? primarySet.Shaders.Where(s => IsDxbcShader(s) && s.ShaderType.Contains("BasePassPS", StringComparison.OrdinalIgnoreCase))
                              .OrderBy(s => BasePassPolicyRank(s.ShaderType)).FirstOrDefault()
@@ -3507,6 +3677,17 @@ public static partial class UnrealBridgeExporter
                     if (!candVs.VertexFactory.Contains("Particle", StringComparison.OrdinalIgnoreCase) &&
                         !candVs.VertexFactory.Contains("Niagara", StringComparison.OrdinalIgnoreCase))
                         score += 5;
+                    if (isInlineZlib)
+                    {
+                        var vAsm = candVs.Disassembly ??= D3D11NativeShaderDevice.Disassemble(candVs) ?? string.Empty;
+                        if (vAsm.Contains("dcl_output o0.x\n", StringComparison.Ordinal) ||
+                            vAsm.Contains("dcl_output o0.x\r\n", StringComparison.Ordinal))
+                            score -= 60; // TShadowDepthVS
+                        if (vAsm.Contains("dcl_resource_buffer", StringComparison.Ordinal) &&
+                            vAsm.Contains("vertex_id", StringComparison.Ordinal) &&
+                            vAsm.Contains("dcl_input v4.", StringComparison.Ordinal))
+                            score -= 30; // FParticleSpriteVertexFactory
+                    }
 
                     if (score > bestVsScore)
                     {
@@ -3674,26 +3855,28 @@ public static partial class UnrealBridgeExporter
                     if (mpcObj is not null)
                         WriteExportedMpc(mpcObj);
                 }
-                // Fallback for UE 4.18–4.24 (no CachedExpressionData.ParameterCollectionInfos) and UE 5.x assets where
+                // Fallback for UE 4.18–4.24 (no CachedExpressionData.ParameterCollectionInfos) and UE 5.x IoStore assets where
                 // CachedExpressionData moved or omitted ParameterCollectionInfos: discover MPCs via package ImportMap.
                 if (parameterCollections.Count == 0 || (mpcGuids.Length > 0 && parameterCollections.Count < mpcGuids.Length))
                 {
                     var importedMpcs = new List<UObject>();
                     var seenPkgNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    for (var node = matAsset; node != null; node = node.Parent)
+                    void ScanOwnerForMpcs(CUE4Parse.UE4.Assets.IPackage? owner)
                     {
-                        if (node.CookedMaterial?.Owner is CUE4Parse.UE4.Assets.Package pkg && seenPkgNames.Add(pkg.Name))
+                        if (owner is null || !seenPkgNames.Add(owner.Name)) return;
+                        for (var ii = 0; ii < owner.ImportMapLength; ii++)
                         {
-                            for (var ii = 0; ii < pkg.ImportMap.Length; ii++)
-                            {
-                                var imp = pkg.ImportMap[ii];
-                                if (!imp.ClassName.Text.Equals("MaterialParameterCollection", StringComparison.OrdinalIgnoreCase)) continue;
-                                var pIdx = new CUE4Parse.UE4.Objects.UObject.FPackageIndex(pkg, -ii - 1);
-                                if (pIdx.TryLoad<UObject>(out var mpcObj) && !exportedMpcNames.Contains(mpcObj.Name))
-                                    importedMpcs.Add(mpcObj);
-                            }
+                            var pIdx = new CUE4Parse.UE4.Objects.UObject.FPackageIndex(owner, -ii - 1);
+                            var cls = pIdx.ResolvedObject?.Class?.Name.Text;
+                            if (cls is null || !cls.Equals("MaterialParameterCollection", StringComparison.OrdinalIgnoreCase)) continue;
+                            if (pIdx.TryLoad<UObject>(out var mpcObj) && !exportedMpcNames.Contains(mpcObj.Name))
+                                importedMpcs.Add(mpcObj);
                         }
                     }
+                    for (var node = matAsset; node != null; node = node.Parent)
+                        ScanOwnerForMpcs(node.CookedMaterial?.Owner);
+                    if (matAsset.RootMaterial() is { } rootForMpc)
+                        ScanOwnerForMpcs(rootForMpc.Owner);
                     if (mpcGuids.Length > 0)
                     {
                         foreach (var g in mpcGuids)
@@ -4161,14 +4344,24 @@ public static partial class UnrealBridgeExporter
 
         // Canonical View CB slot table in UExplorerShaderTranslator.cpp is UE 4.27 (Fortnite 16.50 / 17.50 / 18.40).
         if (fnMajor is 16 or 17 or 18) return null;
-        if (fnMajor is >= 1 and <= 4 || (fnMajor < 0 && game <= CUE4Parse.UE4.Versions.EGame.GAME_UE4_19))
+        if (fnMajor == 1 || (fnMajor < 0 && game <= CUE4Parse.UE4.Versions.EGame.GAME_UE4_18))
         {
             return new Dictionary<string, int>
             {
                 ["40"] = 44, ["41"] = 45, ["42"] = 46, ["43"] = 47,
                 ["60"] = 67, ["62"] = 70,
-                ["121"] = 129, ["122"] = 130,
-                ["132"] = 142, ["133"] = 143
+                ["121"] = 129, ["122"] = 130, ["123"] = 132,
+                ["130"] = 141, ["131"] = 142, ["132"] = 143
+            };
+        }
+        if (fnMajor is >= 2 and <= 4 || (fnMajor < 0 && game == CUE4Parse.UE4.Versions.EGame.GAME_UE4_19))
+        {
+            return new Dictionary<string, int>
+            {
+                ["40"] = 44, ["41"] = 45, ["42"] = 46, ["43"] = 47,
+                ["60"] = 67, ["62"] = 70,
+                ["121"] = 129, ["122"] = 130, ["123"] = 132,
+                ["131"] = 141, ["132"] = 142, ["133"] = 143
             };
         }
         if (fnMajor is 5 or 6 or 7 || (fnMajor < 0 && game is CUE4Parse.UE4.Versions.EGame.GAME_UE4_20 or CUE4Parse.UE4.Versions.EGame.GAME_UE4_21))
@@ -4238,8 +4431,8 @@ public static partial class UnrealBridgeExporter
         {
             return new Dictionary<string, int>
             {
-                ["67"] = 65, ["72"] = 70,
-                ["121"] = 126, ["124"] = 129, ["125"] = 130,
+                ["67"] = 65, ["68"] = 66, ["72"] = 70,
+                ["121"] = 126, ["124"] = 129, ["125"] = 130, ["127"] = 132,
                 ["130"] = 135, ["131"] = 136, ["132"] = 137, ["133"] = 138,
                 ["134"] = 139, ["135"] = 140, ["137"] = 142, ["138"] = 143, ["140"] = 145,
                 ["149"] = 154, ["151"] = 183, ["155"] = 161, ["177"] = 183
@@ -4262,10 +4455,10 @@ public static partial class UnrealBridgeExporter
         {
             return new Dictionary<string, int>
             {
-                ["128"] = 70,
-                ["148"] = 126, ["152"] = 129, ["153"] = 130,
+                ["82"] = 65, ["89"] = 70, ["126"] = 67, ["128"] = 70,
+                ["148"] = 126, ["152"] = 129, ["153"] = 130, ["156"] = 132, ["157"] = 133,
                 ["160"] = 135, ["161"] = 136, ["162"] = 137, ["163"] = 138,
-                ["164"] = 139, ["165"] = 140, ["167"] = 142, ["168"] = 143, ["169"] = 144, ["171"] = 145, ["187"] = 161, ["209"] = 183
+                ["164"] = 139, ["165"] = 140, ["167"] = 142, ["168"] = 143, ["169"] = 144, ["171"] = 145, ["178"] = 152, ["187"] = 161, ["209"] = 183
             };
         }
         return null;
@@ -4301,8 +4494,18 @@ public static partial class UnrealBridgeExporter
         var isCube = texObj is UTextureCube || texObj.ExportType.Equals("TextureCube", StringComparison.OrdinalIgnoreCase);
         var isVolume = texObj is UVolumeTexture || texObj.ExportType.Equals("VolumeTexture", StringComparison.OrdinalIgnoreCase);
         var isCurveAtlas = texObj is UCurveLinearColorAtlas || texObj.ExportType.Equals("CurveLinearColorAtlas", StringComparison.OrdinalIgnoreCase);
+        var isRenderTarget = IsRenderTargetObject(texObj);
         string? texJsonPath = cachedTexJsonPath;
-        if (!skipTypedWrite && (isCube || isVolume))
+        if (!skipTypedWrite && isRenderTarget)
+        {
+            try
+            {
+                var typedDir = Path.Combine(Path.GetDirectoryName(pngPath) ?? "", $"{SanitizeName(key)}_rt");
+                texJsonPath = WriteRenderTargetFiles(texObj, typedDir, key);
+            }
+            catch { }
+        }
+        else if (!skipTypedWrite && (isCube || isVolume))
         {
             try
             {
@@ -4344,8 +4547,9 @@ public static partial class UnrealBridgeExporter
             IsCube = isCube,
             IsVolume = isVolume,
             IsCurveAtlas = isCurveAtlas,
-            SizeX = texObj.PlatformData?.SizeX ?? 0,
-            SizeY = texObj.PlatformData?.SizeY ?? 0,
+            IsRenderTarget = isRenderTarget,
+            SizeX = texObj.PlatformData?.SizeX ?? (isRenderTarget ? texObj.GetOrDefault("SizeX", 256) : 0),
+            SizeY = texObj.PlatformData?.SizeY ?? (isRenderTarget ? texObj.GetOrDefault("SizeY", 256) : 0),
             SamplerSource = samplerSource ?? "SSM_FromTextureAsset"
         };
     }
@@ -4695,6 +4899,7 @@ public static partial class UnrealBridgeExporter
                 return null;
             var metaDir = Path.Combine(texDir, SanitizeName(tex.Name) + "_meta");
             Directory.CreateDirectory(metaDir);
+            if (IsRenderTargetObject(tex)) return WriteRenderTargetFiles(tex, metaDir);
             return WriteTextureFiles(tex, metaDir)?.TextureJsonPath;
         }
 

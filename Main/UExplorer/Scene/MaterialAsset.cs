@@ -991,11 +991,22 @@ public sealed partial class MaterialAsset
         if (texIndex < 0)
             return null;
 
-        // 1. Find the shader-owning node in the parent chain first so TextureIndex matches the compiled shader map's ReferencedTextures
+        // 1. Find the shader-owning node in the parent chain first so TextureIndex matches the compiled shader map's table.
+        //    UE 5.7+ stores this table in ReferencedDefaultTextures (both UMaterial and bHasStaticPermutationResource MIs);
+        //    UE 4.25–5.6 stores it in CachedExpressionData.ReferencedTextures / UMaterial.ReferencedTextures.
         for (var node = this; node != null; node = node.Parent)
         {
             if (node._cookedStrong is { LoadedMaterialResources.Count: > 0 } shaderOwner)
             {
+                if (TryResolvePropertyRefTexture(shaderOwner, "ReferencedDefaultTextures", texIndex, shaderOwner.Owner?.Provider) is { } rdtTex)
+                    return rdtTex;
+
+                if (shaderOwner.CachedExpressionData is { } ownerCached && TryResolveCachedRefTexture(ownerCached, texIndex, shaderOwner.Owner?.Provider) is { } ownerCachedTex)
+                    return ownerCachedTex;
+
+                if (TryResolvePropertyRefTexture(shaderOwner, "CachedReferencedTextures", texIndex, shaderOwner.Owner?.Provider) is { } cTex)
+                    return cTex;
+
                 if (shaderOwner is UMaterial ownerRoot)
                 {
                     try
@@ -1009,19 +1020,18 @@ public sealed partial class MaterialAsset
                     if (texIndex < ownerRoot.ReferencedTextures.Count && ownerRoot.ReferencedTextures[texIndex] is { IsNull: false } refIdx && refIdx.TryLoad<UTexture>(out var refTex))
                         return refTex;
                 }
-
-                if (shaderOwner.CachedExpressionData is { } ownerCached && TryResolveCachedRefTexture(ownerCached, texIndex, shaderOwner.Owner?.Provider) is { } ownerCachedTex)
-                    return ownerCachedTex;
-
-                var cachedRefs = shaderOwner.GetOrDefault<FPackageIndex?[]>("CachedReferencedTextures", []);
-                if (texIndex < cachedRefs.Length && cachedRefs[texIndex] is { IsNull: false } cIdx && cIdx.TryLoad<UTexture>(out var cTex))
-                    return cTex;
             }
         }
 
         // 2. Check Root UMaterial
         if (RootMaterial() is { } root)
         {
+            if (TryResolvePropertyRefTexture(root, "ReferencedDefaultTextures", texIndex, root.Owner?.Provider) is { } rootRdtTex)
+                return rootRdtTex;
+
+            if (root.CachedExpressionData is { } rootCached && TryResolveCachedRefTexture(rootCached, texIndex, root.Owner?.Provider) is { } rootCachedTex)
+                return rootCachedTex;
+
             try
             {
                 var t = root.GetTextureAtIndex(texIndex);
@@ -1032,23 +1042,69 @@ public sealed partial class MaterialAsset
 
             if (texIndex < root.ReferencedTextures.Count && root.ReferencedTextures[texIndex] is { IsNull: false } refIdx && refIdx.TryLoad<UTexture>(out var refTex))
                 return refTex;
+
+            if (root.ReferencedTextures.Count == 0 && root.Owner is { } rootOwner)
+            {
+                var scanned = GetOrScanImportTextures(root, rootOwner);
+                if (texIndex < scanned.Count && scanned[texIndex].TryLoad<UTexture>(out var impTex))
+                    return impTex;
+            }
         }
 
-        // 3. Check CachedExpressionData.ReferencedTextures and CachedReferencedTextures on all nodes
+        // 3. Check ReferencedDefaultTextures, CachedExpressionData.ReferencedTextures, and CachedReferencedTextures on all nodes
         for (var node = this; node != null; node = node.Parent)
         {
             if (node._cookedStrong is { } cooked)
             {
+                if (TryResolvePropertyRefTexture(cooked, "ReferencedDefaultTextures", texIndex, cooked.Owner?.Provider) is { } nodeRdtTex)
+                    return nodeRdtTex;
                 if (cooked.CachedExpressionData is { } nodeCached && TryResolveCachedRefTexture(nodeCached, texIndex, cooked.Owner?.Provider) is { } nodeCachedTex)
                     return nodeCachedTex;
-                var cachedRefs = cooked.GetOrDefault<FPackageIndex?[]>("CachedReferencedTextures", []);
-                if (texIndex < cachedRefs.Length && cachedRefs[texIndex] is { IsNull: false } cIdx && cIdx.TryLoad<UTexture>(out var cTex))
+                if (TryResolvePropertyRefTexture(cooked, "CachedReferencedTextures", texIndex, cooked.Owner?.Provider) is { } cTex)
                     return cTex;
             }
             if (texIndex < node._referencedTextures.Count && node._referencedTextures[texIndex].Texture.Value is { } rTex)
                 return rTex;
         }
 
+        return null;
+    }
+
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<UMaterial, List<FPackageIndex>> _importTexCache = new();
+
+    private static List<FPackageIndex> GetOrScanImportTextures(UMaterial root, CUE4Parse.UE4.Assets.IPackage owner)
+    {
+        return _importTexCache.GetValue(root, _ =>
+        {
+            var list = new List<FPackageIndex>();
+            for (var i = 0; i < owner.ImportMapLength; i++)
+            {
+                var ptr = new FPackageIndex(owner, -i - 1);
+                if (ptr.IsA<UTexture>())
+                    list.Add(ptr);
+            }
+            return list;
+        });
+    }
+
+    private static UTexture? TryResolvePropertyRefTexture(UObject obj, string propName, int texIndex, IFileProvider? provider)
+    {
+        if (texIndex < 0)
+            return null;
+        var pkgRefs = obj.GetOrDefault<FPackageIndex?[]>(propName, []);
+        if (pkgRefs.Length > 0 && texIndex < pkgRefs.Length)
+        {
+            if (pkgRefs[texIndex] is { IsNull: false } pIdx && pIdx.TryLoad<UTexture>(out var pTex))
+                return pTex;
+            return null;
+        }
+        if (provider is not null)
+        {
+            var softRefs = obj.GetOrDefault<FSoftObjectPath[]>(propName, []);
+            if (softRefs.Length > 0 && texIndex < softRefs.Length &&
+                softRefs[texIndex].TryLoad<UTexture>(provider, out var sTex))
+                return sTex;
+        }
         return null;
     }
 
@@ -1201,7 +1257,8 @@ public sealed partial class MaterialAsset
     public Dictionary<string, byte[]> ResolveNativeParameterCollections(NativeMaterialShaders set)
     {
         var result = new Dictionary<string, byte[]>();
-        if (set.UniformSet?.ParameterCollections is not { Length: > 0 } guids)
+        var guids = set.UniformSet?.ParameterCollections ?? (set.LegacyUniforms?.ParameterCollections.ToArray() ?? []);
+        if (guids.Length == 0)
             return result;
 
         var infos = new List<FStructFallback>();
@@ -1219,6 +1276,28 @@ public sealed partial class MaterialAsset
                 infos.AddRange(found);
         }
 
+        var importedMpcs = new List<UObject>();
+        if (infos.Count < guids.Length)
+        {
+            var seenPkgs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            void ScanOwner(CUE4Parse.UE4.Assets.IPackage? owner)
+            {
+                if (owner is null || !seenPkgs.Add(owner.Name)) return;
+                for (var ii = 0; ii < owner.ImportMapLength; ii++)
+                {
+                    var pIdx = new FPackageIndex(owner, -ii - 1);
+                    var cls = pIdx.ResolvedObject?.Class?.Name.Text;
+                    if (cls is null || !cls.Equals("MaterialParameterCollection", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (pIdx.TryLoad<UObject>(out var mpcObj))
+                        importedMpcs.Add(mpcObj);
+                }
+            }
+            for (var node = this; node != null; node = node.Parent)
+                ScanOwner(node._cookedStrong?.Owner);
+            if (RootMaterial() is { } rm)
+                ScanOwner(rm.Owner);
+        }
+
         for (var i = 0; i < guids.Length; i++)
         {
             var values = new float[256 * 4];
@@ -1226,8 +1305,16 @@ public sealed partial class MaterialAsset
 
             try
             {
+                UObject? collection = null;
                 var info = infos.FirstOrDefault(x => x.GetOrDefault<FGuid>("StateId").Equals(guids[i])) ?? (i < infos.Count ? infos[i] : null);
-                if (info?.GetOrDefault<FPackageIndex?>("ParameterCollection") is { IsNull: false } index && index.TryLoad<UObject>(out var collection))
+                if (info?.GetOrDefault<FPackageIndex?>("ParameterCollection") is { IsNull: false } index)
+                    index.TryLoad<UObject>(out collection);
+                if (collection is null && importedMpcs.Count > 0)
+                {
+                    collection = importedMpcs.FirstOrDefault(m => m.GetOrDefault<FGuid>("StateId").Equals(guids[i]))
+                                 ?? (i < importedMpcs.Count ? importedMpcs[i] : null);
+                }
+                if (collection is not null)
                 {
                     var scalars = collection.GetOrDefault<FStructFallback[]>("ScalarParameters") ?? [];
                     var vectors = collection.GetOrDefault<FStructFallback[]>("VectorParameters") ?? [];

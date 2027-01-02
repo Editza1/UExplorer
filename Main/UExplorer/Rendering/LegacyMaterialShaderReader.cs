@@ -901,9 +901,59 @@ public static class LegacyMaterialShaderReader
                 expr = new UnaryOpExpr("Frac", x);
                 return true;
             }
-            case "FMaterialUniformExpressionTextureProperty":
+            case "FMaterialUniformExpressionTextureParameter":
+            {
+                var info = ReadParamInfo(b, ref p, names, game);
+                var texIdx = BitConverter.ToInt32(b, p); p += 4;
+                if (game >= EGame.GAME_UE4_24)
+                    p += 12;
+                else if (game >= EGame.GAME_UE4_17)
+                    p += 4;
+                expr = new ZeroExpr($"TexParam:{info.Name}:{texIdx}");
+                return true;
+            }
+            case "FMaterialUniformExpressionTexture":
             {
                 var texIdx = BitConverter.ToInt32(b, p); p += 4;
+                if (game >= EGame.GAME_UE4_24)
+                    p += 12;
+                else if (game >= EGame.GAME_UE4_17 && p + 8 <= b.Length)
+                {
+                    var nextIdx = BitConverter.ToInt32(b, p);
+                    var nextNum = BitConverter.ToInt32(b, p + 4);
+                    if (!(nextNum == 0 && nextIdx >= 0 && nextIdx < names.Count && names[nextIdx].StartsWith("FMaterialUniformExpression", StringComparison.Ordinal)))
+                        p += 4;
+                }
+                expr = new ZeroExpr($"Tex:{texIdx}");
+                return true;
+            }
+            case "FMaterialUniformExpressionTextureProperty":
+            {
+                // UE 4.19-4.23 serializes a nested FMaterialUniformExpression (TextureParameter/Texture) before Property byte;
+                // other versions serialize a direct int32 TextureIndex.
+                var texIdx = 0;
+                if (p + 8 <= b.Length)
+                {
+                    var peekIdx = BitConverter.ToInt32(b, p);
+                    var peekNum = BitConverter.ToInt32(b, p + 4);
+                    if (peekNum == 0 && peekIdx >= 0 && peekIdx < names.Count && names[peekIdx].StartsWith("FMaterialUniformExpression", StringComparison.Ordinal))
+                    {
+                        if (!TryReadExpr(b, ref p, names, game, scalars, vectors, out var texExpr, depth + 1)) return false;
+                        if (texExpr is ZeroExpr ze && ze.Kind.StartsWith("Tex", StringComparison.Ordinal))
+                        {
+                            var colon = ze.Kind.LastIndexOf(':');
+                            if (colon >= 0) int.TryParse(ze.Kind[(colon + 1)..], out texIdx);
+                        }
+                    }
+                    else
+                    {
+                        texIdx = BitConverter.ToInt32(b, p); p += 4;
+                    }
+                }
+                else
+                {
+                    texIdx = BitConverter.ToInt32(b, p); p += 4;
+                }
                 var prop = b[p++];
                 expr = new TexPropExpr(texIdx, prop);
                 return true;

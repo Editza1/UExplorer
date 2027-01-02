@@ -206,6 +206,92 @@ static FVec4 EvalExpr(const UMaterialExpression* E, const FString& OutPin, const
         Res = {1, 1, 1, 1}; BaseCh = 1;
     } else if (dynamic_cast<const UMaterialExpressionTime*>(E)) {
         Res = {Env.time, Env.time, Env.time, Env.time}; BaseCh = 1;
+    } else if (dynamic_cast<const UMaterialExpressionReroute*>(E)) {
+        int c0 = 1;
+        Res = EvalInput(E, TEXT("Input"), 0.0f, Env, Memo, c0); BaseCh = c0;
+    } else if (dynamic_cast<const UMaterialExpressionDeriveNormalZ*>(E)) {
+        int c0 = 2;
+        FVec4 xy = EvalInput(E, TEXT("InXY"), 0.0f, Env, Memo, c0);
+        float z = std::sqrt(std::max(0.0f, std::min(1.0f, 1.0f - (xy[0] * xy[0] + xy[1] * xy[1]))));
+        Res = {xy[0], xy[1], z, 0.0f}; BaseCh = 3;
+    } else if (auto* Ili = dynamic_cast<const UMaterialExpressionInverseLinearInterpolate*>(E)) {
+        int ca = 1, cb = 1, cv = 1;
+        FVec4 a = EvalInput(E, TEXT("A"), Ili->ConstA, Env, Memo, ca);
+        FVec4 b = EvalInput(E, TEXT("B"), Ili->ConstB, Env, Memo, cb);
+        FVec4 v = EvalInput(E, TEXT("Value"), Ili->ConstValue, Env, Memo, cv);
+        for (int i = 0; i < 4; ++i) {
+            float d = b[i] - a[i];
+            float t = (std::fabs(d) > 1e-12f) ? ((v[i] - a[i]) / d) : 0.0f;
+            if (Ili->bClampResult) t = std::max(0.0f, std::min(1.0f, t));
+            Res[i] = t;
+        }
+        BaseCh = std::max(std::max(ca, cb), cv);
+    } else if (auto* SignN = dynamic_cast<const UMaterialExpressionSign*>(E)) {
+        int c0 = 1;
+        FVec4 v = EvalInput(E, TEXT("Input"), 0.0f, Env, Memo, c0);
+        for (int i = 0; i < 4; ++i) Res[i] = (v[i] > 0.0f) ? 1.0f : ((v[i] < 0.0f) ? -1.0f : 0.0f);
+        BaseCh = c0;
+    } else if (auto* Exp2N = dynamic_cast<const UMaterialExpressionExponential2*>(E)) {
+        int c0 = 1;
+        FVec4 v = EvalInput(E, TEXT("Input"), 0.0f, Env, Memo, c0);
+        for (int i = 0; i < 4; ++i) Res[i] = std::pow(2.0f, v[i]);
+        BaseCh = c0;
+    } else if (dynamic_cast<const UMaterialExpressionExponential*>(E)) {
+        int c0 = 1;
+        FVec4 v = EvalInput(E, TEXT("Input"), 0.0f, Env, Memo, c0);
+        for (int i = 0; i < 4; ++i) Res[i] = std::exp(v[i]);
+        BaseCh = c0;
+    } else if (dynamic_cast<const UMaterialExpressionLogarithm*>(E)) {
+        int c0 = 1;
+        FVec4 v = EvalInput(E, TEXT("Input"), 1.0f, Env, Memo, c0);
+        for (int i = 0; i < 4; ++i) Res[i] = std::log(std::max(1e-12f, v[i]));
+        BaseCh = c0;
+    } else if (dynamic_cast<const UMaterialExpressionLogarithm10*>(E)) {
+        int c0 = 1;
+        FVec4 v = EvalInput(E, TEXT("X"), 1.0f, Env, Memo, c0);
+        for (int i = 0; i < 4; ++i) Res[i] = std::log10(std::max(1e-12f, v[i]));
+        BaseCh = c0;
+    } else if (dynamic_cast<const UMaterialExpressionArccosine*>(E)) {
+        int c0 = 1;
+        FVec4 v = EvalInput(E, TEXT("Input"), 0.0f, Env, Memo, c0);
+        for (int i = 0; i < 4; ++i) Res[i] = std::acos(std::max(-1.0f, std::min(1.0f, v[i])));
+        BaseCh = c0;
+    } else if (dynamic_cast<const UMaterialExpressionArccosineFast*>(E)) {
+        int c0 = 1;
+        FVec4 v = EvalInput(E, TEXT("Input"), 0.0f, Env, Memo, c0);
+        for (int i = 0; i < 4; ++i) Res[i] = std::acos(std::max(-1.0f, std::min(1.0f, v[i])));
+        BaseCh = c0;
+    } else if (dynamic_cast<const UMaterialExpressionArctangent2Fast*>(E)) {
+        int c0 = 1, c1 = 1;
+        FVec4 yv = EvalInput(E, TEXT("Y"), 0.0f, Env, Memo, c0);
+        FVec4 xv = EvalInput(E, TEXT("X"), 1.0f, Env, Memo, c1);
+        for (int i = 0; i < 4; ++i) Res[i] = std::atan2(yv[i], xv[i]);
+        BaseCh = std::max(c0, c1);
+    } else if (auto* SmN = dynamic_cast<const UMaterialExpressionSphereMask*>(E)) {
+        int c0 = 1, c1 = 1, c2 = 1, c3 = 1;
+        FVec4 av = EvalInput(E, TEXT("A"), 0.0f, Env, Memo, c0);
+        FVec4 bv = EvalInput(E, TEXT("B"), 0.0f, Env, Memo, c1);
+        FVec4 rv = EvalInput(E, TEXT("Radius"), SmN->AttenuationRadius, Env, Memo, c2);
+        FVec4 hv = EvalInput(E, TEXT("Hardness"), SmN->HardnessPercent * 0.01f, Env, Memo, c3);
+        int ch = std::max(c0, c1);
+        float d2 = 0.0f;
+        for (int i = 0; i < ch; ++i) { float df = av[i] - bv[i]; d2 += df * df; }
+        float dist = std::sqrt(d2);
+        float invR = 1.0f / std::max(1e-5f, rv[0]);
+        float invH = 1.0f / std::max(1e-5f, 1.0f - hv[0]);
+        float m = std::max(0.0f, std::min(1.0f, (1.0f - dist * invR) * invH));
+        Res = { m, m, m, m };
+        BaseCh = 1;
+    } else if (auto* ReflN = dynamic_cast<const UMaterialExpressionReflectionVectorWS*>(E)) {
+        int cn = 3;
+        FVec4 n = (E->FindInputSlot(TEXT("CustomWorldNormal")) && E->FindInputSlot(TEXT("CustomWorldNormal"))->Expression)
+            ? EvalInput(E, TEXT("CustomWorldNormal"), 0.0f, Env, Memo, cn) : FVec4{0, 0, 1, 0};
+        if (ReflN->bNormalizeCustomWorldNormal) {
+            float l = std::sqrt(n[0]*n[0] + n[1]*n[1] + n[2]*n[2]);
+            if (l > 1e-6f) { n[0]/=l; n[1]/=l; n[2]/=l; }
+        }
+        float d = n[0]*Env.cam[0] + n[1]*Env.cam[1] + n[2]*Env.cam[2];
+        Res = {2*d*n[0] - Env.cam[0], 2*d*n[1] - Env.cam[1], 2*d*n[2] - Env.cam[2], 0.0f}; BaseCh = 3;
     } else if (dynamic_cast<const UMaterialExpressionTwoSidedSign*>(E)) {
         Res = {1, 1, 1, 1}; BaseCh = 1;
     } else if (auto* TexP = dynamic_cast<const UMaterialExpressionTextureSampleParameter2D*>(E)) {
@@ -351,6 +437,9 @@ static FVec4 EvalExpr(const UMaterialExpression* E, const FString& OutPin, const
     } else if (dynamic_cast<const UMaterialExpressionOneMinus*>(E)) {
         FVec4 A = EvalInput(E, TEXT(""), 0.0f, Env, Memo, BaseCh);
         for (int i = 0; i < 4; ++i) Res[i] = 1.0f - A[i];
+    } else if (auto* Cbs = dynamic_cast<const UMaterialExpressionConstantBiasScale*>(E)) {
+        FVec4 A = EvalInput(E, TEXT(""), 0.0f, Env, Memo, BaseCh);
+        for (int i = 0; i < 4; ++i) Res[i] = (A[i] + Cbs->Bias) * Cbs->Scale;
     } else if (dynamic_cast<const UMaterialExpressionFrac*>(E)) {
         FVec4 A = EvalInput(E, TEXT(""), 0.0f, Env, Memo, BaseCh);
         for (int i = 0; i < 4; ++i) Res[i] = A[i] - std::floor(A[i]);
@@ -401,6 +490,24 @@ static FVec4 EvalExpr(const UMaterialExpression* E, const FString& OutPin, const
         for (int i = 0; i < lanes; ++i) { float d = A[i] - B[i]; d2 += d * d; }
         float dist = std::sqrt(d2);
         Res = {dist, dist, dist, dist}; BaseCh = 1;
+    } else if (dynamic_cast<const UMaterialExpressionLength*>(E)) {
+        int ca = 1;
+        FVec4 A = EvalInput(E, TEXT(""), 0.0f, Env, Memo, ca);
+        float d2 = 0.0f;
+        for (int i = 0; i < ca; ++i) d2 += A[i] * A[i];
+        float len = std::sqrt(d2);
+        Res = {len, len, len, len}; BaseCh = 1;
+    } else if (auto* SS = dynamic_cast<const UMaterialExpressionSmoothStep*>(E)) {
+        int cmn = 1, cmx = 1, cv = 1;
+        FVec4 Mn = EvalInput(E, TEXT("Min"), SS->ConstMin, Env, Memo, cmn);
+        FVec4 Mx = EvalInput(E, TEXT("Max"), SS->ConstMax, Env, Memo, cmx);
+        FVec4 V = EvalInput(E, TEXT("Value"), SS->ConstValue, Env, Memo, cv);
+        BaseCh = cv;
+        for (int i = 0; i < 4; ++i) {
+            float d = Mx[i] - Mn[i];
+            float t = std::abs(d) > 1e-12f ? std::max(0.0f, std::min(1.0f, (V[i] - Mn[i]) / d)) : 0.0f;
+            Res[i] = t * t * (3.0f - 2.0f * t);
+        }
     } else if (auto* Clp = dynamic_cast<const UMaterialExpressionClamp*>(E)) {
         int cx = 1, cmn = 1, cmx = 1;
         FVec4 X = EvalInput(E, TEXT("Input"), 0.0f, Env, Memo, cx);
@@ -542,7 +649,7 @@ static void DumpGraphJson(const UMaterial& Mat, const wchar_t* OutPath) {
     ss << L"\n  },\n  \"Nodes\": [\n";
     for (int i = 0; i < Exprs.Num(); ++i) {
         const UMaterialExpression* E = Exprs.GetData()[i];
-        ss << L"    {\"id\": " << GetId(E) << L", \"cls\": \"" << E->GetClassName() << L"\"";
+        ss << L"    {\"id\": " << GetId(E) << L", \"cls\": \"" << E->GetClassName() << L"\", \"x\": " << E->MaterialExpressionEditorX << L", \"y\": " << E->MaterialExpressionEditorY;
         if (auto* C = dynamic_cast<const UMaterialExpressionConstant*>(E)) ss << L", \"r\": " << C->R;
         else if (auto* C2 = dynamic_cast<const UMaterialExpressionConstant2Vector*>(E)) ss << L", \"r\": " << C2->R << L", \"g\": " << C2->G;
         else if (auto* C3 = dynamic_cast<const UMaterialExpressionConstant3Vector*>(E)) ss << L", \"rgb\": [" << C3->Constant.R << L"," << C3->Constant.G << L"," << C3->Constant.B << L"]";
@@ -564,9 +671,24 @@ static void DumpGraphJson(const UMaterial& Mat, const wchar_t* OutPath) {
         else if (auto* MinE = dynamic_cast<const UMaterialExpressionMin*>(E)) ss << L", \"ca\": " << MinE->ConstA << L", \"cb\": " << MinE->ConstB;
         else if (auto* MaxE = dynamic_cast<const UMaterialExpressionMax*>(E)) ss << L", \"ca\": " << MaxE->ConstA << L", \"cb\": " << MaxE->ConstB;
         else if (auto* Clp = dynamic_cast<const UMaterialExpressionClamp*>(E)) ss << L", \"cmin\": " << Clp->MinDefault << L", \"cmax\": " << Clp->MaxDefault << L", \"cmode\": " << Clp->ClampMode;
+        else if (auto* SS = dynamic_cast<const UMaterialExpressionSmoothStep*>(E)) ss << L", \"cmin\": " << SS->ConstMin << L", \"cmax\": " << SS->ConstMax << L", \"cval\": " << SS->ConstValue;
+        else if (auto* Ili = dynamic_cast<const UMaterialExpressionInverseLinearInterpolate*>(E)) ss << L", \"ca\": " << Ili->ConstA << L", \"cb\": " << Ili->ConstB << L", \"cv\": " << Ili->ConstValue << L", \"clamp\": " << (Ili->bClampResult ? L"true" : L"false");
+        else if (auto* Refl = dynamic_cast<const UMaterialExpressionReflectionVectorWS*>(E)) ss << L", \"norm\": " << (Refl->bNormalizeCustomWorldNormal ? L"true" : L"false");
+        else if (dynamic_cast<const UMaterialExpressionSign*>(E)) {}
+        else if (dynamic_cast<const UMaterialExpressionExponential2*>(E)) {}
+        else if (dynamic_cast<const UMaterialExpressionExponential*>(E)) {}
+        else if (dynamic_cast<const UMaterialExpressionLogarithm*>(E)) {}
+        else if (dynamic_cast<const UMaterialExpressionLogarithm10*>(E)) {}
+        else if (dynamic_cast<const UMaterialExpressionArccosine*>(E)) {}
+        else if (dynamic_cast<const UMaterialExpressionArccosineFast*>(E)) {}
+        else if (dynamic_cast<const UMaterialExpressionArctangent2Fast*>(E)) {}
+        else if (auto* SmJ = dynamic_cast<const UMaterialExpressionSphereMask*>(E)) ss << L", \"rad\": " << SmJ->AttenuationRadius << L", \"hard\": " << SmJ->HardnessPercent;
+        else if (auto* Cbs = dynamic_cast<const UMaterialExpressionConstantBiasScale*>(E)) ss << L", \"bias\": " << Cbs->Bias << L", \"scale\": " << Cbs->Scale;
         else if (auto* Pow = dynamic_cast<const UMaterialExpressionPower*>(E)) ss << L", \"ce\": " << Pow->ConstExponent;
         else if (auto* Lerp = dynamic_cast<const UMaterialExpressionLinearInterpolate*>(E)) ss << L", \"ca\": " << Lerp->ConstA << L", \"cb\": " << Lerp->ConstB << L", \"cal\": " << Lerp->ConstAlpha;
         else if (auto* Pan = dynamic_cast<const UMaterialExpressionPanner*>(E)) ss << L", \"sx\": " << Pan->SpeedX << L", \"sy\": " << Pan->SpeedY;
+        else if (dynamic_cast<const UMaterialExpressionDeriveNormalZ*>(E)) {}
+        else if (dynamic_cast<const UMaterialExpressionReroute*>(E)) {}
         else if (auto* SinE = dynamic_cast<const UMaterialExpressionSine*>(E)) ss << L", \"per\": " << SinE->Period;
         else if (auto* CosE = dynamic_cast<const UMaterialExpressionCosine*>(E)) ss << L", \"per\": " << CosE->Period;
         else if (auto* Desat = dynamic_cast<const UMaterialExpressionDesaturation*>(E)) ss << L", \"luma\": [" << Desat->LuminanceFactors.R << L"," << Desat->LuminanceFactors.G << L"," << Desat->LuminanceFactors.B << L"]";

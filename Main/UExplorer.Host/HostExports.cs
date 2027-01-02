@@ -191,6 +191,12 @@ public static class HostExports
             else if (Enum.TryParse<CUE4Parse.UE4.Versions.EGame>(ev, true, out var game))
             {
                 manifest.EngineVersion = game;
+                if (UExPakingsService.TryGuessFortniteProfile(manifest.GameDirectory) is { } fnProfile &&
+                    fnProfile.EngineVersion != game)
+                {
+                    _pakingsWarning = $"EngineVersion override '{game}' differs from detected Fortnite profile '{fnProfile.EngineVersion}' for '{manifest.GameDirectory}'. Shader extraction may return 0 nodes — set EngineVersion to 'auto' (or '{fnProfile.EngineVersion}').";
+                    Console.Error.WriteLine($"[UExplorer.Host] WARNING: {_pakingsWarning}");
+                }
             }
             if (S("mainAesKey") is { } key) manifest.MainAesKey = key;
             if (req["dynamicAesKeys"] is JsonArray dynArr)

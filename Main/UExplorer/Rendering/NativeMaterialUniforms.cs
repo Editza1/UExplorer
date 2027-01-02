@@ -617,7 +617,7 @@ public static class NativeMaterialUniforms
                     var b = Pop();
                     var a = Pop();
                     ops.Add("Append");
-                    stack.Push(new PreshaderAstNode("Append", AppendComponentsA: 1, HasDynamicParam: a.HasDynamicParam || b.HasDynamicParam, Args: [a, b]));
+                    stack.Push(new PreshaderAstNode("Append", AppendComponentsA: 0, HasDynamicParam: a.HasDynamicParam || b.HasDynamicParam, Args: [a, b]));
                     break;
                 }
                 case EPreshaderOpcodeUe52.Dot:

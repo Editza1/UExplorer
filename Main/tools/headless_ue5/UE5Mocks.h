@@ -482,7 +482,20 @@ DECL_UNARY_EXPR(UMaterialExpressionSquareRoot, )
 DECL_BIN_EXPR(UMaterialExpressionDotProduct, )
 DECL_BIN_EXPR(UMaterialExpressionCrossProduct, )
 DECL_EXPR(UMaterialExpressionNormalize, RegInput(TEXT("VectorInput"), &VectorInput); RegInput(TEXT("Input"), &VectorInput, false);, FExpressionInput VectorInput;)
+DECL_UNARY_EXPR(UMaterialExpressionLength, )
 DECL_BIN_EXPR(UMaterialExpressionDistance, )
+DECL_EXPR(UMaterialExpressionSmoothStep, RegInput(TEXT("Min"), &Min); RegInput(TEXT("Max"), &Max); RegInput(TEXT("Value"), &Value);, FExpressionInput Min; FExpressionInput Max; FExpressionInput Value; float ConstMin = 0.0f; float ConstMax = 1.0f; float ConstValue = 0.0f;)
+DECL_EXPR(UMaterialExpressionInverseLinearInterpolate, RegInput(TEXT("A"), &A); RegInput(TEXT("B"), &B); RegInput(TEXT("Value"), &Value);, FExpressionInput A; FExpressionInput B; FExpressionInput Value; float ConstA = 0.0f; float ConstB = 1.0f; float ConstValue = 0.0f; bool bClampResult = false;)
+DECL_EXPR(UMaterialExpressionSphereMask, RegInput(TEXT("A"), &A); RegInput(TEXT("B"), &B); RegInput(TEXT("Radius"), &Radius); RegInput(TEXT("Hardness"), &Hardness);, FExpressionInput A; FExpressionInput B; FExpressionInput Radius; FExpressionInput Hardness; float AttenuationRadius = 256.0f; float HardnessPercent = 100.0f;)
+DECL_EXPR(UMaterialExpressionReflectionVectorWS, RegInput(TEXT("CustomWorldNormal"), &CustomWorldNormal);, FExpressionInput CustomWorldNormal; uint32 bNormalizeCustomWorldNormal = 0;)
+DECL_UNARY_EXPR(UMaterialExpressionSign,)
+DECL_UNARY_EXPR(UMaterialExpressionExponential2,)
+DECL_UNARY_EXPR(UMaterialExpressionExponential,)
+DECL_UNARY_EXPR(UMaterialExpressionLogarithm,)
+DECL_EXPR(UMaterialExpressionLogarithm10, RegInput(TEXT("X"), &X);, FExpressionInput X;)
+DECL_UNARY_EXPR(UMaterialExpressionArccosine,)
+DECL_UNARY_EXPR(UMaterialExpressionArccosineFast,)
+DECL_EXPR(UMaterialExpressionArctangent2Fast, RegInput(TEXT("Y"), &Y); RegInput(TEXT("X"), &X);, FExpressionInput Y; FExpressionInput X;)
 DECL_BIN_EXPR(UMaterialExpressionMin, float ConstA = 0.0f; float ConstB = 1.0f;)
 DECL_BIN_EXPR(UMaterialExpressionMax, float ConstA = 0.0f; float ConstB = 1.0f;)
 DECL_EXPR(UMaterialExpressionClamp, RegInput(TEXT("Input"), &Input); RegInput(TEXT("Min"), &Min); RegInput(TEXT("Max"), &Max);, FExpressionInput Input; FExpressionInput Min; FExpressionInput Max; int32 ClampMode = 0; float MinDefault = 0.0f; float MaxDefault = 1.0f;)
@@ -497,6 +510,7 @@ DECL_UNARY_EXPR(UMaterialExpressionSaturate, )
 DECL_EXPR(UMaterialExpressionPanner, RegInput(TEXT("Coordinate"), &Coordinate); RegInput(TEXT("Time"), &Time); RegInput(TEXT("Speed"), &Speed);, FExpressionInput Coordinate; FExpressionInput Time; FExpressionInput Speed; float SpeedX = 0.0f; float SpeedY = 0.0f; uint32 ConstCoordinate = 0; bool bFractionalPart = false;)
 DECL_UNARY_EXPR(UMaterialExpressionAbs, )
 DECL_UNARY_EXPR(UMaterialExpressionOneMinus, )
+DECL_UNARY_EXPR(UMaterialExpressionConstantBiasScale, float Bias = 1.0f; float Scale = 0.5f;)
 DECL_UNARY_EXPR(UMaterialExpressionFrac, )
 DECL_UNARY_EXPR(UMaterialExpressionFloor, )
 DECL_UNARY_EXPR(UMaterialExpressionCeil, )
@@ -525,11 +539,13 @@ public:
     static UObject* StaticClass() { static UMaterialExpressionTextureBase P; return &P; }
     const wchar_t* GetClassName() const override { return L"UMaterialExpressionTextureBase"; }
 };
+enum ESamplerSourceMode { SSM_FromTextureAsset = 0, SSM_Wrap_WorldGroupSettings = 1, SSM_Clamp_WorldGroupSettings = 2 };
 class UMaterialExpressionTextureSample : public UMaterialExpressionTextureBase {
 public:
     FExpressionInput Coordinates;
     FExpressionInput MipValue;
     ETextureMipValueMode MipValueMode = TMVM_None;
+    ESamplerSourceMode SamplerSource = SSM_FromTextureAsset;
     int32 ConstMipValue = 0;
     FString FallbackTexName;
     bool bIsVolume = false;
@@ -639,6 +655,8 @@ DECL_EXPR(UMaterialExpressionParticleDirection, , )
 DECL_EXPR(UMaterialExpressionParticleSpeed, , )
 DECL_EXPR(UMaterialExpressionDynamicParameter, , int32 ParameterIndex = 0; FLinearColor DefaultValue = FLinearColor(1,1,1,1);)
 DECL_EXPR(UMaterialExpressionTime, , )
+DECL_EXPR(UMaterialExpressionDeriveNormalZ, RegInput(TEXT("InXY"), &InXY);, FExpressionInput InXY;)
+DECL_EXPR(UMaterialExpressionReroute, RegInput(TEXT("Input"), &Input);, FExpressionInput Input;)
 enum EMaterialVectorCoordTransformSource { TRANSFORMSOURCE_Tangent = 0, TRANSFORMSOURCE_Local = 1, TRANSFORMSOURCE_World = 2, TRANSFORMSOURCE_View = 3, TRANSFORMSOURCE_Camera = 4 };
 enum EMaterialVectorCoordTransform { TRANSFORM_Tangent = 0, TRANSFORM_Local = 1, TRANSFORM_World = 2, TRANSFORM_View = 3, TRANSFORM_Camera = 4 };
 DECL_UNARY_EXPR(UMaterialExpressionTransform, int32 TransformSourceType = TRANSFORMSOURCE_Tangent; int32 TransformType = TRANSFORM_World;)
@@ -943,15 +961,31 @@ struct UMaterialEditingLibrary {
         else if (Cls == UMaterialExpressionDotProduct::StaticClass()) E = new UMaterialExpressionDotProduct();
         else if (Cls == UMaterialExpressionCrossProduct::StaticClass()) E = new UMaterialExpressionCrossProduct();
         else if (Cls == UMaterialExpressionNormalize::StaticClass()) E = new UMaterialExpressionNormalize();
+        else if (Cls == UMaterialExpressionLength::StaticClass()) E = new UMaterialExpressionLength();
         else if (Cls == UMaterialExpressionDistance::StaticClass()) E = new UMaterialExpressionDistance();
+        else if (Cls == UMaterialExpressionSmoothStep::StaticClass()) E = new UMaterialExpressionSmoothStep();
+        else if (Cls == UMaterialExpressionInverseLinearInterpolate::StaticClass()) E = new UMaterialExpressionInverseLinearInterpolate();
+        else if (Cls == UMaterialExpressionSphereMask::StaticClass()) E = new UMaterialExpressionSphereMask();
+        else if (Cls == UMaterialExpressionReflectionVectorWS::StaticClass()) E = new UMaterialExpressionReflectionVectorWS();
+        else if (Cls == UMaterialExpressionSign::StaticClass()) E = new UMaterialExpressionSign();
+        else if (Cls == UMaterialExpressionExponential2::StaticClass()) E = new UMaterialExpressionExponential2();
+        else if (Cls == UMaterialExpressionExponential::StaticClass()) E = new UMaterialExpressionExponential();
+        else if (Cls == UMaterialExpressionLogarithm::StaticClass()) E = new UMaterialExpressionLogarithm();
+        else if (Cls == UMaterialExpressionLogarithm10::StaticClass()) E = new UMaterialExpressionLogarithm10();
+        else if (Cls == UMaterialExpressionArccosine::StaticClass()) E = new UMaterialExpressionArccosine();
+        else if (Cls == UMaterialExpressionArccosineFast::StaticClass()) E = new UMaterialExpressionArccosineFast();
+        else if (Cls == UMaterialExpressionArctangent2Fast::StaticClass()) E = new UMaterialExpressionArctangent2Fast();
         else if (Cls == UMaterialExpressionMin::StaticClass()) E = new UMaterialExpressionMin();
         else if (Cls == UMaterialExpressionMax::StaticClass()) E = new UMaterialExpressionMax();
         else if (Cls == UMaterialExpressionClamp::StaticClass()) E = new UMaterialExpressionClamp();
         else if (Cls == UMaterialExpressionIf::StaticClass()) E = new UMaterialExpressionIf();
         else if (Cls == UMaterialExpressionSaturate::StaticClass()) E = new UMaterialExpressionSaturate();
         else if (Cls == UMaterialExpressionPanner::StaticClass()) E = new UMaterialExpressionPanner();
+        else if (Cls == UMaterialExpressionDeriveNormalZ::StaticClass()) E = new UMaterialExpressionDeriveNormalZ();
+        else if (Cls == UMaterialExpressionReroute::StaticClass()) E = new UMaterialExpressionReroute();
         else if (Cls == UMaterialExpressionAbs::StaticClass()) E = new UMaterialExpressionAbs();
         else if (Cls == UMaterialExpressionOneMinus::StaticClass()) E = new UMaterialExpressionOneMinus();
+        else if (Cls == UMaterialExpressionConstantBiasScale::StaticClass()) E = new UMaterialExpressionConstantBiasScale();
         else if (Cls == UMaterialExpressionFrac::StaticClass()) E = new UMaterialExpressionFrac();
         else if (Cls == UMaterialExpressionFloor::StaticClass()) E = new UMaterialExpressionFloor();
         else if (Cls == UMaterialExpressionCeil::StaticClass()) E = new UMaterialExpressionCeil();

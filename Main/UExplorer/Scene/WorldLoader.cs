@@ -673,6 +673,11 @@ public static class WorldLoader
         Collect("StaticMeshComponent");
         Collect("SkeletalMeshComponent");
         Collect("LandscapeComponents");
+        Collect("CaptureComponent");
+        Collect("CaptureComponent2D");
+        Collect("CaptureComponentCube");
+        Collect("CameraComponent");
+        Collect("CineCameraComponent");
 
         var seen = new HashSet<UObject>(ReferenceEqualityComparer.Instance);
         var compObjects = new List<UObject>();
@@ -946,6 +951,110 @@ public static class WorldLoader
                 node = niagNode;
             }
         }
+        else if (compObj.ExportType.Contains("SceneCaptureComponent2D", StringComparison.OrdinalIgnoreCase) ||
+                 compObj.ExportType.Contains("SceneCaptureComponentCube", StringComparison.OrdinalIgnoreCase))
+        {
+            var isCube = compObj.ExportType.Contains("Cube", StringComparison.OrdinalIgnoreCase);
+            var cap = new SceneCapture
+            {
+                Name = compObj.Name,
+                ClassName = compObj.ExportType,
+                Path = compObj.GetPathName(),
+                SourceObject = compObj,
+                IsCube = isCube,
+                FovAngle = UnrealSpace.GetInherited(compObj, "FOVAngle", 90f),
+                ProjectionType = ReadEnumProp(compObj, "ProjectionType", "Perspective"),
+                OrthoWidth = UnrealSpace.GetInherited(compObj, "OrthoWidth", 512f),
+                CaptureSource = ReadEnumProp(compObj, "CaptureSource", isCube ? "SCS_SceneColorHDR" : "SCS_SceneColorHDR"),
+                PrimitiveRenderMode = ReadEnumProp(compObj, "PrimitiveRenderMode", "PRM_RenderScenePrimitives"),
+                CompositeMode = ReadEnumProp(compObj, "CompositeMode", "SCCM_Overwrite"),
+                CaptureEveryFrame = UnrealSpace.GetInherited(compObj, "bCaptureEveryFrame", true),
+                CaptureOnMovement = UnrealSpace.GetInherited(compObj, "bCaptureOnMovement", true),
+                AlwaysPersistRenderingState = UnrealSpace.GetInherited(compObj, "bAlwaysPersistRenderingState", false),
+                UseRayTracingIfEnabled = UnrealSpace.GetInherited(compObj, "bUseRayTracingIfEnabled", false),
+                ConsiderUnrenderedOpaquePixelAsFullyTranslucent = UnrealSpace.GetInherited(compObj, "bConsiderUnrenderedOpaquePixelAsFullyTranslucent", false),
+                UseShowOnlyList = UnrealSpace.GetInherited(compObj, "bUseShowOnlyList", false),
+                MaxViewDistanceOverride = UnrealSpace.GetInherited(compObj, "MaxViewDistanceOverride", -1f),
+                CaptureSortPriority = UnrealSpace.GetInherited(compObj, "CaptureSortPriority", 0),
+                PostProcessBlendWeight = UnrealSpace.GetInherited(compObj, "PostProcessBlendWeight", 1f),
+                UseCustomProjectionMatrix = UnrealSpace.GetInherited(compObj, "bUseCustomProjectionMatrix", false),
+                EnableClipPlane = UnrealSpace.GetInherited(compObj, "bEnableClipPlane", false)
+            };
+            if (UnrealSpace.TryGetInherited(compObj, "CustomNearClippingPlane", out float nearClip))
+                cap.CustomNearClippingPlane = nearClip;
+            if (UnrealSpace.TryGetInherited(compObj, "ClipPlaneBase", out FVector cpBase))
+                cap.ClipPlaneBase = new Vector3(cpBase.X, cpBase.Y, cpBase.Z);
+            if (UnrealSpace.TryGetInherited(compObj, "ClipPlaneNormal", out FVector cpNorm))
+                cap.ClipPlaneNormal = new Vector3(cpNorm.X, cpNorm.Y, cpNorm.Z);
+            if (UnrealSpace.TryGetInherited(compObj, "TextureTarget", out FPackageIndex? rtIdx) && rtIdx is { IsNull: false } &&
+                UnrealSpace.Load(rtIdx) is { } rtObj)
+            {
+                cap.TextureTarget = rtObj;
+            }
+            if (UnrealSpace.TryGetInherited(compObj, "PostProcessSettings", out FStructFallback? ppStruct) && ppStruct is not null)
+                ReadPostProcessSettingsDict(ppStruct, cap.PostProcessSettings);
+            if (UnrealSpace.TryGetInherited(compObj, "ShowFlagSettings", out FStructFallback[]? sfArr) && sfArr is not null)
+            {
+                foreach (var sf in sfArr)
+                {
+                    if (sf.TryGetValue(out string sfName, "ShowFlagName") && !string.IsNullOrWhiteSpace(sfName))
+                        cap.ShowFlagSettings.Add((sfName, sf.GetOrDefault("Enabled", true)));
+                }
+            }
+            node = cap;
+        }
+        else if (compObj.ExportType.Contains("CameraComponent", StringComparison.OrdinalIgnoreCase))
+        {
+            var isCine = compObj.ExportType.Contains("CineCamera", StringComparison.OrdinalIgnoreCase);
+            var cam = new SceneCamera
+            {
+                Name = compObj.Name,
+                ClassName = compObj.ExportType,
+                Path = compObj.GetPathName(),
+                SourceObject = compObj,
+                IsCineCamera = isCine,
+                FieldOfView = UnrealSpace.GetInherited(compObj, "FieldOfView", 90f),
+                AspectRatio = UnrealSpace.GetInherited(compObj, "AspectRatio", 1.777778f),
+                ConstrainAspectRatio = UnrealSpace.GetInherited(compObj, "bConstrainAspectRatio", false),
+                ProjectionMode = ReadEnumProp(compObj, "ProjectionMode", "Perspective"),
+                OrthoWidth = UnrealSpace.GetInherited(compObj, "OrthoWidth", 512f),
+                OrthoNearClipPlane = UnrealSpace.GetInherited(compObj, "OrthoNearClipPlane", 0f),
+                OrthoFarClipPlane = UnrealSpace.GetInherited(compObj, "OrthoFarClipPlane", 2097152f),
+                UsePawnControlRotation = UnrealSpace.GetInherited(compObj, "bUsePawnControlRotation", false),
+                PostProcessBlendWeight = UnrealSpace.GetInherited(compObj, "PostProcessBlendWeight", 1f)
+            };
+            if (UnrealSpace.TryGetInherited(compObj, "PostProcessSettings", out FStructFallback? ppStruct) && ppStruct is not null)
+                ReadPostProcessSettingsDict(ppStruct, cam.PostProcessSettings);
+            if (isCine)
+            {
+                if (UnrealSpace.TryGetInherited(compObj, "Filmback", out FStructFallback? fb) && fb is not null)
+                {
+                    cam.SensorWidth = fb.GetOrDefault("SensorWidth", cam.SensorWidth);
+                    cam.SensorHeight = fb.GetOrDefault("SensorHeight", cam.SensorHeight);
+                }
+                if (UnrealSpace.TryGetInherited(compObj, "LensSettings", out FStructFallback? lens) && lens is not null)
+                {
+                    cam.MinFocalLength = lens.GetOrDefault("MinFocalLength", cam.MinFocalLength);
+                    cam.MaxFocalLength = lens.GetOrDefault("MaxFocalLength", cam.MaxFocalLength);
+                    cam.MinFStop = lens.GetOrDefault("MinFStop", cam.MinFStop);
+                    cam.MaxFStop = lens.GetOrDefault("MaxFStop", cam.MaxFStop);
+                    cam.SqueezeFactor = lens.GetOrDefault("SqueezeFactor", cam.SqueezeFactor);
+                    cam.DiaphragmBladeCount = lens.GetOrDefault("DiaphragmBladeCount", cam.DiaphragmBladeCount);
+                }
+                cam.CurrentFocalLength = UnrealSpace.GetInherited(compObj, "CurrentFocalLength", cam.CurrentFocalLength);
+                cam.CurrentAperture = UnrealSpace.GetInherited(compObj, "CurrentAperture", cam.CurrentAperture);
+                if (UnrealSpace.TryGetInherited(compObj, "FocusSettings", out FStructFallback? fs) && fs is not null)
+                {
+                    var fm = fs.Properties.FirstOrDefault(p => p.Name.Text == "FocusMethod")?.Tag?.GenericValue?.ToString();
+                    if (!string.IsNullOrWhiteSpace(fm)) cam.FocusMethod = fm;
+                    cam.ManualFocusDistance = fs.GetOrDefault("ManualFocusDistance", cam.ManualFocusDistance);
+                    cam.FocusOffset = fs.GetOrDefault("FocusOffset", cam.FocusOffset);
+                    cam.SmoothFocusChanges = fs.GetOrDefault("bSmoothFocusChanges", cam.SmoothFocusChanges);
+                    cam.FocusSmoothingInterpSpeed = fs.GetOrDefault("FocusSmoothingInterpSpeed", cam.FocusSmoothingInterpSpeed);
+                }
+            }
+            node = cam;
+        }
         else if (compObj is USceneComponent || compObj.ExportType.EndsWith("Component", StringComparison.Ordinal) && UnrealSpace.TryGetInherited(compObj, "RelativeLocation", out FVector _))
         {
             node = new SceneObject { Name = compObj.Name, ClassName = compObj.ExportType, Path = compObj.GetPathName(), SourceObject = compObj };
@@ -1134,6 +1243,72 @@ public static class WorldLoader
         var priority = UnrealSpace.GetInherited(compObj, "Priority", 0f) + (UnrealSpace.GetInherited(compObj, "bUnbound", true) ? 0f : -100f);
         if (UnrealSpace.TryGetInherited(compObj, "Settings", out FStructFallback settings) && settings is not null)
             ApplyPostProcessStruct(settings, priority, level);
+    }
+
+    private static string ReadEnumProp(UObject obj, string propName, string fallback)
+    {
+        UObject? cur = obj;
+        for (var depth = 0; cur is not null && depth < 16; depth++, cur = UnrealSpace.Template(cur))
+        {
+            var tag = cur.Properties.FirstOrDefault(p => p.Name.Text.Equals(propName, StringComparison.OrdinalIgnoreCase))?.Tag?.GenericValue;
+            if (tag is not null)
+            {
+                var s = tag.ToString();
+                if (!string.IsNullOrWhiteSpace(s)) return s;
+            }
+        }
+        return fallback;
+    }
+
+    private static void ReadPostProcessSettingsDict(FStructFallback pp, Dictionary<string, object?> dst)
+    {
+        var activeOverrides = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var prop in pp.Properties)
+        {
+            if (prop.Name.Text.StartsWith("bOverride_", StringComparison.OrdinalIgnoreCase) &&
+                prop.Tag?.GenericValue is bool b && b)
+            {
+                activeOverrides.Add(prop.Name.Text["bOverride_".Length..]);
+                dst[prop.Name.Text] = true;
+            }
+        }
+        foreach (var prop in pp.Properties)
+        {
+            var pName = prop.Name.Text;
+            if (!activeOverrides.Contains(pName) || prop.Tag?.GenericValue is null) continue;
+            var val = prop.Tag.GenericValue;
+            switch (val)
+            {
+                case bool bv: dst[pName] = bv; break;
+                case float fv: dst[pName] = fv; break;
+                case double dv: dst[pName] = (float)dv; break;
+                case int iv: dst[pName] = iv; break;
+                case uint uv: dst[pName] = (int)uv; break;
+                case byte byv: dst[pName] = (int)byv; break;
+                case FLinearColor lc: dst[pName] = new[] { lc.R, lc.G, lc.B, lc.A }; break;
+                case FVector4 v4: dst[pName] = new[] { v4.X, v4.Y, v4.Z, v4.W }; break;
+                case FVector v3: dst[pName] = new[] { v3.X, v3.Y, v3.Z }; break;
+                case FVector2D v2: dst[pName] = new[] { v2.X, v2.Y }; break;
+                case FName fn when !fn.IsNone: dst[pName] = fn.Text; break;
+                case string sv: dst[pName] = sv; break;
+                case Enum ev: dst[pName] = ev.ToString(); break;
+                case FScriptStruct ss when ss.StructType is FStructFallback sub:
+                    if (sub.TryGetValue(out float rx, "X") && sub.TryGetValue(out float ry, "Y"))
+                    {
+                        if (sub.TryGetValue(out float rz, "Z"))
+                        {
+                            if (sub.TryGetValue(out float rw, "W")) dst[pName] = new[] { rx, ry, rz, rw };
+                            else dst[pName] = new[] { rx, ry, rz };
+                        }
+                        else dst[pName] = new[] { rx, ry };
+                    }
+                    else if (sub.TryGetValue(out float cr, "R") && sub.TryGetValue(out float cg, "G") && sub.TryGetValue(out float cb, "B"))
+                    {
+                        dst[pName] = new[] { cr, cg, cb, sub.GetOrDefault("A", 1f) };
+                    }
+                    break;
+            }
+        }
     }
 
     private static void ApplyPostProcessStruct(FStructFallback settings, float priority, SceneLevel level)

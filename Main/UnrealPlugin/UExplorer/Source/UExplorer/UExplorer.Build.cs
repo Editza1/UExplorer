@@ -50,7 +50,8 @@ public class UExplorer : ModuleRules
 			"DesktopPlatform",
 			"ApplicationCore",
 			"InputCore",
-			"WorkspaceMenuStructure"
+			"WorkspaceMenuStructure",
+			"CinematicCamera"
 		});
 	}
 }

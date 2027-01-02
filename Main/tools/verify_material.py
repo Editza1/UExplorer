@@ -91,15 +91,48 @@ def compute_eff_swizzle(swiz: str, dst_mask: str = "", opcode: str = "") -> str:
     return swiz
 
 
-def parse_asm(lines: List[str]):
+def parse_asm(lines: List[str], return_icb: bool = False):
     input_sig = {}
     in_sig = False
     insts = []
     past_dcl = False
+    icb_rows = []
+    icb_raw_rows = []
+    in_icb = False
 
     for raw in lines:
         line = raw.strip()
         if not line:
+            continue
+        if in_icb or line.lower().startswith("dcl_immediateconstantbuffer"):
+            in_icb = True
+            for m_row in re.finditer(r"\{([^{}]+)\}", line):
+                parts = [p.strip() for p in m_row.group(1).split(",") if p.strip()]
+                if len(parts) >= 4:
+                    icb_raw_rows.append(parts[:4])
+            if line.endswith("}") and not line.endswith("},"):
+                in_icb = False
+                icb_has_float = any(
+                    ("." in t or "e" in t.lower() or "INF" in t.upper() or "NAN" in t.upper() or "IND" in t.upper())
+                    for row in icb_raw_rows for t in row if not t.lower().startswith("0x")
+                )
+                for row in icb_raw_rows:
+                    row_u = []
+                    for tok in row:
+                        if tok.lower().startswith("0x"):
+                            row_u.append(int(tok, 16) & 0xFFFFFFFF)
+                        elif icb_has_float:
+                            tu = tok.upper()
+                            if "NAN" in tu or "IND" in tu:
+                                row_u.append(_f2u(float("nan")))
+                            elif "INF" in tu:
+                                row_u.append(_f2u(float("-inf") if tu.startswith("-") else float("inf")))
+                            else:
+                                row_u.append(_f2u(float(tok)))
+                        else:
+                            row_u.append(int(tok) & 0xFFFFFFFF)
+                    icb_rows.append(row_u)
+                icb_raw_rows = []
             continue
         if "Input signature:" in line:
             in_sig = True
@@ -168,14 +201,17 @@ def parse_asm(lines: List[str]):
 
         insts.append((opcode, b_sat, args, line))
 
+    if return_icb:
+        return input_sig, insts, icb_rows
     return input_sig, insts
 
 
 class DxbcVM:
-    def __init__(self, mat: dict, input_sig: dict, insts: list, is_vs: bool = False):
+    def __init__(self, mat: dict, input_sig: dict, insts: list, is_vs: bool = False, icb_rows: Optional[List[List[int]]] = None):
         self.mat = mat
         self.input_sig = input_sig
         self.insts = insts
+        self.icb_rows = icb_rows or []
         self.prim_stride = 44 if (mat and mat.get("_is_ue5")) else 36
         if self.prim_stride == 36:
             # Prefer the exact GPUScene stride constant emitted in the shader before falling back to EngineVersion
@@ -532,8 +568,13 @@ class DxbcVM:
                 if slot == 5: return _to_u32_vec([0.0, 1.0, 0.0, 0.0])
                 if slot == 6: return _to_u32_vec([0.0, 0.0, 1.0, 0.0])
                 if slot == 12: return _to_u32_vec([0.0, 0.0, 1.0, 0.0])
-                if slot == 13: return _to_u32_vec([1.0, 0.0, 1.0, 1.0])
+                if slot == 13: return _to_u32_vec([1.0, 1.0, 0.0, 0.0])  # UE4 DecalParams: FadeAlpha, LifetimeOpacity
+                if slot == 14: return _to_u32_vec([1.0, 1.0, 0.0, 0.0])  # UE5 DecalParams: FadeAlpha, LifetimeOpacity
                 return _to_u32_vec([0.0, 0.0, 0.0, 0.0])
+            if base.startswith("icb[") and self.icb_rows:
+                slot = _eval_cb_slot(base[4:-1])
+                slot = min(max(0, slot), len(self.icb_rows) - 1)
+                return list(self.icb_rows[slot])
             if base in regs_u:
                 return list(regs_u[base])
             if base.startswith("cb") and "[" in base:
@@ -897,6 +938,14 @@ class DxbcVM:
             elif op == "not":
                 a = get_op_u(args[1])
                 set_op_u(args[0], [(~a[i]) & 0xFFFFFFFF for i in range(4)])
+            elif op == "udiv":
+                a, b = get_op_u(args[2]), get_op_u(args[3])
+                q = [(a[i] // b[i]) if b[i] else 0xFFFFFFFF for i in range(4)]
+                r = [(a[i] % b[i]) if b[i] else a[i] for i in range(4)]
+                if args[0] != "null":
+                    set_op_u(args[0], q)
+                if args[1] != "null":
+                    set_op_u(args[1], r)
             elif op == "imul":
                 a, b = get_op_u(args[2], int_neg=True), get_op_u(args[3], int_neg=True)
                 lo = [((_u2i(a[i]) * _u2i(b[i])) & 0xFFFFFFFF) for i in range(4)]
@@ -980,7 +1029,8 @@ class DxbcVM:
                         elif off_val == 18:
                             vec = [0.0, 0.0, 0.0, 100.0]
                         elif off_val == 19:
-                            vec = env["obj_pos"] + [0.0]
+                            # UE 5.0 GPUScene FPrimitiveSceneData (stride=37): ObjectBounds = (PositionLow.xyz, ObjectRadius)
+                            vec = env["obj_pos"] + [100.0]
                         elif off_val == 25:
                             vec = [-100.0, -100.0, -100.0, 0.0]
                         elif off_val == 26:
@@ -1080,7 +1130,13 @@ class DxbcVM:
                     set_op_f(args[0], vec)
             elif op.startswith("sample"):
                 if "(texture3d)" in raw or "(texturecube)" in raw:
-                    set_op_f(args[0], [0.0, 0.0, 0.0, 1.0], sat)
+                    _, t_swiz = split_reg_swizzle(args[2])
+                    vec3d = [0.0, 0.0, 0.0, 1.0]
+                    if t_swiz:
+                        vec3d = [vec3d[SWIZ_MAP[c]] for c in t_swiz]
+                        while len(vec3d) < 4:
+                            vec3d.append(vec3d[-1])
+                    set_op_f(args[0], vec3d, sat)
                     ip += 1
                     continue
                 uv = get_op_f(args[1])
@@ -1194,7 +1250,7 @@ def make_test_envs(mat: dict, input_sig: dict = None):
                     elif is_niagara_sprite or "ParticleSprite" in vf or (is_niagara_mesh and not has_tc0):
                         inputs[reg] = [u, v, 0.0, 0.0]
                     else:
-                        inputs[reg] = [u * 0.5, v * 0.5, 0.0, 0.0]
+                        inputs[reg] = [u * 0.5, v * 0.5, u * 0.25, v * 0.25]
                 elif sem == "TEXCOORD" and idx == 2:
                     if is_niagara_ribbon:
                         inputs[reg] = [1.0, 1.0, 1.0, 1.0]
@@ -1213,9 +1269,9 @@ def make_test_envs(mat: dict, input_sig: dict = None):
                         inputs[reg] = [u * 0.25, v * 0.25, u * 0.25, v * 0.25]
                 elif sem == "TEXCOORD" and idx == 5 and is_cascade_particle and not has_col1:
                     inputs[reg] = [1.0, 1.0, 1.0, 1.0]
-                elif sem == "TEXCOORD" and idx == 9:
+                elif sem == "TEXCOORD" and idx in (8, 9):
                     inputs[reg] = [twpos[0], twpos[1], twpos[2], 1.0]
-                elif sem == "TEXCOORD" and idx in (7, 8):
+                elif sem == "TEXCOORD" and idx == 7:
                     inputs[reg] = [0.0, 0.0, 0.0, 1.0]
                 elif sem in ("PARTICLE_RANDOM", "PARTICLE_TIME"):
                     inputs[reg] = [0.5, 0.5, 0.5, 0.5]
@@ -1252,6 +1308,10 @@ def make_test_envs(mat: dict, input_sig: dict = None):
             "view_cb": {
                 1: [1.0, 1.0, 1.0, 1.0] if is_ui_dom else [0.0, 1.0, 0.0, 0.0],
                 3: [0.0, 0.0, 0.0, 0.0] if is_ui_dom else [0.0, 0.0, 0.0, 1.0],
+                4: [1.0, 0.0, 0.0, 0.0],
+                5: [0.0, 1.0, 0.0, 0.0],
+                6: [0.0, 0.0, 0.0, 1.0],
+                7: [pre_view[0], pre_view[1], 0.0, pre_view[2]],
                 12: [1, 0, 0, 0],
                 13: [0, 1, 0, 0],
                 14: [0, 0, 1, 0],
@@ -1262,6 +1322,8 @@ def make_test_envs(mat: dict, input_sig: dict = None):
                 25: [0, 1, 0, 0],
                 26: [0, 0, 1, 0],
                 31: [0, 0, 1, 0],
+                36: [1.0, 0.0, 0.0, 0.0],
+                37: [0.0, 1.0, 0.0, 0.0],
                 44: [1, 0, 0, 0],
                 45: [0, 1, 0, 0],
                 46: [0, 0, 1, 0],
@@ -1286,7 +1348,10 @@ def make_test_envs(mat: dict, input_sig: dict = None):
                 143: [0.0, 0.0, 0.0, 0.0],
                 144: [RawU32(1), RawU32(0), RawU32(1), RawU32(1)],
                 145: [0.0, 0.0, 0.0, 0.0],
+                152: [0.0, 0.0, 0.0, 0.0],
                 154: [RawU32(0), RawU32(0), RawU32(0), RawU32(0)],
+                155: [0.0, 0.0, 1.0, 0.0],  # View.AtmosphereLightDirection[0] (matches SkyAtmosphereLightDirection)
+                161: [0.0, 0.0, 1.0, 0.0],  # Remapped View.AtmosphereLightDirection[0]
                 183: [0.0, 0.0, 0.0, 0.0],
                 185: [0.0, 0.0, 0.0, 0.0],
                 229: [0.0, 0.0, 0.0, 1.0],
@@ -2221,6 +2286,11 @@ def eval_cpp_graph(graph: dict, mat: dict, env: dict, prop_key: str = "EmissiveC
             a, ch = get_in(n, "", 0.0); res = [float(math.ceil(a[i])) for i in range(4)]
         elif c == "UMaterialExpressionRound":
             a, ch = get_in(n, "", 0.0); res = [float(round(a[i])) for i in range(4)]
+        elif c == "UMaterialExpressionTruncate":
+            a, ch = get_in(n, "", 0.0); res = [float(math.trunc(a[i])) for i in range(4)]
+        elif c == "UMaterialExpressionFmod":
+            a, ca = get_in(n, "A", 0.0); b, cb = get_in(n, "B", 1.0)
+            ch = max(ca, cb); res = [math.fmod(a[i], b[i]) if abs(b[i]) > 1e-12 else 0.0 for i in range(4)]
         elif c == "UMaterialExpressionSquareRoot":
             a, ch = get_in(n, "", 0.0); res = [math.sqrt(max(0.0, a[i])) for i in range(4)]
         elif c == "UMaterialExpressionLogarithm2":
@@ -2249,7 +2319,7 @@ def eval_vs_wpo(mat: dict, env: dict) -> Optional[List[float]]:
     if not vs_asm:
         return None
     vs_lines = vs_asm.splitlines()
-    vs_sig, vs_insts = parse_asm(vs_lines)
+    vs_sig, vs_insts, vs_icb = parse_asm(vs_lines, return_icb=True)
     sv_reg = "o5"
     for ln in vs_lines:
         s = ln.strip()
@@ -2261,8 +2331,9 @@ def eval_vs_wpo(mat: dict, env: dict) -> Optional[List[float]]:
     has_attr0 = any(sem == "ATTRIBUTE" and idx == 0 for sem, idx in vs_sig.values())
     if not has_attr0 or (vs_sig.get("v0", ("", -1))[0] == "SV_VertexID" and vs_sig.get("v1", ("", -1))[0] == "SV_InstanceID"):
         return None
-    # Skip GPUSkinVertexFactory VS lacking bone matrix palette buffer t0
-    if "dcl_resource_buffer" in vs_asm and any(sem == "ATTRIBUTE" and idx == 14 for sem, idx in vs_sig.values()):
+    # Skip GPUSkinVertexFactory VS lacking bone matrix palette buffer t0 (ignore unused signature ATTRIBUTE 14 lacking dcl_input)
+    dcl_in_regs = set(re.findall(r"^\s*dcl_input(?:_sgv)?\s+(v\d+)\b", vs_asm, flags=re.M))
+    if "dcl_resource_buffer" in vs_asm and any(sem == "ATTRIBUTE" and idx == 14 and reg in dcl_in_regs for reg, (sem, idx) in vs_sig.items()):
         return None
     vs_inputs = {}
     local_pos = [(env["wpos"][i] - env["obj_pos"][i]) / env["obj_scale"][i] for i in range(3)] + [1.0]
@@ -2349,7 +2420,7 @@ def eval_vs_wpo(mat: dict, env: dict) -> Optional[List[float]]:
                 6: [0.0, 0.0, os_v[2], op_v[2]],
             })
         vs_env["struct_buffers"] = vs_sb
-        soa_slots = {int(s) for s in re.findall(r"\b(?:iadd|ishl|imad)\b[^\n]*cb0\[(\d+)\]\.x", vs_asm) if int(s) >= 250}
+        soa_slots = {int(s) for s in re.findall(r"\b(?:iadd|ishl|imad)\b[^\n]*cb\d+\[(\d+)\]\.x", vs_asm) if int(s) >= 250}
         if not soa_slots:
             soa_slots = {272}
         for s_idx in soa_slots:
@@ -2365,7 +2436,7 @@ def eval_vs_wpo(mat: dict, env: dict) -> Optional[List[float]]:
             elif "UE5_7" in eng_v or "UE5_8" in eng_v:
                 vs_vcb[128] = [0.0, 0.0, 0.0, 0.0]
     vs_env["view_cb"] = vs_vcb
-    vs_vm = DxbcVM(mat, vs_sig, vs_insts, is_vs=True)
+    vs_vm = DxbcVM(mat, vs_sig, vs_insts, is_vs=True, icb_rows=vs_icb)
     # Pre-UE 4.18 (GAME_UE4_17 / 1.10) PassCB carries TranslatedWorldToClip in cb0[k..k+3] and ClampToNearPlane in cb0[k+4]
     if vs_vm.view_cb != "cb0" and vs_vm.mat_cb != "cb0":
         m_tw2c = re.search(
@@ -2400,8 +2471,9 @@ def eval_vs_wpo(mat: dict, env: dict) -> Optional[List[float]]:
     if sv[:3] == [0.0, 0.0, 0.0]:
         return None
     if ("UE5_7" in eng_v or "UE5_8" in eng_v) and dcl_s4 and dcl_s16:
-        # UE 5.7/5.8 GPUScene VS uses zeroed Primitive.PositionHigh + ViewTileOffset in this fixture (no PreViewTranslation added)
-        return [sv[i] - env["wpos"][i] for i in range(3)]
+        # Stale exports lacking 89->70 remap add 0 instead of PreViewTranslation; remapped exports output true TranslatedWorldPos.
+        if not re.search(r"\bcb0\[70\]", vs_asm):
+            return [sv[i] - env["wpos"][i] for i in range(3)]
     pre_view = env["view_cb"][70]
     twpos = [env["wpos"][i] + pre_view[i] for i in range(3)]
     return [sv[i] - twpos[i] for i in range(3)]
@@ -2419,8 +2491,8 @@ def verify_cpp_dir_detail(d: str, verbose: bool = True) -> Tuple[float, str]:
         return -1.0, ""
     mat = json.load(open(mat_path))
     lines = open(asm_path).read().splitlines()
-    input_sig, insts = parse_asm(lines)
-    vm = DxbcVM(mat, input_sig, insts)
+    input_sig, insts, icb_rows = parse_asm(lines, return_icb=True)
+    vm = DxbcVM(mat, input_sig, insts, icb_rows=icb_rows)
     exe = os.path.join(os.path.dirname(__file__), "headless_ue5", "verify_translator.exe")
     with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
         tmp_json = tf.name
@@ -2540,7 +2612,7 @@ def find_first_divergence(d: str) -> Optional[Tuple[int, str, str, str]]:
         return None
     mat = json.load(open(mat_path))
     lines = open(asm_path).read().splitlines()
-    sig, insts = parse_asm(lines)
+    sig, insts, icb_rows = parse_asm(lines, return_icb=True)
     env = make_test_envs(mat, sig)[0]
     for k in range(1, len(insts) + 1):
         sub = insts[:k]
@@ -2550,7 +2622,7 @@ def find_first_divergence(d: str) -> Optional[Tuple[int, str, str, str]]:
         if not args or args[0] == "null":
             continue
         dst_base, dst_mask = split_reg_swizzle(args[0])
-        dx_r = DxbcVM(mat, sig, sub).run(env).get(dst_base, [0.0]*4)
+        dx_r = DxbcVM(mat, sig, sub, icb_rows=icb_rows).run(env).get(dst_base, [0.0]*4)
         sr = TranslatorSim(mat, sig, sub).build()
         snode = sr.get(args[0]) or sr.get(dst_base)
         if snode is None and len(dst_mask) > 1:
@@ -2573,8 +2645,8 @@ def verify_dir(d: str, verbose: bool = True) -> float:
         return -1.0
     mat = json.load(open(mat_path))
     lines = open(asm_path).read().splitlines()
-    input_sig, insts = parse_asm(lines)
-    vm = DxbcVM(mat, input_sig, insts)
+    input_sig, insts, icb_rows = parse_asm(lines, return_icb=True)
+    vm = DxbcVM(mat, input_sig, insts, icb_rows=icb_rows)
     sim = TranslatorSim(mat, input_sig, insts)
     t_regs = sim.build()
     o0_node = t_regs.get("o0.xyz") or t_regs.get("o0")

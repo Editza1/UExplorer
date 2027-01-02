@@ -1,8 +1,23 @@
 #include "UExplorerAssetImporter.h"
+#include "Engine/CanvasRenderTarget2D.h"
+#include "Engine/TextureRenderTarget.h"
+#include "Engine/TextureRenderTarget2D.h"
+#include "Engine/TextureRenderTarget2DArray.h"
+#include "Engine/TextureRenderTargetCube.h"
+#include "Engine/TextureRenderTargetVolume.h"
 #include "Misc/EngineVersionComparison.h"
 #include "AudioDecompress.h"
 #include "Components/DecalComponent.h"
 #include "Engine/DecalActor.h"
+#include "Engine/SceneCapture2D.h"
+#include "Engine/SceneCaptureCube.h"
+#include "Components/SceneCaptureComponent.h"
+#include "Components/SceneCaptureComponent2D.h"
+#include "Components/SceneCaptureComponentCube.h"
+#include "Camera/CameraActor.h"
+#include "Camera/CameraComponent.h"
+#include "CineCameraActor.h"
+#include "CineCameraComponent.h"
 #include "Interfaces/IAudioFormat.h"
 #include "Sound/SoundWave.h"
 #include "UExplorerShaderTranslator.h"
@@ -498,6 +513,10 @@ bool FUExplorerAssetImporter::ImportManifestJson(const FString& JsonText)
 	{
 		return ImportCurveAtlasFromJson((*FilesObj)->GetStringField(TEXT("CurveAtlasJson"))) != nullptr;
 	}
+	if (Kind.Contains(TEXT("RenderTarget"), ESearchCase::IgnoreCase))
+	{
+		return ImportRenderTargetFromJson((*FilesObj)->GetStringField(TEXT("RenderTargetJson"))) != nullptr;
+	}
 	if (Kind.Equals(TEXT("CurveLinearColor"), ESearchCase::IgnoreCase) ||
 		Kind.Equals(TEXT("CurveFloat"), ESearchCase::IgnoreCase) ||
 		Kind.Equals(TEXT("CurveVector"), ESearchCase::IgnoreCase))
@@ -579,7 +598,11 @@ namespace
 	// re-importing the same multi-MB material.json, static mesh, texture, or Niagara files repeatedly.
 	TMap<FString, TWeakObjectPtr<UMaterialInterface>>* GActiveMaterialImportCache = nullptr;
 	TMap<FString, TWeakObjectPtr<UStaticMesh>>* GActiveStaticMeshImportCache = nullptr;
+	TMap<FString, TWeakObjectPtr<USkeletalMesh>>* GActiveSkeletalMeshImportCache = nullptr;
 	TMap<FString, TWeakObjectPtr<UTexture2D>>* GActiveTextureImportCache = nullptr;
+	TMap<FString, TWeakObjectPtr<UCurveBase>>* GActiveCurveImportCache = nullptr;
+	TMap<FString, TWeakObjectPtr<UCurveLinearColorAtlas>>* GActiveCurveAtlasImportCache = nullptr;
+	TMap<FString, TWeakObjectPtr<UTexture>>* GActiveRenderTargetImportCache = nullptr;
 	TSet<FString>* GActiveNiagaraImportCache = nullptr;
 	bool GbInBatchImport = false;
 
@@ -587,18 +610,30 @@ namespace
 	{
 		TMap<FString, TWeakObjectPtr<UMaterialInterface>> Map;
 		TMap<FString, TWeakObjectPtr<UStaticMesh>> MeshMap;
+		TMap<FString, TWeakObjectPtr<USkeletalMesh>> SkelMeshMap;
 		TMap<FString, TWeakObjectPtr<UTexture2D>> TexMap;
+		TMap<FString, TWeakObjectPtr<UCurveBase>> CurveMap;
+		TMap<FString, TWeakObjectPtr<UCurveLinearColorAtlas>> CurveAtlasMap;
+		TMap<FString, TWeakObjectPtr<UTexture>> RtMap;
 		TSet<FString> NiagaraSet;
 		TMap<FString, TWeakObjectPtr<UMaterialInterface>>* Prev = nullptr;
 		TMap<FString, TWeakObjectPtr<UStaticMesh>>* PrevMesh = nullptr;
+		TMap<FString, TWeakObjectPtr<USkeletalMesh>>* PrevSkelMesh = nullptr;
 		TMap<FString, TWeakObjectPtr<UTexture2D>>* PrevTex = nullptr;
+		TMap<FString, TWeakObjectPtr<UCurveBase>>* PrevCurve = nullptr;
+		TMap<FString, TWeakObjectPtr<UCurveLinearColorAtlas>>* PrevCurveAtlas = nullptr;
+		TMap<FString, TWeakObjectPtr<UTexture>>* PrevRt = nullptr;
 		TSet<FString>* PrevNiagara = nullptr;
 		bool bPrevBatch = false;
 		explicit FScopedMaterialImportCache(bool bSetBatch = true)
 		{
 			if (!GActiveMaterialImportCache) { Prev = GActiveMaterialImportCache; GActiveMaterialImportCache = &Map; }
 			if (!GActiveStaticMeshImportCache) { PrevMesh = GActiveStaticMeshImportCache; GActiveStaticMeshImportCache = &MeshMap; }
+			if (!GActiveSkeletalMeshImportCache) { PrevSkelMesh = GActiveSkeletalMeshImportCache; GActiveSkeletalMeshImportCache = &SkelMeshMap; }
 			if (!GActiveTextureImportCache) { PrevTex = GActiveTextureImportCache; GActiveTextureImportCache = &TexMap; }
+			if (!GActiveCurveImportCache) { PrevCurve = GActiveCurveImportCache; GActiveCurveImportCache = &CurveMap; }
+			if (!GActiveCurveAtlasImportCache) { PrevCurveAtlas = GActiveCurveAtlasImportCache; GActiveCurveAtlasImportCache = &CurveAtlasMap; }
+			if (!GActiveRenderTargetImportCache) { PrevRt = GActiveRenderTargetImportCache; GActiveRenderTargetImportCache = &RtMap; }
 			if (!GActiveNiagaraImportCache) { PrevNiagara = GActiveNiagaraImportCache; GActiveNiagaraImportCache = &NiagaraSet; }
 			bPrevBatch = GbInBatchImport;
 			if (bSetBatch) GbInBatchImport = true;
@@ -607,7 +642,11 @@ namespace
 		{
 			if (GActiveMaterialImportCache == &Map) GActiveMaterialImportCache = Prev;
 			if (GActiveStaticMeshImportCache == &MeshMap) GActiveStaticMeshImportCache = PrevMesh;
+			if (GActiveSkeletalMeshImportCache == &SkelMeshMap) GActiveSkeletalMeshImportCache = PrevSkelMesh;
 			if (GActiveTextureImportCache == &TexMap) GActiveTextureImportCache = PrevTex;
+			if (GActiveCurveImportCache == &CurveMap) GActiveCurveImportCache = PrevCurve;
+			if (GActiveCurveAtlasImportCache == &CurveAtlasMap) GActiveCurveAtlasImportCache = PrevCurveAtlas;
+			if (GActiveRenderTargetImportCache == &RtMap) GActiveRenderTargetImportCache = PrevRt;
 			if (GActiveNiagaraImportCache == &NiagaraSet) GActiveNiagaraImportCache = PrevNiagara;
 			GbInBatchImport = bPrevBatch;
 		}
@@ -1097,123 +1136,129 @@ UMaterialInterface* FUExplorerAssetImporter::ImportMaterialFromJson(const FStrin
 		return Fallback;
 	};
 
+	auto ImportTextureWithMeta = [&](const FString& TexName, const FString& PngPath, const TSharedPtr<FJsonObject>* PathsObjPtr, const TSharedPtr<FJsonObject>* MetaRootPtr)
+	{
+		FString TexPkgPath;
+		if (PathsObjPtr && (*PathsObjPtr).IsValid())
+		{
+			(*PathsObjPtr)->TryGetStringField(TexName, TexPkgPath);
+		}
+		const FString TexDestFolder = PackagePathToDestFolder(TexPkgPath, FallbackTexDestFolder);
+
+		TSharedPtr<FJsonObject> MetaObj;
+		if (MetaRootPtr && (*MetaRootPtr).IsValid())
+		{
+			const TSharedPtr<FJsonObject>* FoundMeta = nullptr;
+			if ((*MetaRootPtr)->TryGetObjectField(TexName, FoundMeta) && FoundMeta)
+			{
+				MetaObj = *FoundMeta;
+			}
+		}
+
+		bool bIsNormal = false;
+		bool bIsMask = false;
+		FString CompStr;
+		if (MetaObj.IsValid())
+		{
+			MetaObj->TryGetStringField(TEXT("CompressionSettings"), CompStr);
+			MetaObj->TryGetBoolField(TEXT("IsNormalMap"), bIsNormal);
+			bIsNormal = bIsNormal || CompStr.Contains(TEXT("Normalmap"));
+			bIsMask = !bIsNormal && CompStr.Contains(TEXT("Masks"));
+		}
+		else
+		{
+			bIsNormal = TexName.Contains(TEXT("Normal")) || TexName.EndsWith(TEXT("_N"));
+			bIsMask = !bIsNormal && (TexName.EndsWith(TEXT("_S")) || TexName.Contains(TEXT("Metallic")) || TexName.Contains(TEXT("Mask")) || TexName.Contains(TEXT("ARM")) || TexName.Contains(TEXT("ORM")));
+		}
+
+		FString TypedJsonPath;
+		bool bMetaIsCube = false, bMetaIsVolume = false, bMetaIsAtlas = false, bMetaIsRenderTarget = false;
+		if (MetaObj.IsValid())
+		{
+			MetaObj->TryGetStringField(TEXT("TextureJsonPath"), TypedJsonPath);
+			MetaObj->TryGetBoolField(TEXT("IsCube"), bMetaIsCube);
+			MetaObj->TryGetBoolField(TEXT("IsVolume"), bMetaIsVolume);
+			MetaObj->TryGetBoolField(TEXT("IsCurveAtlas"), bMetaIsAtlas);
+			MetaObj->TryGetBoolField(TEXT("IsRenderTarget"), bMetaIsRenderTarget);
+		}
+		if (!TypedJsonPath.IsEmpty() && FPaths::FileExists(TypedJsonPath))
+		{
+			UTexture* TypedTex = bMetaIsRenderTarget
+				? ImportRenderTargetFromJson(TypedJsonPath)
+				: (bMetaIsAtlas
+					? static_cast<UTexture*>(ImportCurveAtlasFromJson(TypedJsonPath))
+					: ImportTextureFromJson(TypedJsonPath));
+			if (TypedTex)
+			{
+				ImportedAnyTextures.Add(TexName, TypedTex);
+				if (UTexture2D* As2D = Cast<UTexture2D>(TypedTex))
+					ImportedTextures.Add(TexName, As2D);
+				return;
+			}
+		}
+
+		bool bWasNewlyImported = false;
+		if (UTexture2D* Tex = ImportTexturePng(PngPath, TexDestFolder, bIsNormal, bIsMask, /*bDeferPostEditChange=*/MetaObj.IsValid(), &bWasNewlyImported))
+		{
+			if (MetaObj.IsValid())
+			{
+				bool bChanged = false;
+				const TextureCompressionSettings WantComp = ParseCompMode(CompStr, bIsNormal, bIsMask);
+				if (Tex->CompressionSettings != WantComp)
+				{
+					Tex->CompressionSettings = WantComp;
+					bChanged = true;
+				}
+				bool bMetaSrgb = Tex->SRGB;
+				if (MetaObj->TryGetBoolField(TEXT("SRGB"), bMetaSrgb))
+				{
+					const bool bWantSrgb = bIsNormal ? false : bMetaSrgb;
+					if (Tex->SRGB != bWantSrgb)
+					{
+						Tex->SRGB = bWantSrgb;
+						bChanged = true;
+					}
+				}
+				FString AddrXStr, AddrYStr, FilterStr;
+				if (MetaObj->TryGetStringField(TEXT("AddressX"), AddrXStr) && !AddrXStr.IsEmpty())
+				{
+					const TextureAddress WantX = ParseAddrMode(AddrXStr, Tex->AddressX);
+					if (Tex->AddressX != WantX) { Tex->AddressX = WantX; bChanged = true; }
+				}
+				if (MetaObj->TryGetStringField(TEXT("AddressY"), AddrYStr) && !AddrYStr.IsEmpty())
+				{
+					const TextureAddress WantY = ParseAddrMode(AddrYStr, Tex->AddressY);
+					if (Tex->AddressY != WantY) { Tex->AddressY = WantY; bChanged = true; }
+				}
+				if (MetaObj->TryGetStringField(TEXT("Filter"), FilterStr) && !FilterStr.IsEmpty())
+				{
+					const TextureFilter WantFilter = ParseFilterMode(FilterStr, Tex->Filter);
+					if (Tex->Filter != WantFilter) { Tex->Filter = WantFilter; bChanged = true; }
+				}
+				bool bMetaVT = false;
+				if (MetaObj->TryGetBoolField(TEXT("IsVirtualTexture"), bMetaVT) && Tex->VirtualTextureStreaming != bMetaVT)
+				{
+					Tex->VirtualTextureStreaming = bMetaVT;
+					bChanged = true;
+				}
+				// Only rebuild when newly imported (deferred above) or when metadata actually changed.
+				if (bChanged || bWasNewlyImported)
+				{
+					Tex->PostEditChange();
+					Tex->MarkPackageDirty();
+				}
+			}
+			ImportedTextures.Add(TexName, Tex);
+			ImportedAnyTextures.Add(TexName, Tex);
+		}
+	};
+
 	const TSharedPtr<FJsonObject>* TexturesObj = nullptr;
 	if (MatObj->TryGetObjectField(TEXT("Textures"), TexturesObj) && TexturesObj)
 	{
 		for (const auto& Pair : (*TexturesObj)->Values)
 		{
-			const FString TexName(Pair.Key);
-			const FString PngPath = Pair.Value->AsString();
-			FString TexPkgPath;
-			if (TexPathsObj && (*TexPathsObj).IsValid())
-			{
-				(*TexPathsObj)->TryGetStringField(TexName, TexPkgPath);
-			}
-			const FString TexDestFolder = PackagePathToDestFolder(TexPkgPath, FallbackTexDestFolder);
-
-			TSharedPtr<FJsonObject> MetaObj;
-			if (TexMetaRoot && (*TexMetaRoot).IsValid())
-			{
-				const TSharedPtr<FJsonObject>* FoundMeta = nullptr;
-				if ((*TexMetaRoot)->TryGetObjectField(TexName, FoundMeta) && FoundMeta)
-				{
-					MetaObj = *FoundMeta;
-				}
-			}
-
-			bool bIsNormal = false;
-			bool bIsMask = false;
-			FString CompStr;
-			if (MetaObj.IsValid())
-			{
-				MetaObj->TryGetStringField(TEXT("CompressionSettings"), CompStr);
-				MetaObj->TryGetBoolField(TEXT("IsNormalMap"), bIsNormal);
-				bIsNormal = bIsNormal || CompStr.Contains(TEXT("Normalmap"));
-				bIsMask = !bIsNormal && CompStr.Contains(TEXT("Masks"));
-			}
-			else
-			{
-				bIsNormal = TexName.Contains(TEXT("Normal")) || TexName.EndsWith(TEXT("_N"));
-				bIsMask = !bIsNormal && (TexName.Contains(TEXT("_S")) || TexName.Contains(TEXT("Mask")) || TexName.Contains(TEXT("ARM")) || TexName.Contains(TEXT("ORM")));
-			}
-
-			FString TypedJsonPath;
-			bool bMetaIsCube = false, bMetaIsVolume = false, bMetaIsAtlas = false;
-			if (MetaObj.IsValid())
-			{
-				MetaObj->TryGetStringField(TEXT("TextureJsonPath"), TypedJsonPath);
-				MetaObj->TryGetBoolField(TEXT("IsCube"), bMetaIsCube);
-				MetaObj->TryGetBoolField(TEXT("IsVolume"), bMetaIsVolume);
-				MetaObj->TryGetBoolField(TEXT("IsCurveAtlas"), bMetaIsAtlas);
-			}
-			if (!TypedJsonPath.IsEmpty() && FPaths::FileExists(TypedJsonPath))
-			{
-				UTexture* TypedTex = bMetaIsAtlas
-					? static_cast<UTexture*>(ImportCurveAtlasFromJson(TypedJsonPath))
-					: ImportTextureFromJson(TypedJsonPath);
-				if (TypedTex)
-				{
-					ImportedAnyTextures.Add(TexName, TypedTex);
-					if (UTexture2D* As2D = Cast<UTexture2D>(TypedTex))
-						ImportedTextures.Add(TexName, As2D);
-					continue;
-				}
-			}
-
-			bool bWasNewlyImported = false;
-			if (UTexture2D* Tex = ImportTexturePng(PngPath, TexDestFolder, bIsNormal, bIsMask, /*bDeferPostEditChange=*/MetaObj.IsValid(), &bWasNewlyImported))
-			{
-				if (MetaObj.IsValid())
-				{
-					bool bChanged = false;
-					const TextureCompressionSettings WantComp = ParseCompMode(CompStr, bIsNormal, bIsMask);
-					if (Tex->CompressionSettings != WantComp)
-					{
-						Tex->CompressionSettings = WantComp;
-						bChanged = true;
-					}
-					bool bMetaSrgb = Tex->SRGB;
-					if (MetaObj->TryGetBoolField(TEXT("SRGB"), bMetaSrgb))
-					{
-						const bool bWantSrgb = bIsNormal ? false : bMetaSrgb;
-						if (Tex->SRGB != bWantSrgb)
-						{
-							Tex->SRGB = bWantSrgb;
-							bChanged = true;
-						}
-					}
-					FString AddrXStr, AddrYStr, FilterStr;
-					if (MetaObj->TryGetStringField(TEXT("AddressX"), AddrXStr) && !AddrXStr.IsEmpty())
-					{
-						const TextureAddress WantX = ParseAddrMode(AddrXStr, Tex->AddressX);
-						if (Tex->AddressX != WantX) { Tex->AddressX = WantX; bChanged = true; }
-					}
-					if (MetaObj->TryGetStringField(TEXT("AddressY"), AddrYStr) && !AddrYStr.IsEmpty())
-					{
-						const TextureAddress WantY = ParseAddrMode(AddrYStr, Tex->AddressY);
-						if (Tex->AddressY != WantY) { Tex->AddressY = WantY; bChanged = true; }
-					}
-					if (MetaObj->TryGetStringField(TEXT("Filter"), FilterStr) && !FilterStr.IsEmpty())
-					{
-						const TextureFilter WantFilter = ParseFilterMode(FilterStr, Tex->Filter);
-						if (Tex->Filter != WantFilter) { Tex->Filter = WantFilter; bChanged = true; }
-					}
-					bool bMetaVT = false;
-					if (MetaObj->TryGetBoolField(TEXT("IsVirtualTexture"), bMetaVT) && Tex->VirtualTextureStreaming != bMetaVT)
-					{
-						Tex->VirtualTextureStreaming = bMetaVT;
-						bChanged = true;
-					}
-					// Only rebuild when newly imported (deferred above) or when metadata actually changed.
-					if (bChanged || bWasNewlyImported)
-					{
-						Tex->PostEditChange();
-						Tex->MarkPackageDirty();
-					}
-				}
-				ImportedTextures.Add(TexName, Tex);
-				ImportedAnyTextures.Add(TexName, Tex);
-			}
+			ImportTextureWithMeta(FString(Pair.Key), Pair.Value->AsString(), TexPathsObj, TexMetaRoot);
 		}
 	}
 
@@ -1784,7 +1829,20 @@ UMaterialInterface* FUExplorerAssetImporter::ImportMaterialFromJson(const FStrin
 
 	FString PixelShaderAsm, VertexShaderAsm;
 	MatObj->TryGetStringField(TEXT("VertexShaderAsm"), VertexShaderAsm);
-	if (MatObj->TryGetStringField(TEXT("PixelShaderAsm"), PixelShaderAsm))
+	MatObj->TryGetStringField(TEXT("PixelShaderAsm"), PixelShaderAsm);
+	// Disk fallback: some exported materials (e.g. M_NexCo2_ArmadilloCore) have pixel_shader.asm/vertex_shader.asm on disk while JSON field is empty.
+	const FString MatJsonDir = FPaths::GetPath(MaterialJsonPath);
+	if (PixelShaderAsm.IsEmpty())
+	{
+		const FString DiskPs = FPaths::Combine(MatJsonDir, TEXT("pixel_shader.asm"));
+		if (FPaths::FileExists(DiskPs)) FFileHelper::LoadFileToString(PixelShaderAsm, *DiskPs);
+	}
+	if (VertexShaderAsm.IsEmpty())
+	{
+		const FString DiskVs = FPaths::Combine(MatJsonDir, TEXT("vertex_shader.asm"));
+		if (FPaths::FileExists(DiskVs)) FFileHelper::LoadFileToString(VertexShaderAsm, *DiskVs);
+	}
+	if (!PixelShaderAsm.IsEmpty())
 	{
 		// FXC drops unused PARTICLE_ semantics, even for sprite materials.
 		// UE 5.9 VolumetricFogVoxelization.usf requires VertexId, which particle VFs lack on MD_Volume.
@@ -1872,27 +1930,19 @@ UMaterialInterface* FUExplorerAssetImporter::ImportMaterialFromJson(const FStrin
 							if (KV.Value.IsValid() && KV.Value->TryGetBool(bSw)) In.Switches.Add(FString(KV.Key), bSw);
 						}
 					}
-					// Import any textures referenced exclusively by this switch branch.
+					// Import any textures referenced exclusively by this switch branch using its TextureMetadata.
 					const TSharedPtr<FJsonObject>* VTexs = nullptr;
 					const TSharedPtr<FJsonObject>* VTexPaths = nullptr;
+					const TSharedPtr<FJsonObject>* VTexMeta = nullptr;
 					VMatObj->TryGetObjectField(TEXT("TexturePaths"), VTexPaths);
+					VMatObj->TryGetObjectField(TEXT("TextureMetadata"), VTexMeta);
 					if (VMatObj->TryGetObjectField(TEXT("Textures"), VTexs) && VTexs)
 					{
 						for (const auto& TP : (*VTexs)->Values)
 						{
 							const FString VTexName(TP.Key);
 							if (ImportedAnyTextures.Contains(VTexName)) continue;
-							FString VPng = TP.Value->AsString();
-							FString VTexPkg;
-							if (VTexPaths && (*VTexPaths).IsValid()) (*VTexPaths)->TryGetStringField(VTexName, VTexPkg);
-							bool bDummyNew = false;
-							const bool bIsNrm = VTexName.Contains(TEXT("Normal")) || VTexName.EndsWith(TEXT("_N"));
-							const bool bIsMsk = !bIsNrm && (VTexName.Contains(TEXT("_S")) || VTexName.Contains(TEXT("Mask")) || VTexName.Contains(TEXT("ARM")) || VTexName.Contains(TEXT("ORM")));
-							if (UTexture2D* VTex = ImportTexturePng(VPng, PackagePathToDestFolder(VTexPkg, FallbackTexDestFolder), bIsNrm, bIsMsk, /*bDeferPostEditChange=*/false, &bDummyNew))
-							{
-								ImportedTextures.Add(VTexName, VTex);
-								ImportedAnyTextures.Add(VTexName, VTex);
-							}
+							ImportTextureWithMeta(VTexName, TP.Value->AsString(), VTexPaths, VTexMeta);
 						}
 					}
 					SwVars.Add(MoveTemp(In));
@@ -2799,6 +2849,13 @@ static void PopulateRichCurveFromJson(FRichCurve& Curve, const TSharedPtr<FJsonO
 
 UCurveBase* FUExplorerAssetImporter::ImportCurveFromJson(const FString& CurveJsonPath)
 {
+	if (GActiveCurveImportCache)
+	{
+		if (const TWeakObjectPtr<UCurveBase>* Cached = GActiveCurveImportCache->Find(CurveJsonPath))
+		{
+			if (Cached->IsValid()) return Cached->Get();
+		}
+	}
 	TSharedPtr<FJsonObject> Root = LoadJsonObjectFromFile(CurveJsonPath);
 	if (!Root.IsValid()) return nullptr;
 
@@ -2809,6 +2866,17 @@ UCurveBase* FUExplorerAssetImporter::ImportCurveFromJson(const FString& CurveJso
 	const FString DestFolder = PackagePathToDestFolder(PkgPath, TEXT("/Game/UExplorer/Curves"));
 	const FString PackageName = FString::Printf(TEXT("%s/%s"), *DestFolder, *Name);
 	const FString FullPath = FString::Printf(TEXT("%s.%s"), *PackageName, *Name);
+	if (GActiveCurveImportCache)
+	{
+		if (const TWeakObjectPtr<UCurveBase>* Cached = GActiveCurveImportCache->Find(FullPath))
+		{
+			if (Cached->IsValid())
+			{
+				GActiveCurveImportCache->Add(CurveJsonPath, Cached->Get());
+				return Cached->Get();
+			}
+		}
+	}
 
 	UClass* TargetClass = UCurveFloat::StaticClass();
 	if (CurveType.Equals(TEXT("CurveLinearColor"), ESearchCase::IgnoreCase)) TargetClass = UCurveLinearColor::StaticClass();
@@ -2860,12 +2928,24 @@ UCurveBase* FUExplorerAssetImporter::ImportCurveFromJson(const FString& CurveJso
 	Curve->PostEditChange();
 	Curve->MarkPackageDirty();
 	UEditorLoadingAndSavingUtils::SavePackages({ Curve->GetOutermost() }, false);
+	if (GActiveCurveImportCache)
+	{
+		GActiveCurveImportCache->Add(CurveJsonPath, Curve);
+		GActiveCurveImportCache->Add(FullPath, Curve);
+	}
 	UE_LOG(LogUExplorerImporter, Log, TEXT("Imported %s '%s'"), *TargetClass->GetName(), *Curve->GetPathName());
 	return Curve;
 }
 
 UCurveLinearColorAtlas* FUExplorerAssetImporter::ImportCurveAtlasFromJson(const FString& AtlasJsonPath)
 {
+	if (GActiveCurveAtlasImportCache)
+	{
+		if (const TWeakObjectPtr<UCurveLinearColorAtlas>* Cached = GActiveCurveAtlasImportCache->Find(AtlasJsonPath))
+		{
+			if (Cached->IsValid()) return Cached->Get();
+		}
+	}
 	TSharedPtr<FJsonObject> Root = LoadJsonObjectFromFile(AtlasJsonPath);
 	if (!Root.IsValid()) return nullptr;
 
@@ -2875,6 +2955,17 @@ UCurveLinearColorAtlas* FUExplorerAssetImporter::ImportCurveAtlasFromJson(const 
 	const FString DestFolder = PackagePathToDestFolder(PkgPath, TEXT("/Game/UExplorer/CurveAtlases"));
 	const FString PackageName = FString::Printf(TEXT("%s/%s"), *DestFolder, *Name);
 	const FString FullPath = FString::Printf(TEXT("%s.%s"), *PackageName, *Name);
+	if (GActiveCurveAtlasImportCache)
+	{
+		if (const TWeakObjectPtr<UCurveLinearColorAtlas>* Cached = GActiveCurveAtlasImportCache->Find(FullPath))
+		{
+			if (Cached->IsValid())
+			{
+				GActiveCurveAtlasImportCache->Add(AtlasJsonPath, Cached->Get());
+				return Cached->Get();
+			}
+		}
+	}
 
 	UCurveLinearColorAtlas* Atlas = LoadObject<UCurveLinearColorAtlas>(nullptr, *FullPath, nullptr, LOAD_NoWarn | LOAD_Quiet);
 	if (UObject* Existing = (!Atlas ? LoadObject<UObject>(nullptr, *FullPath, nullptr, LOAD_NoWarn | LOAD_Quiet) : nullptr))
@@ -2921,18 +3012,260 @@ UCurveLinearColorAtlas* FUExplorerAssetImporter::ImportCurveAtlasFromJson(const 
 	Atlas->PostEditChange();
 	Atlas->MarkPackageDirty();
 	UEditorLoadingAndSavingUtils::SavePackages({ Atlas->GetOutermost() }, false);
+	if (GActiveCurveAtlasImportCache)
+	{
+		GActiveCurveAtlasImportCache->Add(AtlasJsonPath, Atlas);
+		GActiveCurveAtlasImportCache->Add(FullPath, Atlas);
+	}
 	UE_LOG(LogUExplorerImporter, Log, TEXT("Imported UCurveLinearColorAtlas '%s' (%d curves, size=%u)"), *Atlas->GetPathName(), Atlas->GradientCurves.Num(), Atlas->TextureSize);
 	return Atlas;
 }
 
+UTexture* FUExplorerAssetImporter::ImportRenderTargetFromJson(const FString& RtJsonPath)
+{
+	if (GActiveRenderTargetImportCache)
+	{
+		if (const TWeakObjectPtr<UTexture>* Cached = GActiveRenderTargetImportCache->Find(RtJsonPath))
+		{
+			if (Cached->IsValid()) return Cached->Get();
+		}
+	}
+	TSharedPtr<FJsonObject> Root = LoadJsonObjectFromFile(RtJsonPath);
+	if (!Root.IsValid()) return nullptr;
+
+	const FString Name = SanitizeAssetName(Root->GetStringField(TEXT("Name")));
+	FString ExportType, PkgPath;
+	Root->TryGetStringField(TEXT("ExportType"), ExportType);
+	Root->TryGetStringField(TEXT("PackagePath"), PkgPath);
+	const FString DestFolder = PackagePathToDestFolder(PkgPath, TEXT("/Game/UExplorer/RenderTargets"));
+	const FString PackageName = FString::Printf(TEXT("%s/%s"), *DestFolder, *Name);
+	const FString FullPath = FString::Printf(TEXT("%s.%s"), *PackageName, *Name);
+	if (GActiveRenderTargetImportCache)
+	{
+		if (const TWeakObjectPtr<UTexture>* Cached = GActiveRenderTargetImportCache->Find(FullPath))
+		{
+			if (Cached->IsValid())
+			{
+				GActiveRenderTargetImportCache->Add(RtJsonPath, Cached->Get());
+				return Cached->Get();
+			}
+		}
+	}
+
+	auto ParseRtFmt = [](const FString& S) -> ETextureRenderTargetFormat
+	{
+		if (S.Contains(TEXT("RGBA32f"), ESearchCase::IgnoreCase)) return RTF_RGBA32f;
+		if (S.Contains(TEXT("RG32f"), ESearchCase::IgnoreCase)) return RTF_RG32f;
+		if (S.Contains(TEXT("R32f"), ESearchCase::IgnoreCase)) return RTF_R32f;
+		if (S.Contains(TEXT("RGBA16f"), ESearchCase::IgnoreCase)) return RTF_RGBA16f;
+		if (S.Contains(TEXT("RG16f"), ESearchCase::IgnoreCase)) return RTF_RG16f;
+		if (S.Contains(TEXT("R16f"), ESearchCase::IgnoreCase)) return RTF_R16f;
+		if (S.Contains(TEXT("RGB10A2"), ESearchCase::IgnoreCase)) return RTF_RGB10A2;
+		if (S.Contains(TEXT("RGBA8_SRGB"), ESearchCase::IgnoreCase)) return RTF_RGBA8_SRGB;
+		if (S.Contains(TEXT("RGBA8"), ESearchCase::IgnoreCase)) return RTF_RGBA8;
+		if (S.Contains(TEXT("RG8"), ESearchCase::IgnoreCase)) return RTF_RG8;
+		if (S.Contains(TEXT("R8"), ESearchCase::IgnoreCase)) return RTF_R8;
+		return RTF_RGBA16f;
+	};
+	auto ParseAddr = [](const FString& S, TextureAddress Fallback) -> TextureAddress
+	{
+		if (S.Contains(TEXT("Clamp"))) return TA_Clamp;
+		if (S.Contains(TEXT("Mirror"))) return TA_Mirror;
+		if (S.Contains(TEXT("Wrap"))) return TA_Wrap;
+		return Fallback;
+	};
+	auto ParseFilter = [](const FString& S, TextureFilter Fallback) -> TextureFilter
+	{
+		if (S.Contains(TEXT("Nearest"))) return TF_Nearest;
+		if (S.Contains(TEXT("Bilinear"))) return TF_Bilinear;
+		if (S.Contains(TEXT("Trilinear"))) return TF_Trilinear;
+		if (S.Contains(TEXT("Default"))) return TF_Default;
+		return Fallback;
+	};
+	auto ParseOverrideFmt = [](const FString& S) -> EPixelFormat
+	{
+		if (S.Contains(TEXT("PF_A32B32G32R32F"))) return PF_A32B32G32R32F;
+		if (S.Contains(TEXT("PF_FloatRGBA"))) return PF_FloatRGBA;
+		if (S.Contains(TEXT("PF_G16R16F"))) return PF_G16R16F;
+		if (S.Contains(TEXT("PF_R16F"))) return PF_R16F;
+		if (S.Contains(TEXT("PF_R32_FLOAT"))) return PF_R32_FLOAT;
+		if (S.Contains(TEXT("PF_G32R32F"))) return PF_G32R32F;
+		if (S.Contains(TEXT("PF_B8G8R8A8"))) return PF_B8G8R8A8;
+		if (S.Contains(TEXT("PF_R8G8B8A8"))) return PF_R8G8B8A8;
+		if (S.Contains(TEXT("PF_G8"))) return PF_G8;
+		if (S.Contains(TEXT("PF_R8G8"))) return PF_R8G8;
+		if (S.Contains(TEXT("PF_A2B10G10R10"))) return PF_A2B10G10R10;
+		return PF_Unknown;
+	};
+
+	const bool bIsCube = ExportType.Contains(TEXT("Cube"), ESearchCase::IgnoreCase);
+	const bool bIsArray = !bIsCube && ExportType.Contains(TEXT("2DArray"), ESearchCase::IgnoreCase);
+	const bool bIsVol = !bIsCube && !bIsArray && ExportType.Contains(TEXT("Volume"), ESearchCase::IgnoreCase);
+	const bool bIsCanvas = !bIsCube && !bIsArray && !bIsVol && ExportType.Contains(TEXT("Canvas"), ESearchCase::IgnoreCase);
+
+	UClass* TargetClass = bIsCube ? UTextureRenderTargetCube::StaticClass()
+		: (bIsArray ? UTextureRenderTarget2DArray::StaticClass()
+		: (bIsVol ? UTextureRenderTargetVolume::StaticClass()
+		: (bIsCanvas ? UCanvasRenderTarget2D::StaticClass()
+		: UTextureRenderTarget2D::StaticClass())));
+
+	UTextureRenderTarget* RT = Cast<UTextureRenderTarget>(LoadObject<UObject>(nullptr, *FullPath, nullptr, LOAD_NoWarn | LOAD_Quiet));
+	if (RT && !RT->IsA(TargetClass))
+	{
+		RT->Rename(nullptr, GetTransientPackage(), REN_DontCreateRedirectors | REN_NonTransactional);
+		RT = nullptr;
+	}
+	bool bCreated = false;
+	if (!RT)
+	{
+		if (UObject* Wrong = LoadObject<UObject>(nullptr, *FullPath, nullptr, LOAD_NoWarn | LOAD_Quiet))
+			Wrong->Rename(nullptr, GetTransientPackage(), REN_DontCreateRedirectors | REN_NonTransactional);
+		UPackage* Pkg = CreatePackage(*PackageName);
+		Pkg->FullyLoad();
+		RT = NewObject<UTextureRenderTarget>(Pkg, TargetClass, *Name, RF_Public | RF_Standalone | RF_Transactional);
+		bCreated = true;
+	}
+	RT->Modify();
+
+	int32 SizeX = 256, SizeY = 256, Slices = 1, SizeZ = 1;
+	Root->TryGetNumberField(TEXT("SizeX"), SizeX);
+	Root->TryGetNumberField(TEXT("SizeY"), SizeY);
+	Root->TryGetNumberField(TEXT("Slices"), Slices);
+	Root->TryGetNumberField(TEXT("SizeZ"), SizeZ);
+	SizeX = FMath::Clamp(SizeX, 1, 8192);
+	SizeY = FMath::Clamp(SizeY, 1, 8192);
+	Slices = FMath::Clamp(Slices, 1, 2048);
+	SizeZ = FMath::Clamp(SizeZ, 1, 2048);
+
+	FLinearColor ClearColor(0.f, 0.f, 0.f, 1.f);
+	const TArray<TSharedPtr<FJsonValue>>* ClearArr = nullptr;
+	if (Root->TryGetArrayField(TEXT("ClearColor"), ClearArr) && ClearArr && ClearArr->Num() >= 4)
+	{
+		ClearColor = FLinearColor(
+			static_cast<float>((*ClearArr)[0]->AsNumber()),
+			static_cast<float>((*ClearArr)[1]->AsNumber()),
+			static_cast<float>((*ClearArr)[2]->AsNumber()),
+			static_cast<float>((*ClearArr)[3]->AsNumber()));
+	}
+
+	bool bSRGB = false, bAutoMips = false, bGpuShared = false, bSupportsUav = false, bCanCreateUav = false, bForceLinear = false;
+	double TargetGamma = 0.0;
+	Root->TryGetBoolField(TEXT("SRGB"), bSRGB);
+	Root->TryGetBoolField(TEXT("bAutoGenerateMips"), bAutoMips);
+	Root->TryGetBoolField(TEXT("bGPUSharedFlag"), bGpuShared);
+	Root->TryGetBoolField(TEXT("bSupportsUAV"), bSupportsUav);
+	Root->TryGetBoolField(TEXT("bCanCreateUAV"), bCanCreateUav);
+	Root->TryGetBoolField(TEXT("bForceLinearGamma"), bForceLinear);
+	Root->TryGetNumberField(TEXT("TargetGamma"), TargetGamma);
+
+	FString RtFmtStr, OverrideFmtStr, AddrXStr, AddrYStr, FilterStr, MipsFilterStr, MipsAddrUStr, MipsAddrVStr;
+	Root->TryGetStringField(TEXT("RenderTargetFormat"), RtFmtStr);
+	Root->TryGetStringField(TEXT("OverrideFormat"), OverrideFmtStr);
+	Root->TryGetStringField(TEXT("AddressX"), AddrXStr);
+	Root->TryGetStringField(TEXT("AddressY"), AddrYStr);
+	Root->TryGetStringField(TEXT("Filter"), FilterStr);
+	Root->TryGetStringField(TEXT("MipsSamplerFilter"), MipsFilterStr);
+	Root->TryGetStringField(TEXT("MipsAddressU"), MipsAddrUStr);
+	Root->TryGetStringField(TEXT("MipsAddressV"), MipsAddrVStr);
+
+	RT->SRGB = bSRGB;
+	RT->TargetGamma = static_cast<float>(TargetGamma);
+	RT->bCanCreateUAV = (bCanCreateUav || bSupportsUav) ? 1 : 0;
+	if (!FilterStr.IsEmpty()) RT->Filter = ParseFilter(FilterStr, RT->Filter);
+	const EPixelFormat OverFmt = ParseOverrideFmt(OverrideFmtStr);
+
+	if (UTextureRenderTarget2D* RT2D = Cast<UTextureRenderTarget2D>(RT))
+	{
+		RT2D->ClearColor = ClearColor;
+		RT2D->RenderTargetFormat = ParseRtFmt(RtFmtStr);
+		RT2D->OverrideFormat = OverFmt;
+		RT2D->bForceLinearGamma = bForceLinear ? 1 : 0;
+		RT2D->bAutoGenerateMips = bAutoMips ? 1 : 0;
+		RT2D->bGPUSharedFlag = bGpuShared ? 1 : 0;
+		RT2D->bSupportsUAV = bSupportsUav ? 1 : 0;
+		if (!AddrXStr.IsEmpty()) RT2D->AddressX = ParseAddr(AddrXStr, RT2D->AddressX);
+		if (!AddrYStr.IsEmpty()) RT2D->AddressY = ParseAddr(AddrYStr, RT2D->AddressY);
+		if (!MipsFilterStr.IsEmpty()) RT2D->MipsSamplerFilter = ParseFilter(MipsFilterStr, RT2D->MipsSamplerFilter);
+		if (!MipsAddrUStr.IsEmpty()) RT2D->MipsAddressU = ParseAddr(MipsAddrUStr, RT2D->MipsAddressU);
+		if (!MipsAddrVStr.IsEmpty()) RT2D->MipsAddressV = ParseAddr(MipsAddrVStr, RT2D->MipsAddressV);
+		if (OverFmt != PF_Unknown)
+			RT2D->InitCustomFormat(static_cast<uint32>(SizeX), static_cast<uint32>(SizeY), OverFmt, bForceLinear);
+		else
+			RT2D->InitAutoFormat(static_cast<uint32>(SizeX), static_cast<uint32>(SizeY));
+		RT2D->UpdateResourceImmediate(true);
+	}
+	else if (UTextureRenderTargetCube* RTCube = Cast<UTextureRenderTargetCube>(RT))
+	{
+		RTCube->ClearColor = ClearColor;
+		RTCube->OverrideFormat = OverFmt;
+		RTCube->bForceLinearGamma = bForceLinear ? 1 : 0;
+		RTCube->bAutoGenerateMips = bAutoMips ? 1 : 0;
+		RTCube->bSupportsUAV = bSupportsUav ? 1 : 0;
+		if (!MipsFilterStr.IsEmpty()) RTCube->MipsSamplerFilter = ParseFilter(MipsFilterStr, RTCube->MipsSamplerFilter);
+		RTCube->InitAutoFormat(static_cast<uint32>(SizeX));
+		RTCube->UpdateResourceImmediate(true);
+	}
+	else if (UTextureRenderTarget2DArray* RTArr = Cast<UTextureRenderTarget2DArray>(RT))
+	{
+		RTArr->ClearColor = ClearColor;
+		RTArr->OverrideFormat = OverFmt;
+		RTArr->bForceLinearGamma = bForceLinear ? 1 : 0;
+		RTArr->bSupportsUAV = bSupportsUav ? 1 : 0;
+		RTArr->InitAutoFormat(static_cast<uint32>(SizeX), static_cast<uint32>(SizeY), static_cast<uint32>(Slices));
+		RTArr->UpdateResourceImmediate(true);
+	}
+	else if (UTextureRenderTargetVolume* RTVol = Cast<UTextureRenderTargetVolume>(RT))
+	{
+		RTVol->ClearColor = ClearColor;
+		RTVol->OverrideFormat = OverFmt;
+		RTVol->bForceLinearGamma = bForceLinear ? 1 : 0;
+		RTVol->bSupportsUAV = bSupportsUav ? 1 : 0;
+		RTVol->InitAutoFormat(static_cast<uint32>(SizeX), static_cast<uint32>(SizeY), static_cast<uint32>(SizeZ));
+		RTVol->UpdateResourceImmediate(true);
+	}
+
+	if (bCreated) FAssetRegistryModule::AssetCreated(RT);
+	RT->PostEditChange();
+	RT->MarkPackageDirty();
+	UEditorLoadingAndSavingUtils::SavePackages({ RT->GetOutermost() }, false);
+	if (GActiveRenderTargetImportCache)
+	{
+		GActiveRenderTargetImportCache->Add(RtJsonPath, RT);
+		GActiveRenderTargetImportCache->Add(FullPath, RT);
+	}
+	UE_LOG(LogUExplorerImporter, Log, TEXT("Imported RenderTarget '%s' (%s, %dx%d)"), *RT->GetPathName(), *ExportType, SizeX, SizeY);
+	return RT;
+}
+
 USkeletalMesh* FUExplorerAssetImporter::ImportSkeletalMeshFromJson(const FString& MeshJsonPath)
 {
+	FScopedMaterialImportCache LocalSkmCache(/*bSetBatch=*/true);
+	if (GActiveSkeletalMeshImportCache)
+	{
+		if (const TWeakObjectPtr<USkeletalMesh>* Cached = GActiveSkeletalMeshImportCache->Find(MeshJsonPath))
+		{
+			if (Cached->IsValid()) return Cached->Get();
+		}
+	}
 	TSharedPtr<FJsonObject> MeshObj = LoadJsonObjectFromFile(MeshJsonPath);
 	if (!MeshObj.IsValid()) return nullptr;
 
 	const FString AssetName = SanitizeAssetName(MeshObj->GetStringField(TEXT("Name")));
 	FString MeshPkgPath, BinPath;
 	MeshObj->TryGetStringField(TEXT("PackagePath"), MeshPkgPath);
+	const FString CacheDestFolder = PackagePathToDestFolder(MeshPkgPath, TEXT("/Game/UExplorer/SkeletalMeshes"));
+	const FString CacheFullPath = FString::Printf(TEXT("%s/%s.%s"), *CacheDestFolder, *AssetName, *AssetName);
+	if (GActiveSkeletalMeshImportCache)
+	{
+		if (const TWeakObjectPtr<USkeletalMesh>* Cached = GActiveSkeletalMeshImportCache->Find(CacheFullPath))
+		{
+			if (Cached->IsValid())
+			{
+				GActiveSkeletalMeshImportCache->Add(MeshJsonPath, Cached->Get());
+				return Cached->Get();
+			}
+		}
+	}
 	MeshObj->TryGetStringField(TEXT("SkelMeshBin"), BinPath);
 	if (BinPath.IsEmpty() || !FPaths::FileExists(BinPath))
 	{
@@ -3269,6 +3602,11 @@ USkeletalMesh* FUExplorerAssetImporter::ImportSkeletalMeshFromJson(const FString
 	Skel->MarkPackageDirty();
 	Mesh->MarkPackageDirty();
 	UEditorLoadingAndSavingUtils::SavePackages({ Skel->GetOutermost(), Mesh->GetOutermost() }, false);
+	if (GActiveSkeletalMeshImportCache)
+	{
+		GActiveSkeletalMeshImportCache->Add(MeshJsonPath, Mesh);
+		GActiveSkeletalMeshImportCache->Add(CacheFullPath, Mesh);
+	}
 	UE_LOG(LogUExplorerImporter, Log, TEXT("Imported USkeletalMesh '%s' (bones=%d, verts=%d, tris=%d, mats=%d)"),
 		*Mesh->GetPathName(), Bones.Num(), Verts.Num(), Indices.Num() / 3, MeshMats.Num());
 	return Mesh;
@@ -3495,11 +3833,33 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 		!NiagaraClassName.Contains(TEXT("NiagaraSystem"), ESearchCase::IgnoreCase))
 	{
 		UE_LOG(LogUExplorerImporter, Error, TEXT("Standalone NiagaraEmitter '%s' cannot be imported as a NiagaraSystem without graph-preserving emitter support"), *NObj->GetStringField(TEXT("Name")));
+		if (GActiveNiagaraImportCache) GActiveNiagaraImportCache->Add(NiagaraJsonPath);
+		return false;
+	}
+	if (NiagaraClassName.Contains(TEXT("ParticleSystemComponent"), ESearchCase::IgnoreCase))
+	{
+		UE_LOG(LogUExplorerImporter, Warning, TEXT("Skipping unresolved Cascade ParticleSystemComponent '%s' exported without a ParticleSystem template"), *NObj->GetStringField(TEXT("Name")));
+		if (GActiveNiagaraImportCache) GActiveNiagaraImportCache->Add(NiagaraJsonPath);
 		return false;
 	}
 	const TSharedPtr<FJsonObject>* Completeness = nullptr;
 	if (NObj->TryGetObjectField(TEXT("ImportCompleteness"), Completeness) && Completeness && Completeness->IsValid())
 	{
+		bool bReduced = false;
+		(*Completeness)->TryGetBoolField(TEXT("IsReducedDescriptorExport"), bReduced);
+		const TArray<TSharedPtr<FJsonValue>>* SpArr = nullptr;
+		const TArray<TSharedPtr<FJsonValue>>* MsArr = nullptr;
+		const TArray<TSharedPtr<FJsonValue>>* LtArr = nullptr;
+		NObj->TryGetArrayField(TEXT("SpriteEmitters"), SpArr);
+		NObj->TryGetArrayField(TEXT("MeshEmitters"), MsArr);
+		NObj->TryGetArrayField(TEXT("LightEmitters"), LtArr);
+		const int32 TotalRenderable = (SpArr ? SpArr->Num() : 0) + (MsArr ? MsArr->Num() : 0) + (LtArr ? LtArr->Num() : 0);
+		if (bReduced && TotalRenderable == 0)
+		{
+			UE_LOG(LogUExplorerImporter, Warning, TEXT("Skipping empty reduced Niagara descriptor '%s' (0 sprite/mesh/light emitters)"), *NObj->GetStringField(TEXT("Name")));
+			if (GActiveNiagaraImportCache) GActiveNiagaraImportCache->Add(NiagaraJsonPath);
+			return false;
+		}
 		bool bGpu = false;
 		(*Completeness)->TryGetBoolField(TEXT("HasGpuEmitters"), bGpu);
 		if (bGpu)
@@ -4870,7 +5230,7 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 						Inner.Equals(TEXT("DynamicMaterialParameter3"), ESearchCase::IgnoreCase)) return FNiagaraTypeDefinition::GetVec4Def();
 					if (Inner.Equals(TEXT("Velocity"), ESearchCase::IgnoreCase) || Inner.Equals(TEXT("Scale"), ESearchCase::IgnoreCase)) return FNiagaraTypeDefinition::GetVec3Def();
 					if (Inner.Equals(TEXT("SpriteSize"), ESearchCase::IgnoreCase)) return FNiagaraTypeDefinition::GetVec2Def();
-					if (Inner.Equals(TEXT("ID"), ESearchCase::IgnoreCase)) return FNiagaraTypeDefinition::GetIDDef();
+					if (Inner.Equals(TEXT("ID"), ESearchCase::IgnoreCase) || Inner.Equals(TEXT("RibbonID"), ESearchCase::IgnoreCase)) return FNiagaraTypeDefinition::GetIDDef();
 					if (Inner.Equals(TEXT("UniqueID"), ESearchCase::IgnoreCase) || Inner.Equals(TEXT("MeshIndex"), ESearchCase::IgnoreCase)) return FNiagaraTypeDefinition::GetIntDef();
 					if (Inner.Equals(TEXT("Age"), ESearchCase::IgnoreCase) || Inner.Equals(TEXT("Lifetime"), ESearchCase::IgnoreCase) ||
 						Inner.Equals(TEXT("NormalizedAge"), ESearchCase::IgnoreCase) || Inner.Equals(TEXT("Mass"), ESearchCase::IgnoreCase) ||
@@ -5027,6 +5387,14 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 						SplitAttrComp(P.AttrName, Base, Comp);
 						if (bAfterParticleState && G.BaseAttr.Equals(TEXT("Age"), ESearchCase::IgnoreCase) && Comp.IsEmpty())
 							Wrapped += FString::Printf(TEXT("%s = max(0.0f, %s - VM_DeltaTime);\n"), *P.Name, *PinStr);
+						else if (G.TypeDef == FNiagaraTypeDefinition::GetIDDef())
+						{
+							const FString Acc = CompAccessor(G.TypeDef, Comp.IsEmpty() ? FString(TEXT("x")) : Comp);
+							if (P.NiagaraType.Equals(TEXT("int"), ESearchCase::IgnoreCase))
+								Wrapped += FString::Printf(TEXT("%s = %s%s;\n"), *P.Name, *PinStr, *Acc);
+							else
+								Wrapped += FString::Printf(TEXT("%s = asfloat(%s%s);\n"), *P.Name, *PinStr, *Acc);
+						}
 						else
 							Wrapped += FString::Printf(TEXT("%s = %s%s;\n"), *P.Name, *PinStr, *CompAccessor(G.TypeDef, Comp));
 					}
@@ -5058,7 +5426,16 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 					{
 						FString Base, Comp;
 						SplitAttrComp(P.AttrName, Base, Comp);
-						Wrapped += FString::Printf(TEXT("%s%s = %s;\n"), *OutPinStr, *CompAccessor(G.TypeDef, Comp), *P.Name);
+						if (G.TypeDef == FNiagaraTypeDefinition::GetIDDef())
+						{
+							const FString Acc = CompAccessor(G.TypeDef, Comp.IsEmpty() ? FString(TEXT("x")) : Comp);
+							if (P.NiagaraType.Equals(TEXT("int"), ESearchCase::IgnoreCase))
+								Wrapped += FString::Printf(TEXT("%s%s = %s;\n"), *OutPinStr, *Acc, *P.Name);
+							else
+								Wrapped += FString::Printf(TEXT("%s%s = asint(%s);\n"), *OutPinStr, *Acc, *P.Name);
+						}
+						else
+							Wrapped += FString::Printf(TEXT("%s%s = %s;\n"), *OutPinStr, *CompAccessor(G.TypeDef, Comp), *P.Name);
 					}
 				}
 
@@ -5888,6 +6265,7 @@ bool FUExplorerAssetImporter::ImportNiagaraFromJson(const FString& NiagaraJsonPa
 			{
 				UE_LOG(LogUExplorerImporter, Error, TEXT("Niagara system '%s' failed compilation or is not ready to run (valid=%d ready=%d canRender=%d emittersReady=%d)"),
 					*AssetName, System->IsValid() ? 1 : 0, System->IsReadyToRun() ? 1 : 0, FApp::CanEverRender() ? 1 : 0, bAllEmittersReady ? 1 : 0);
+				if (GActiveNiagaraImportCache) GActiveNiagaraImportCache->Add(NiagaraJsonPath);
 				return false;
 			}
 			UE_LOG(LogUExplorerImporter, Display, TEXT("Niagara '%s' ready: %d emitters (headless=%d)"), *AssetName, System->GetNumEmitters(), bHeadlessCompiled ? 1 : 0);
@@ -6457,6 +6835,309 @@ bool FUExplorerAssetImporter::ImportWorldFromJson(const FString& WorldJsonPath)
 						if (UMaterialInterface* DecalMat = ImportMaterialFromJson(DecalMatJson))
 							DC->SetDecalMaterial(DecalMat);
 					}
+				}
+			}
+		}
+		else if (Type == TEXT("SceneCapture2D") || Type == TEXT("SceneCaptureCube"))
+		{
+			auto ParseEnumVal = [](UEnum* EnumDef, const FString& Raw, int64 Fallback) -> int64
+			{
+				if (!EnumDef || Raw.IsEmpty()) return Fallback;
+				FString Clean = Raw;
+				int32 ColonIdx = INDEX_NONE;
+				if (Clean.FindLastChar(TEXT(':'), ColonIdx)) Clean = Clean.Mid(ColonIdx + 1);
+				const int64 V = EnumDef->GetValueByNameString(Clean);
+				return (V != INDEX_NONE) ? V : Fallback;
+			};
+			auto ApplyPpSettings = [&](FPostProcessSettings& PP, const TSharedPtr<FJsonObject>& PpObj)
+			{
+				if (!PpObj.IsValid()) return;
+				UScriptStruct* PpStruct = FPostProcessSettings::StaticStruct();
+				for (const auto& KV : PpObj->Values)
+				{
+					FProperty* Prop = PpStruct->FindPropertyByName(FName(*KV.Key));
+					if (!Prop || !KV.Value.IsValid()) continue;
+					if (FBoolProperty* BP = CastField<FBoolProperty>(Prop))
+					{
+						if (KV.Value->Type == EJson::Boolean) BP->SetPropertyValue_InContainer(&PP, KV.Value->AsBool());
+					}
+					else if (FFloatProperty* FP = CastField<FFloatProperty>(Prop))
+					{
+						if (KV.Value->Type == EJson::Number) FP->SetPropertyValue_InContainer(&PP, static_cast<float>(KV.Value->AsNumber()));
+					}
+					else if (FIntProperty* IP = CastField<FIntProperty>(Prop))
+					{
+						if (KV.Value->Type == EJson::Number) IP->SetPropertyValue_InContainer(&PP, static_cast<int32>(KV.Value->AsNumber()));
+					}
+					else if (FByteProperty* ByteP = CastField<FByteProperty>(Prop))
+					{
+						if (KV.Value->Type == EJson::String && ByteP->Enum)
+						{
+							const int64 EV = ParseEnumVal(ByteP->Enum, KV.Value->AsString(), -1);
+							if (EV >= 0) ByteP->SetPropertyValue_InContainer(&PP, static_cast<uint8>(EV));
+						}
+						else if (KV.Value->Type == EJson::Number)
+						{
+							ByteP->SetPropertyValue_InContainer(&PP, static_cast<uint8>(KV.Value->AsNumber()));
+						}
+					}
+					else if (FEnumProperty* EP = CastField<FEnumProperty>(Prop))
+					{
+						if (KV.Value->Type == EJson::String && EP->GetEnum())
+						{
+							const int64 EV = ParseEnumVal(EP->GetEnum(), KV.Value->AsString(), -1);
+							if (EV >= 0) EP->GetUnderlyingProperty()->SetIntPropertyValue(EP->ContainerPtrToValuePtr<void>(&PP), EV);
+						}
+					}
+					else if (FStructProperty* SP = CastField<FStructProperty>(Prop); SP && KV.Value->Type == EJson::Array)
+					{
+						const auto& Arr = KV.Value->AsArray();
+						if (SP->Struct == TBaseStructure<FLinearColor>::Get() && Arr.Num() >= 3)
+						{
+							*SP->ContainerPtrToValuePtr<FLinearColor>(&PP) = FLinearColor(
+								static_cast<float>(Arr[0]->AsNumber()), static_cast<float>(Arr[1]->AsNumber()),
+								static_cast<float>(Arr[2]->AsNumber()), Arr.Num() >= 4 ? static_cast<float>(Arr[3]->AsNumber()) : 1.0f);
+						}
+						else if (SP->Struct == TBaseStructure<FVector4>::Get() && Arr.Num() >= 4)
+						{
+							*SP->ContainerPtrToValuePtr<FVector4>(&PP) = FVector4(
+								Arr[0]->AsNumber(), Arr[1]->AsNumber(), Arr[2]->AsNumber(), Arr[3]->AsNumber());
+						}
+						else if (SP->Struct == TBaseStructure<FVector>::Get() && Arr.Num() >= 3)
+						{
+							*SP->ContainerPtrToValuePtr<FVector>(&PP) = FVector(
+								Arr[0]->AsNumber(), Arr[1]->AsNumber(), Arr[2]->AsNumber());
+						}
+						else if (SP->Struct == TBaseStructure<FVector2D>::Get() && Arr.Num() >= 2)
+						{
+							*SP->ContainerPtrToValuePtr<FVector2D>(&PP) = FVector2D(
+								Arr[0]->AsNumber(), Arr[1]->AsNumber());
+						}
+					}
+				}
+			};
+			auto SetOptionalBool = [](UObject* Obj, const TCHAR* PropName, const TSharedPtr<FJsonObject>& Json, const TCHAR* Key)
+			{
+				bool Val = false;
+				if (Obj && Json->TryGetBoolField(Key, Val))
+				{
+					if (FBoolProperty* BP = FindFProperty<FBoolProperty>(Obj->GetClass(), PropName))
+						BP->SetPropertyValue_InContainer(Obj, Val);
+				}
+			};
+			auto ApplyCommonCapture = [&](USceneCaptureComponent* CC)
+			{
+				if (!CC) return;
+				FString S;
+				if (AObj->TryGetStringField(TEXT("CaptureSource"), S))
+					CC->CaptureSource = static_cast<ESceneCaptureSource>(ParseEnumVal(StaticEnum<ESceneCaptureSource>(), S, CC->CaptureSource));
+				if (AObj->TryGetStringField(TEXT("PrimitiveRenderMode"), S))
+					CC->PrimitiveRenderMode = static_cast<ESceneCapturePrimitiveRenderMode>(ParseEnumVal(StaticEnum<ESceneCapturePrimitiveRenderMode>(), S, static_cast<int64>(CC->PrimitiveRenderMode)));
+				bool bVal = false;
+				if (AObj->TryGetBoolField(TEXT("bCaptureEveryFrame"), bVal)) CC->bCaptureEveryFrame = bVal;
+				if (AObj->TryGetBoolField(TEXT("bCaptureOnMovement"), bVal)) CC->bCaptureOnMovement = bVal;
+				if (AObj->TryGetBoolField(TEXT("bAlwaysPersistRenderingState"), bVal)) CC->bAlwaysPersistRenderingState = bVal;
+				SetOptionalBool(CC, TEXT("bUseRayTracingIfEnabled"), AObj, TEXT("bUseRayTracingIfEnabled"));
+				SetOptionalBool(CC, TEXT("bConsiderUnrenderedOpaquePixelAsFullyTranslucent"), AObj, TEXT("bConsiderUnrenderedOpaquePixelAsFullyTranslucent"));
+				double Num = 0.0;
+				if (AObj->TryGetNumberField(TEXT("MaxViewDistanceOverride"), Num)) CC->MaxViewDistanceOverride = static_cast<float>(Num);
+				if (AObj->TryGetNumberField(TEXT("CaptureSortPriority"), Num)) CC->CaptureSortPriority = static_cast<int32>(Num);
+				const TArray<TSharedPtr<FJsonValue>>* SfArr = nullptr;
+				if (AObj->TryGetArrayField(TEXT("ShowFlagSettings"), SfArr) && SfArr)
+				{
+					CC->ShowFlagSettings.Reset();
+					for (const auto& SfVal : *SfArr)
+					{
+						if (SfVal.IsValid() && SfVal->Type == EJson::Object)
+						{
+							const auto SfObj = SfVal->AsObject();
+							FEngineShowFlagsSetting Entry;
+							if (SfObj->TryGetStringField(TEXT("ShowFlagName"), Entry.ShowFlagName))
+							{
+								Entry.Enabled = SfObj->GetBoolField(TEXT("Enabled"));
+								CC->ShowFlagSettings.Add(Entry);
+							}
+						}
+					}
+				}
+			};
+			if (Type == TEXT("SceneCapture2D"))
+			{
+				if (ASceneCapture2D* Cap = EditorWorld->SpawnActor<ASceneCapture2D>(ASceneCapture2D::StaticClass(), SpawnTransform, SpawnParams))
+				{
+					Cap->SetActorLabel(Name);
+					ApplyWorldPartitionMeta(Cap, AObj);
+					if (USceneCaptureComponent2D* CC = Cap->GetCaptureComponent2D())
+					{
+						ApplyCommonCapture(CC);
+						double Num = 0.0;
+						if (AObj->TryGetNumberField(TEXT("FOVAngle"), Num)) CC->FOVAngle = static_cast<float>(Num);
+						if (AObj->TryGetNumberField(TEXT("OrthoWidth"), Num)) CC->OrthoWidth = static_cast<float>(Num);
+						if (AObj->TryGetNumberField(TEXT("PostProcessBlendWeight"), Num)) CC->PostProcessBlendWeight = static_cast<float>(Num);
+						FString S;
+						if (AObj->TryGetStringField(TEXT("ProjectionType"), S))
+							CC->ProjectionType = static_cast<ECameraProjectionMode::Type>(ParseEnumVal(StaticEnum<ECameraProjectionMode::Type>(), S, CC->ProjectionType));
+						if (AObj->TryGetStringField(TEXT("CompositeMode"), S))
+							CC->CompositeMode = static_cast<ESceneCaptureCompositeMode>(ParseEnumVal(StaticEnum<ESceneCaptureCompositeMode>(), S, CC->CompositeMode));
+						bool bVal = false;
+						if (AObj->TryGetBoolField(TEXT("bUseCustomProjectionMatrix"), bVal)) CC->bUseCustomProjectionMatrix = bVal;
+						if (AObj->TryGetBoolField(TEXT("bEnableClipPlane"), bVal)) CC->bEnableClipPlane = bVal;
+						if (AObj->TryGetNumberField(TEXT("CustomNearClippingPlane"), Num))
+						{
+							CC->bOverride_CustomNearClippingPlane = true;
+							CC->CustomNearClippingPlane = static_cast<float>(Num);
+						}
+						const TArray<TSharedPtr<FJsonValue>>* Arr = nullptr;
+						if (AObj->TryGetArrayField(TEXT("ClipPlaneBase"), Arr) && Arr && Arr->Num() >= 3)
+							CC->ClipPlaneBase = FVector((*Arr)[0]->AsNumber(), (*Arr)[1]->AsNumber(), (*Arr)[2]->AsNumber());
+						if (AObj->TryGetArrayField(TEXT("ClipPlaneNormal"), Arr) && Arr && Arr->Num() >= 3)
+							CC->ClipPlaneNormal = FVector((*Arr)[0]->AsNumber(), (*Arr)[1]->AsNumber(), (*Arr)[2]->AsNumber());
+						const TSharedPtr<FJsonObject>* PpObj = nullptr;
+						if (AObj->TryGetObjectField(TEXT("PostProcessSettings"), PpObj) && PpObj && *PpObj)
+							ApplyPpSettings(CC->PostProcessSettings, *PpObj);
+						FString RtJson;
+						if (AObj->TryGetStringField(TEXT("TextureTargetJson"), RtJson) && !RtJson.IsEmpty())
+						{
+							if (UTextureRenderTarget2D* RT2D = Cast<UTextureRenderTarget2D>(ImportRenderTargetFromJson(RtJson)))
+								CC->TextureTarget = RT2D;
+						}
+						if (!IsRunningCommandlet() && !GUsingNullRHI && CC->TextureTarget)
+							CC->CaptureScene();
+					}
+				}
+			}
+			else
+			{
+				if (ASceneCaptureCube* Cap = EditorWorld->SpawnActor<ASceneCaptureCube>(ASceneCaptureCube::StaticClass(), SpawnTransform, SpawnParams))
+				{
+					Cap->SetActorLabel(Name);
+					ApplyWorldPartitionMeta(Cap, AObj);
+					if (USceneCaptureComponentCube* CC = Cap->GetCaptureComponentCube())
+					{
+						ApplyCommonCapture(CC);
+						FString RtJson;
+						if (AObj->TryGetStringField(TEXT("TextureTargetJson"), RtJson) && !RtJson.IsEmpty())
+						{
+							if (UTextureRenderTargetCube* RTCube = Cast<UTextureRenderTargetCube>(ImportRenderTargetFromJson(RtJson)))
+								CC->TextureTarget = RTCube;
+						}
+						if (!IsRunningCommandlet() && !GUsingNullRHI && CC->TextureTarget)
+							CC->CaptureScene();
+					}
+				}
+			}
+		}
+		else if (Type == TEXT("Camera") || Type == TEXT("CineCamera"))
+		{
+			auto ParseEnumVal = [](UEnum* EnumDef, const FString& Raw, int64 Fallback) -> int64
+			{
+				if (!EnumDef || Raw.IsEmpty()) return Fallback;
+				FString Clean = Raw;
+				int32 ColonIdx = INDEX_NONE;
+				if (Clean.FindLastChar(TEXT(':'), ColonIdx)) Clean = Clean.Mid(ColonIdx + 1);
+				const int64 V = EnumDef->GetValueByNameString(Clean);
+				return (V != INDEX_NONE) ? V : Fallback;
+			};
+			auto ApplyCamPpSettings = [&](FPostProcessSettings& PP, const TSharedPtr<FJsonObject>& PpObj)
+			{
+				if (!PpObj.IsValid()) return;
+				UScriptStruct* PpStruct = FPostProcessSettings::StaticStruct();
+				for (const auto& KV : PpObj->Values)
+				{
+					FProperty* Prop = PpStruct->FindPropertyByName(FName(*KV.Key));
+					if (!Prop || !KV.Value.IsValid()) continue;
+					if (FBoolProperty* BP = CastField<FBoolProperty>(Prop)) { if (KV.Value->Type == EJson::Boolean) BP->SetPropertyValue_InContainer(&PP, KV.Value->AsBool()); }
+					else if (FFloatProperty* FP = CastField<FFloatProperty>(Prop)) { if (KV.Value->Type == EJson::Number) FP->SetPropertyValue_InContainer(&PP, static_cast<float>(KV.Value->AsNumber())); }
+					else if (FIntProperty* IP = CastField<FIntProperty>(Prop)) { if (KV.Value->Type == EJson::Number) IP->SetPropertyValue_InContainer(&PP, static_cast<int32>(KV.Value->AsNumber())); }
+					else if (FByteProperty* ByteP = CastField<FByteProperty>(Prop))
+					{
+						if (KV.Value->Type == EJson::String && ByteP->Enum)
+						{
+							const int64 EV = ParseEnumVal(ByteP->Enum, KV.Value->AsString(), -1);
+							if (EV >= 0) ByteP->SetPropertyValue_InContainer(&PP, static_cast<uint8>(EV));
+						}
+						else if (KV.Value->Type == EJson::Number) ByteP->SetPropertyValue_InContainer(&PP, static_cast<uint8>(KV.Value->AsNumber()));
+					}
+					else if (FEnumProperty* EP = CastField<FEnumProperty>(Prop))
+					{
+						if (KV.Value->Type == EJson::String && EP->GetEnum())
+						{
+							const int64 EV = ParseEnumVal(EP->GetEnum(), KV.Value->AsString(), -1);
+							if (EV >= 0) EP->GetUnderlyingProperty()->SetIntPropertyValue(EP->ContainerPtrToValuePtr<void>(&PP), EV);
+						}
+					}
+					else if (FStructProperty* SP = CastField<FStructProperty>(Prop); SP && KV.Value->Type == EJson::Array)
+					{
+						const auto& Arr = KV.Value->AsArray();
+						if (SP->Struct == TBaseStructure<FLinearColor>::Get() && Arr.Num() >= 3)
+							*SP->ContainerPtrToValuePtr<FLinearColor>(&PP) = FLinearColor(static_cast<float>(Arr[0]->AsNumber()), static_cast<float>(Arr[1]->AsNumber()), static_cast<float>(Arr[2]->AsNumber()), Arr.Num() >= 4 ? static_cast<float>(Arr[3]->AsNumber()) : 1.0f);
+						else if (SP->Struct == TBaseStructure<FVector4>::Get() && Arr.Num() >= 4)
+							*SP->ContainerPtrToValuePtr<FVector4>(&PP) = FVector4(Arr[0]->AsNumber(), Arr[1]->AsNumber(), Arr[2]->AsNumber(), Arr[3]->AsNumber());
+						else if (SP->Struct == TBaseStructure<FVector>::Get() && Arr.Num() >= 3)
+							*SP->ContainerPtrToValuePtr<FVector>(&PP) = FVector(Arr[0]->AsNumber(), Arr[1]->AsNumber(), Arr[2]->AsNumber());
+						else if (SP->Struct == TBaseStructure<FVector2D>::Get() && Arr.Num() >= 2)
+							*SP->ContainerPtrToValuePtr<FVector2D>(&PP) = FVector2D(Arr[0]->AsNumber(), Arr[1]->AsNumber());
+					}
+				}
+			};
+			auto ApplyBaseCam = [&](UCameraComponent* CamC)
+			{
+				if (!CamC) return;
+				double Num = 0.0;
+				bool bVal = false;
+				FString S;
+				if (AObj->TryGetNumberField(TEXT("FieldOfView"), Num)) CamC->SetFieldOfView(static_cast<float>(Num));
+				if (AObj->TryGetNumberField(TEXT("AspectRatio"), Num)) CamC->SetAspectRatio(static_cast<float>(Num));
+				if (AObj->TryGetBoolField(TEXT("bConstrainAspectRatio"), bVal)) CamC->SetConstraintAspectRatio(bVal);
+				if (AObj->TryGetStringField(TEXT("ProjectionMode"), S))
+					CamC->SetProjectionMode(static_cast<ECameraProjectionMode::Type>(ParseEnumVal(StaticEnum<ECameraProjectionMode::Type>(), S, CamC->ProjectionMode)));
+				if (AObj->TryGetNumberField(TEXT("OrthoWidth"), Num)) CamC->SetOrthoWidth(static_cast<float>(Num));
+				if (AObj->TryGetNumberField(TEXT("OrthoNearClipPlane"), Num)) CamC->SetOrthoNearClipPlane(static_cast<float>(Num));
+				if (AObj->TryGetNumberField(TEXT("OrthoFarClipPlane"), Num)) CamC->SetOrthoFarClipPlane(static_cast<float>(Num));
+				if (AObj->TryGetBoolField(TEXT("bUsePawnControlRotation"), bVal)) CamC->bUsePawnControlRotation = bVal;
+				if (AObj->TryGetNumberField(TEXT("PostProcessBlendWeight"), Num)) CamC->PostProcessBlendWeight = static_cast<float>(Num);
+				const TSharedPtr<FJsonObject>* PpObj = nullptr;
+				if (AObj->TryGetObjectField(TEXT("PostProcessSettings"), PpObj) && PpObj && *PpObj)
+					ApplyCamPpSettings(CamC->PostProcessSettings, *PpObj);
+			};
+			if (Type == TEXT("CineCamera"))
+			{
+				if (ACineCameraActor* Cam = EditorWorld->SpawnActor<ACineCameraActor>(ACineCameraActor::StaticClass(), SpawnTransform, SpawnParams))
+				{
+					Cam->SetActorLabel(Name);
+					ApplyWorldPartitionMeta(Cam, AObj);
+					if (UCineCameraComponent* CC = Cam->GetCineCameraComponent())
+					{
+						ApplyBaseCam(CC);
+						double Num = 0.0;
+						bool bVal = false;
+						FString S;
+						if (AObj->TryGetNumberField(TEXT("SensorWidth"), Num)) CC->Filmback.SensorWidth = static_cast<float>(Num);
+						if (AObj->TryGetNumberField(TEXT("SensorHeight"), Num)) CC->Filmback.SensorHeight = static_cast<float>(Num);
+						if (AObj->TryGetNumberField(TEXT("SqueezeFactor"), Num)) CC->LensSettings.SqueezeFactor = static_cast<float>(Num);
+						if (AObj->TryGetNumberField(TEXT("MinFocalLength"), Num)) CC->LensSettings.MinFocalLength = static_cast<float>(Num);
+						if (AObj->TryGetNumberField(TEXT("MaxFocalLength"), Num)) CC->LensSettings.MaxFocalLength = static_cast<float>(Num);
+						if (AObj->TryGetNumberField(TEXT("MinFStop"), Num)) CC->LensSettings.MinFStop = static_cast<float>(Num);
+						if (AObj->TryGetNumberField(TEXT("MaxFStop"), Num)) CC->LensSettings.MaxFStop = static_cast<float>(Num);
+						if (AObj->TryGetNumberField(TEXT("DiaphragmBladeCount"), Num)) CC->LensSettings.DiaphragmBladeCount = static_cast<int32>(Num);
+						if (AObj->TryGetNumberField(TEXT("CurrentFocalLength"), Num)) CC->CurrentFocalLength = static_cast<float>(Num);
+						if (AObj->TryGetNumberField(TEXT("CurrentAperture"), Num)) CC->CurrentAperture = static_cast<float>(Num);
+						if (AObj->TryGetStringField(TEXT("FocusMethod"), S))
+							CC->FocusSettings.FocusMethod = static_cast<ECameraFocusMethod>(ParseEnumVal(StaticEnum<ECameraFocusMethod>(), S, static_cast<int64>(CC->FocusSettings.FocusMethod)));
+						if (AObj->TryGetNumberField(TEXT("ManualFocusDistance"), Num)) CC->FocusSettings.ManualFocusDistance = static_cast<float>(Num);
+						if (AObj->TryGetNumberField(TEXT("FocusOffset"), Num)) CC->FocusSettings.FocusOffset = static_cast<float>(Num);
+						if (AObj->TryGetBoolField(TEXT("bSmoothFocusChanges"), bVal)) CC->FocusSettings.bSmoothFocusChanges = bVal;
+						if (AObj->TryGetNumberField(TEXT("FocusSmoothingInterpSpeed"), Num)) CC->FocusSettings.FocusSmoothingInterpSpeed = static_cast<float>(Num);
+					}
+				}
+			}
+			else
+			{
+				if (ACameraActor* Cam = EditorWorld->SpawnActor<ACameraActor>(ACameraActor::StaticClass(), SpawnTransform, SpawnParams))
+				{
+					Cam->SetActorLabel(Name);
+					ApplyWorldPartitionMeta(Cam, AObj);
+					ApplyBaseCam(Cam->GetCameraComponent());
 				}
 			}
 		}

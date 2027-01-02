@@ -27,6 +27,7 @@ public:
 
 	static UTexture2D* ImportTexturePng(const FString& PngFilePath, const FString& DestFolder, bool bIsNormalMap = false, bool bIsMask = false, bool bDeferPostEditChange = false, bool* OutWasNewlyImported = nullptr);
 	static UTexture* ImportTextureFromJson(const FString& TextureJsonPath);
+	static UTexture* ImportRenderTargetFromJson(const FString& RtJsonPath);
 	static UMaterialInterface* ImportMaterialFromJson(const FString& MaterialJsonPath, bool bForceRebuild = false);
 	static UMaterialFunction* ImportMaterialFunctionFromJson(const FString& MaterialFunctionJsonPath, bool bForceRebuild = false);
 	static UStaticMesh* ImportStaticMeshFromJson(const FString& MeshJsonPath, bool bForceRebuild = false);
